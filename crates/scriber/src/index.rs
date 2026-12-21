@@ -56,7 +56,7 @@ fn read_coverage(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Cach
 /// Review promotional rates after 2026-12-31 (Gemini 3.6–3.8 Flash, GPT-6
 /// Rosalind, GPT-6 / 6.2 Astra for Law, GPT-6.2 / 6.3 Astra Healthcare); any
 /// changed published rate needs another bump.
-pub const PRICING_REVISION: i64 = 13;
+pub const PRICING_REVISION: i64 = 14;
 
 /// Revision for canonical project/worktree normalization. Bump when the
 /// 4-layer resolver rules in `crate::project` improve so retained rows are

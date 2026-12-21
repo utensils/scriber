@@ -436,6 +436,162 @@ fn astra_6_3_codex_rollout_cost_family_and_drilldown() {
 }
 
 #[test]
+fn claude_5_6_opus_and_sonnet_cost_fast_mode_and_drilldown() {
+    let home = TempDir::new().unwrap();
+    let proj_dir = home
+        .path()
+        .join(".claude/projects/-Users-test-claude56proj");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let opus_transcript = [
+        serde_json::json!({
+            "type": "user",
+            "sessionId": "opus56-sess",
+            "cwd": "/Users/test/claude56proj",
+            "timestamp": "2026-12-21T15:00:00Z",
+            "message": {"content": "Plan the refactor"}
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "opus56-sess",
+            "cwd": "/Users/test/claude56proj",
+            "timestamp": "2026-12-21T15:00:10Z",
+            "message": {
+                "id": "msg_opus56_std",
+                "model": "claude-opus-5-6",
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 100_000,
+                    "output_tokens": 50_000,
+                    "cache_creation_input_tokens": 20_000,
+                    "cache_read_input_tokens": 200_000,
+                    "speed": "standard"
+                },
+                "content": [{"type": "text", "text": "Standard turn"}]
+            }
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "opus56-sess",
+            "cwd": "/Users/test/claude56proj",
+            "timestamp": "2026-12-21T15:00:20Z",
+            "message": {
+                "id": "msg_opus56_fast",
+                "model": "claude-opus-5-6",
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 100_000,
+                    "output_tokens": 50_000,
+                    "cache_creation_input_tokens": 20_000,
+                    "cache_read_input_tokens": 200_000,
+                    "speed": "fast"
+                },
+                "content": [{"type": "text", "text": "Fast turn"}]
+            }
+        }),
+    ]
+    .iter()
+    .map(|r| format!("{r}\n"))
+    .collect::<String>();
+    fs::write(proj_dir.join("opus56-sess.jsonl"), opus_transcript).unwrap();
+
+    let sonnet_transcript = [
+        serde_json::json!({
+            "type": "user",
+            "sessionId": "sonnet56-sess",
+            "cwd": "/Users/test/claude56proj",
+            "timestamp": "2026-12-21T16:00:00Z",
+            "message": {"content": "Write tests"}
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sonnet56-sess",
+            "cwd": "/Users/test/claude56proj",
+            "timestamp": "2026-12-21T16:00:10Z",
+            "message": {
+                "id": "msg_sonnet56_1",
+                "model": "claude-sonnet-5-6",
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 100_000,
+                    "output_tokens": 50_000,
+                    "cache_creation_input_tokens": 20_000,
+                    "cache_read_input_tokens": 500_000
+                },
+                "content": [{"type": "text", "text": "Tests ready"}]
+            }
+        }),
+    ]
+    .iter()
+    .map(|r| format!("{r}\n"))
+    .collect::<String>();
+    fs::write(proj_dir.join("sonnet56-sess.jsonl"), sonnet_transcript).unwrap();
+
+    // Opus 5.6: standard ($1.54) + fast ($3.08) = $4.62.
+    let expected_opus = 1.54 + 3.08;
+    // Sonnet 5.6: (100k*2 + 50k*10 + 20k*2.5 + 500k*0.1) / 1M = $0.80.
+    let expected_sonnet = 0.80;
+
+    let out = run(
+        home.path(),
+        &[
+            "cost",
+            "--by",
+            "model",
+            "--model",
+            "claude-opus-5-6",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let rows = json_of(&out);
+    let model_row = rows.as_array().unwrap().first().unwrap();
+    assert_eq!(model_row["model"].as_str(), Some("claude-opus-5-6"));
+    assert_eq!(model_row["model_family"].as_str(), Some("Opus"));
+    assert_eq!(model_row["input_tokens"].as_u64(), Some(200_000));
+    assert_eq!(model_row["output_tokens"].as_u64(), Some(100_000));
+    assert_eq!(model_row["cache_creation_tokens"].as_u64(), Some(40_000));
+    assert_eq!(model_row["cache_read_tokens"].as_u64(), Some(400_000));
+    assert!((model_row["cost_usd"].as_f64().unwrap() - expected_opus).abs() < 1e-9);
+
+    let out = run(home.path(), &["show", "opus56-sess", "--json"]);
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let shown = json_of(&out);
+    assert_eq!(shown["session_id"].as_str(), Some("opus56-sess"));
+    assert_eq!(shown["model"].as_str(), Some("claude-opus-5-6"));
+    assert!((shown["cost_usd"].as_f64().unwrap() - expected_opus).abs() < 1e-9);
+
+    let out = run(
+        home.path(),
+        &[
+            "cost",
+            "--by",
+            "model",
+            "--model",
+            "claude-sonnet-5-6",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let rows = json_of(&out);
+    let model_row = rows.as_array().unwrap().first().unwrap();
+    assert_eq!(model_row["model"].as_str(), Some("claude-sonnet-5-6"));
+    assert_eq!(model_row["model_family"].as_str(), Some("Sonnet"));
+    assert_eq!(model_row["input_tokens"].as_u64(), Some(100_000));
+    assert_eq!(model_row["output_tokens"].as_u64(), Some(50_000));
+    assert_eq!(model_row["cache_creation_tokens"].as_u64(), Some(20_000));
+    assert_eq!(model_row["cache_read_tokens"].as_u64(), Some(500_000));
+    assert!((model_row["cost_usd"].as_f64().unwrap() - expected_sonnet).abs() < 1e-9);
+
+    let out = run(home.path(), &["show", "sonnet56-sess", "--json"]);
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let shown = json_of(&out);
+    assert_eq!(shown["session_id"].as_str(), Some("sonnet56-sess"));
+    assert_eq!(shown["model"].as_str(), Some("claude-sonnet-5-6"));
+    assert!((shown["cost_usd"].as_f64().unwrap() - expected_sonnet).abs() < 1e-9);
+}
+
+#[test]
 fn codex_session_drilldown_resolves_indexed_id() {
     let home = fixture_home_with_codex();
     let out = run(home.path(), &["show", "codex-a", "--json"]);

@@ -4,7 +4,7 @@ All costs in scriber are **approximate**. They come from published per-model
 pricing tiers applied to the token-usage blocks recorded in each session — or,
 for providers that report their own cost, from that figure directly.
 
-Anthropic, OpenAI, Google, and xAI text-token rates last verified November 18, 2026 (GPT-6.3 Astra and Astra Healthcare verified December 12, 2026). These
+Anthropic, OpenAI, Google, and xAI text-token rates last verified November 18, 2026 (GPT-6.3 Astra and Astra Healthcare verified December 12, 2026; Claude Opus 5.6 and Sonnet 5.6 verified December 21, 2026). These
 are API-equivalent list-price estimates, not ChatGPT or Claude subscription
 charges.
 
@@ -13,7 +13,7 @@ Source of truth: `crates/scriber/src/types.rs`, `ModelPricing::for_model`.
 ## Anthropic (Claude) tiers
 
 Each Claude family carries one or more rate cards. Fable/Mythos 5.2 cut the
-5.1 card by 20%. Fable/Mythos 5.1 and 5.2, Opus 5.5, and Sonnet 5.5 have
+5.1 card by 20%. Fable/Mythos 5.1 and 5.2, Opus 5.5 and 5.6, and Sonnet 5.5 and 5.6 have
 cheaper cache reads than their predecessors. Fast mode carries a premium. Anthropic made Sonnet 5's launch rate permanent.
 
 | Model tier                        | Input         | Output        | Cache write    | Cache read    |
@@ -22,12 +22,12 @@ cheaper cache reads than their predecessors. Fast mode carries a premium. Anthro
 | **Fable 5.2 / Mythos 5.2 fast**   | $16.00 / MTok | $80.00 / MTok | $20.00 / MTok  | $0.40 / MTok  |
 | **Fable 5.1 / Mythos 5.1**        | $10.00 / MTok | $50.00 / MTok | $12.50 / MTok  | $0.25 / MTok  |
 | **Fable 5 / Mythos 5**            | $10.00 / MTok | $50.00 / MTok | $12.50 / MTok  | $1.00 / MTok  |
-| **Opus 5.5**                      | $4.00 / MTok  | $20.00 / MTok | $5.00 / MTok   | $0.20 / MTok  |
-| **Opus 5.5 fast**                 | $8.00 / MTok  | $40.00 / MTok | $10.00 / MTok  | $0.40 / MTok  |
+| **Opus 5.5 / Opus 5.6**           | $4.00 / MTok  | $20.00 / MTok | $5.00 / MTok   | $0.20 / MTok  |
+| **Opus 5.5 / Opus 5.6 fast**      | $8.00 / MTok  | $40.00 / MTok | $10.00 / MTok  | $0.40 / MTok  |
 | **Opus 5 / Opus 4.5–4.8**         | $5.00 / MTok  | $25.00 / MTok | $6.25 / MTok   | $0.50 / MTok  |
 | **Opus 5 / Opus 4.8 fast**        | $10.00 / MTok | $50.00 / MTok | $12.50 / MTok  | $1.00 / MTok  |
 | **Opus** (legacy 3/4)             | $15.00 / MTok | $75.00 / MTok | $18.75 / MTok  | $1.50 / MTok  |
-| **Sonnet 5.5**                    | $2.00 / MTok  | $10.00 / MTok | $2.50 / MTok   | $0.10 / MTok  |
+| **Sonnet 5.5 / Sonnet 5.6**       | $2.00 / MTok  | $10.00 / MTok | $2.50 / MTok   | $0.10 / MTok  |
 | **Sonnet 5**                      | $2.00 / MTok  | $10.00 / MTok | $2.50 / MTok   | $0.20 / MTok  |
 | **Sonnet 4.x / legacy default**   | $3.00 / MTok  | $15.00 / MTok | $3.75 / MTok   | $0.30 / MTok  |
 | **Haiku 5.5** (up to 100K prompt) | $0.10 / MTok  | $0.50 / MTok  | $0.125 / MTok  | $0.01 / MTok  |
@@ -221,12 +221,12 @@ The tier is chosen by substring-matching the model name, **most specific first**
 - `fable-5-2` / `mythos-5-2` (+ `fast`) → the 5.2 standard or fast card;
   `fable-5-1` / `mythos-5-1` → the 5.1 cache-read rate; other `fable` /
   `mythos` → the earlier frontier rate card.
-- `opus-5-5` + `fast` → Opus 5.5 fast rates; `opus-5-5` → Opus 5.5 rates.
+- `opus-5-6` / `opus-5.6` / `opus-5-5` / `opus-5.5` + `fast` → Opus 5.5/5.6 fast rates ($8/$40); without `fast` → Opus 5.5/5.6 rates ($4/$20).
 - `opus-5` / `opus-4-8` + `fast` → the supported fast-mode premium card
   ($10/$50).
-- `opus-5` or `opus-4-5`/`4.6`/`4.7`/`4.8` → current Opus rates; any other
+- `opus-5` or `opus-4-5`/`4.6`/`4.7`/`4.8` → earlier Opus 4.5–5 rates ($5/$25); any other
   `opus` → legacy Opus.
-- `sonnet-5-5` / `sonnet-5.5` → Sonnet 5.5, including cheaper cache reads.
+- `sonnet-5-6` / `sonnet-5.6` / `sonnet-5-5` / `sonnet-5.5` → Sonnet 5.5/5.6, including cheaper cache reads ($0.10/MTok).
 - `haiku-5-5` / `haiku-5.5` → Haiku 5.5 short-context card.
 - `sonnet-5` → the permanent Sonnet 5 card;
   other `sonnet` ids and missing/empty legacy model ids → standard Sonnet.
@@ -251,8 +251,8 @@ The tier is chosen by substring-matching the model name, **most specific first**
   models.
 
 So `claude-fable-5-2` maps to **Fable 5.2** ($8/$40 with $0.20 cache reads),
-`claude-opus-5-5` maps to **Opus 5.5** ($4/$20), `claude-sonnet-5` maps to
-its permanent $2/$10 card, an older `claude-opus-3` maps to **legacy Opus** ($15/$75), and
+`claude-opus-5-6` maps to **Opus 5.5 / 5.6** ($4/$20 with $0.20 cache reads), `claude-sonnet-5-6` maps to
+**Sonnet 5.5 / 5.6** ($2/$10 with $0.10 cache reads), an older `claude-opus-3` maps to **legacy Opus** ($15/$75), and
 unrecognized names are not charged. Note that the display
 **family label** (`models` command) is `Astra`/`Sol`/`Terra`/`Luna`/`Cyber`/`Rosalind` for GPT-6, `Sol`/`Terra`/`Luna`/`Cyber` for GPT-5.6, or
 `Fable`/`Mythos`/`Opus`/`Haiku`/`Sonnet`/`GPT-5`/`GPT-4`/etc. — it does not distinguish latest from legacy
@@ -387,7 +387,7 @@ accurate enough.
 
 **Legacy** Opus is exactly 5× Sonnet on every dimension ($15 vs $3 input, $75 vs
 $15 output, etc.). Opus 5 / 4.5–4.8 is $5/$25, or 2.5× Sonnet 5 on base input
-and output. **Current** Opus 5.5 is $4/$20, or 2× Sonnet 5 — so do _not_ assume a 5× multiple for present-day Opus
+and output. **Current** Opus 5.5 / 5.6 is $4/$20, or 2× Sonnet 5 / 5.5 / 5.6 — so do _not_ assume a 5× multiple for present-day Opus
 sessions. If an Opus cost looks lower than you expect, that's usually the
 current Opus rate card, not an error; mid-session model switching can also
 lower it.

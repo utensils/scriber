@@ -293,14 +293,19 @@ impl ModelPricing {
                 cache_write_per_mtok: 12.50,
                 cache_read_per_mtok: 1.00,
             }
-        } else if is_claude_opus_5_5(m) && m.contains("fast") {
+        } else if is_claude_opus_5_5_or_5_6(m) && m.contains("fast") {
+            // Verified 2026-12-21: Opus 5.6 keeps Opus 5.5's fast-mode card
+            // ($8/$40, with 1.25x write and 0.05x read multipliers stacking
+            // on the fast input rate).
             Self {
                 input_per_mtok: 8.0,
                 output_per_mtok: 40.0,
                 cache_write_per_mtok: 10.0,
                 cache_read_per_mtok: 0.40,
             }
-        } else if is_claude_opus_5_5(m) {
+        } else if is_claude_opus_5_5_or_5_6(m) {
+            // Verified 2026-12-21: Opus 5.6 keeps Opus 5.5's flat $4/$20 card
+            // ($5.00 5m cache write, $0.20 cache read).
             Self {
                 input_per_mtok: 4.0,
                 output_per_mtok: 20.0,
@@ -363,7 +368,9 @@ impl ModelPricing {
                 cache_write_per_mtok: 1.00,
                 cache_read_per_mtok: 0.08,
             }
-        } else if is_claude_5_5(m, "sonnet") {
+        } else if is_claude_sonnet_5_5_or_5_6(m) {
+            // Verified 2026-12-21: Sonnet 5.6 keeps Sonnet 5.5's flat $2/$10
+            // card ($2.50 5m cache write, $0.10 cache read).
             Self {
                 input_per_mtok: 2.0,
                 output_per_mtok: 10.0,
@@ -822,13 +829,18 @@ fn is_gpt4(m: &str) -> bool {
 }
 
 fn is_claude_opus_fast(m: &str) -> bool {
-    // Fast mode is supported on Opus 5, Opus 5.5, and Opus 4.8. Recognize the
-    // explicit `-fast` variants used by pricing callers.
+    // Fast mode is supported on Opus 5, Opus 4.8, and Opus 5.5/5.6 (5.5/5.6
+    // are matched earlier at $8/$40). Recognize the explicit `-fast` variants
+    // used by pricing callers.
     has_any(m, &["opus-5", "opus-4-8", "opus-4.8"]) && m.contains("fast")
 }
 
-fn is_claude_opus_5_5(m: &str) -> bool {
-    has_any(m, &["opus-5-5", "opus-5.5"])
+fn is_claude_opus_5_5_or_5_6(m: &str) -> bool {
+    has_any(m, &["opus-5-6", "opus-5.6", "opus-5-5", "opus-5.5"])
+}
+
+fn is_claude_sonnet_5_5_or_5_6(m: &str) -> bool {
+    has_any(m, &["sonnet-5-6", "sonnet-5.6", "sonnet-5-5", "sonnet-5.5"])
 }
 
 fn is_claude_5_5(m: &str, family: &str) -> bool {
@@ -1006,7 +1018,7 @@ impl TokenUsage {
         if lower.contains("fast")
             || lower.ends_with(":free")
             || !(is_claude_fable_5_2(&lower)
-                || is_claude_opus_5_5(&lower)
+                || is_claude_opus_5_5_or_5_6(&lower)
                 || has_any(&lower, &["opus-5", "opus-4-8", "opus-4.8"]))
         {
             return standard;
@@ -1323,6 +1335,84 @@ mod tests {
         assert_eq!(fast.output_per_mtok, 40.0);
         assert_eq!(fast.cache_write_per_mtok, 10.0);
         assert_eq!(fast.cache_read_per_mtok, 0.40);
+    }
+
+    #[test]
+    fn opus_5_6_standard_and_fast_rates() {
+        for model in [
+            "claude-opus-5-6",
+            "claude-opus-5.6",
+            "anthropic/claude-opus-5-6",
+            "global.anthropic.claude-opus-5-6",
+            "claude-opus-5-6-high",
+        ] {
+            let p = ModelPricing::for_model(Some(model));
+            assert_eq!(p.input_per_mtok, 4.0, "{model}");
+            assert_eq!(p.output_per_mtok, 20.0, "{model}");
+            assert_eq!(p.cache_write_per_mtok, 5.0, "{model}");
+            assert_eq!(p.cache_read_per_mtok, 0.20, "{model}");
+            assert_eq!(ModelPricing::name(Some(model)), "Opus", "{model}");
+        }
+        for model in [
+            "claude-opus-5-6-fast",
+            "claude-opus-5.6-fast",
+            "anthropic/claude-opus-5-6-fast",
+        ] {
+            let fast = ModelPricing::for_model(Some(model));
+            assert_eq!(fast.input_per_mtok, 8.0, "{model}");
+            assert_eq!(fast.output_per_mtok, 40.0, "{model}");
+            assert_eq!(fast.cache_write_per_mtok, 10.0, "{model}");
+            assert_eq!(fast.cache_read_per_mtok, 0.40, "{model}");
+            assert_eq!(ModelPricing::name(Some(model)), "Opus", "{model}");
+        }
+        // Mixed standard + fast usage via usage.speed="fast".
+        let all = TokenUsage {
+            input_tokens: 2_000_000,
+            output_tokens: 2_000_000,
+            cache_creation_tokens: 2_000_000,
+            cache_read_tokens: 2_000_000,
+        };
+        let fast = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_creation_tokens: 1_000_000,
+            cache_read_tokens: 1_000_000,
+        };
+        // Standard half: $4 + $20 + $5 + $0.20 = $29.20;
+        // Fast half: $8 + $40 + $10 + $0.40 = $58.40; total = $87.60.
+        let cost = all.cost_with_fast_usage(Some("claude-opus-5-6"), &fast);
+        assert!((cost - 87.60).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn sonnet_5_6_rates_and_no_fast_surcharge() {
+        for model in [
+            "claude-sonnet-5-6",
+            "claude-sonnet-5.6",
+            "anthropic/claude-sonnet-5-6",
+            "claude-sonnet-5-6-high",
+        ] {
+            let p = ModelPricing::for_model(Some(model));
+            assert_eq!(p.input_per_mtok, 2.0, "{model}");
+            assert_eq!(p.output_per_mtok, 10.0, "{model}");
+            assert_eq!(p.cache_write_per_mtok, 2.50, "{model}");
+            assert_eq!(p.cache_read_per_mtok, 0.10, "{model}");
+            assert_eq!(ModelPricing::name(Some(model)), "Sonnet", "{model}");
+        }
+        // Sonnet 5 keeps its $0.20/MTok cache-read tier.
+        assert_eq!(
+            ModelPricing::for_model(Some("claude-sonnet-5")).cache_read_per_mtok,
+            0.20
+        );
+        // Sonnet 5.6 has no fast-mode surcharge; tagged tokens stay standard.
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_creation_tokens: 1_000_000,
+            cache_read_tokens: 1_000_000,
+        };
+        let cost = usage.cost_with_fast_usage(Some("claude-sonnet-5-6"), &usage);
+        assert!((cost - 14.60).abs() < 1e-9, "{cost}");
     }
 
     #[test]

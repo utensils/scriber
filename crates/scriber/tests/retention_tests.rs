@@ -762,6 +762,83 @@ fn reprice_revision_13_applies_gpt63_astra_rates_to_retained_rows() {
 }
 
 #[test]
+fn reprice_revision_14_applies_claude_5_6_rates_to_retained_rows() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("index.db");
+    seed_v5_db(
+        &db,
+        &[
+            (
+                "opus56",
+                "claude",
+                "claude-opus-5-6",
+                1_000_000,
+                1_000_000,
+                30.0,
+            ),
+            (
+                "opus56fast",
+                "claude",
+                "claude-opus-5-6",
+                2_000_000,
+                1_000_000,
+                40.0,
+            ),
+            ("sonnet56", "claude", "claude-sonnet-5-6", 0, 0, 0.20),
+            (
+                "embedded",
+                "pi",
+                "anthropic/claude-opus-5-6",
+                1_000_000,
+                0,
+                0.77,
+            ),
+        ],
+    );
+    drop(IndexStore::open_at(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE token_usage SET cost_usd = 99 WHERE cost_source = 'computed'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE token_usage SET cache_read_tokens = 1000000 WHERE model = 'claude-sonnet-5-6'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE token_usage
+         SET fast_usage = '{\"input_tokens\":1000000,\"output_tokens\":500000,\"cache_creation_tokens\":0,\"cache_read_tokens\":0}'
+         WHERE session_id = (SELECT id FROM sessions WHERE session_id = 'opus56fast')",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE sessions SET present_on_disk = 0", [])
+        .unwrap();
+    conn.execute(
+        "UPDATE meta SET value = '13' WHERE key = 'pricing_revision'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    drop(IndexStore::open_at(&db).unwrap());
+    // opus56: 1M * $4 + 1M * $20 = $24.00
+    // opus56fast: standard (1M * $4 + 0.5M * $20 = $14) + fast (1M * $8 + 0.5M * $40 = $28) = $42.00
+    // sonnet56: 1M * $0.10 cache read = $0.10
+    for (session, expected) in [("opus56", 24.0), ("opus56fast", 42.0), ("sonnet56", 0.10)] {
+        let (cost, source) = token_cost(&db, session);
+        assert_eq!(source, "computed");
+        assert!((cost - expected).abs() < 1e-9, "{session}: {cost}");
+    }
+    assert_eq!(token_cost(&db, "embedded"), (0.77, "provider".to_string()));
+    assert_eq!(
+        meta_val(&db, "pricing_revision"),
+        Some(scriber::index::PRICING_REVISION.to_string())
+    );
+}
+
+#[test]
 fn reprice_applies_astra_rates_to_retained_rows() {
     let tmp = TempDir::new().unwrap();
     let db = tmp.path().join("index.db");

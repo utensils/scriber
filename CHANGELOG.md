@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are managed by [release-plz](https://release-plz.dev/),
 which prepends each new version below from the Conventional Commits landed on `main`.
 
+## [0.19.0](https://github.com/utensils/scriber/compare/v0.18.3...v0.19.0) - 2026-12-21
+
+### Added
+
+- *(pricing)* add Claude Opus 5.6 and Sonnet 5.6 support ([#121](https://github.com/utensils/scriber/pull/121))
+
 ## [0.18.3](https://github.com/utensils/scriber/compare/v0.18.2...v0.18.3) - 2026-12-19
 
 ### Fixed

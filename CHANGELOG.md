@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are managed by [release-plz](https://release-plz.dev/),
 which prepends each new version below from the Conventional Commits landed on `main`.
 
+## [0.22.0](https://github.com/utensils/scriber/compare/v0.21.0...v0.22.0) - 2026-12-31
+
+### Added
+
+- expand to 24 harnesses, 2026–2027 pricing cards, 1h cache writes, and cross-harness telemetry ([#128](https://github.com/utensils/scriber/pull/128))
+
 ## [0.21.0](https://github.com/utensils/scriber/compare/v0.20.0...v0.21.0) - 2026-12-31
 
 ### Added

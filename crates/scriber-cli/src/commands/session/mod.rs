@@ -354,7 +354,7 @@ fn render_from_file(
     }
 
     if !stats.model_usage.is_empty() {
-        print_models_file(&stats.model_usage);
+        print_models_file(&stats);
     }
     if let Some(turn_stats) = build_turn_stats(project, &stats.turn_durations) {
         print_turn_stats(&turn_stats);

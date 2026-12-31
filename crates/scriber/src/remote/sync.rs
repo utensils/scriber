@@ -444,7 +444,7 @@ fn sync_remote_transcripts(
     let mut skip_prune: HashSet<String> = unhealthy_sqlite_providers.clone();
     skip_prune.extend(probe.errored_providers.iter().cloned());
     skip_prune.extend(classified.case_colliding_providers.iter().cloned());
-    if allow_soft_delete {
+    let pruned_providers = if allow_soft_delete {
         let managed_roots = managed_relative_roots(probe.os, &target.providers, &target.extra_dirs);
         prune_stale_mirror_files(
             mirror_dir,
@@ -452,8 +452,10 @@ fn sync_remote_transcripts(
             &classified.active_manifest,
             &skip_prune,
             probe.os,
-        )?;
-    }
+        )?
+    } else {
+        HashSet::new()
+    };
 
     // 4. Construct local mirror providers and index under `host`.
     let mut providers =
@@ -494,6 +496,18 @@ fn sync_remote_transcripts(
                 host,
                 prov_allow_soft,
             )?;
+        }
+        // Soft-delete any provider whose entire remote root was pruned from the
+        // mirror so `present_on_disk` stays accurate (e.g. deleted `~/.aider.chat.history.md`).
+        if allow_soft_delete {
+            for prov_id in &pruned_providers {
+                if !providers_synced.iter().any(|p| p == prov_id)
+                    && !probe.errored_providers.contains(prov_id)
+                    && !unhealthy_sqlite_providers.contains(prov_id)
+                {
+                    let _ = idx.soft_delete_host_provider(host, prov_id)?;
+                }
+            }
         }
         total
     };

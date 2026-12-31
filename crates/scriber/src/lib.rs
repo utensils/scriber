@@ -84,6 +84,46 @@ pub fn detect_os_hostname() -> String {
         .clone()
 }
 
+static CLI_LOCAL_HOST_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Record the validated `local_host` from a `--remotes-config` file loaded by
+/// the CLI so `local_host_name()` honors it while keeping `index` → crate root
+/// → `remote` strictly acyclic.
+pub(crate) fn set_cli_local_host_override(local_host: Option<String>) {
+    let _ = CLI_LOCAL_HOST_OVERRIDE.set(local_host);
+}
+
+/// Read only the optional `local_host` field from `remotes.json` without
+/// depending on `crate::remote`. Rejects unknown top-level keys and reserved
+/// `"all"` (full per-remote validation runs when `remote::remotes_config()`
+/// loads the file).
+fn configured_local_host_from_remotes_file() -> Option<String> {
+    if let Some(cli_override) = CLI_LOCAL_HOST_OVERRIDE.get() {
+        return cli_override
+            .as_deref()
+            .and_then(|raw| normalize_host_name(raw).ok())
+            .filter(|h| h != "all");
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RemotesHeaderOnly {
+        #[serde(default)]
+        local_host: Option<String>,
+        #[serde(default)]
+        remotes: Option<serde_json::Value>,
+    }
+    let path = std::env::var_os("SCRIBER_REMOTES_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| scriber_dir().ok().map(|d| d.join("remotes.json")))?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed: RemotesHeaderOnly = serde_json::from_str(&text).ok()?;
+    let _ = parsed.remotes;
+    let raw = parsed.local_host?;
+    let norm = normalize_host_name(&raw).ok()?;
+    (norm != "all").then_some(norm)
+}
+
 /// Resolve the display label for the local machine.
 ///
 /// Priority: `SCRIBER_HOST` env var -> `remotes.json` `local_host` -> OS hostname.
@@ -96,9 +136,7 @@ pub fn local_host_name() -> String {
     {
         return norm;
     }
-    if let Ok(cfg) = remote::remotes_config()
-        && let Some(host) = cfg.local_host
-    {
+    if let Some(host) = configured_local_host_from_remotes_file() {
         return host;
     }
     detect_os_hostname()

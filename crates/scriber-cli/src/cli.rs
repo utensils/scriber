@@ -38,6 +38,9 @@ pub enum ProviderArg {
     Crush,
     #[value(name = "openhands")]
     OpenHands,
+    Qwen,
+    Continue,
+    Aider,
 }
 
 impl From<ProviderArg> for ProviderKind {
@@ -64,6 +67,9 @@ impl From<ProviderArg> for ProviderKind {
             ProviderArg::Vibe => ProviderKind::Vibe,
             ProviderArg::Crush => ProviderKind::Crush,
             ProviderArg::OpenHands => ProviderKind::OpenHands,
+            ProviderArg::Qwen => ProviderKind::Qwen,
+            ProviderArg::Continue => ProviderKind::Continue,
+            ProviderArg::Aider => ProviderKind::Aider,
         }
     }
 }

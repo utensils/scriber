@@ -214,6 +214,7 @@ pub(crate) fn parse_pi_session(path: &Path) -> Result<ProviderRecord> {
     {
         entry.duration_ms = last.signed_duration_since(first).num_milliseconds().max(0) as u64;
     }
+    super::telemetry::derive_turn_durations_if_empty(&mut entry);
 
     Ok(entry)
 }
@@ -222,6 +223,7 @@ pub(crate) fn parse_pi_session(path: &Path) -> Result<ProviderRecord> {
 struct PiParseState {
     total_cost: f64,
     saw_cost: bool,
+    seen_files: BTreeSet<String>,
     pr_links_seen: BTreeSet<String>,
     gh_pr_tool_call_ids: BTreeSet<String>,
 }
@@ -244,6 +246,17 @@ fn accumulate_assistant(
                         && !name.is_empty()
                     {
                         entry.tool_names.push(name.to_string());
+                        let args = if !block["arguments"].is_null() {
+                            &block["arguments"]
+                        } else {
+                            &block["input"]
+                        };
+                        super::telemetry::extract_tool_modified_files(
+                            name,
+                            args,
+                            &mut state.seen_files,
+                            &mut entry.file_paths_modified,
+                        );
                     }
                     if block["name"].as_str().is_some_and(is_shell_tool)
                         && value_mentions_gh_pr(&block["arguments"])

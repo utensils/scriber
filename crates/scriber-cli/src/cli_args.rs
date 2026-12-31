@@ -12,7 +12,7 @@ use scriber_cli::ui::ColorChoice;
 #[derive(Parser)]
 #[command(
     name = "scriber",
-    about = "Query, search, and analyze coding agent sessions across 21 harnesses",
+    about = "Query, search, and analyze coding agent sessions across 24 harnesses",
     version,
     after_long_help = cli_help::ROOT_EXAMPLES
 )]

@@ -5,8 +5,9 @@ use anyhow::Result;
 use rusqlite::params;
 
 use super::helpers::{
-    CLAUDE_PROJECT_PATH_REVISION, CODEX_TOKEN_USAGE_REVISION, CORRUPT_EPOCH_DURATION_THRESHOLD_MS,
-    CURSOR_TURN_DURATION_REVISION, claude_project_from_stored_path,
+    CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_TOKEN_USAGE_REVISION,
+    CORRUPT_EPOCH_DURATION_THRESHOLD_MS, CURSOR_TURN_DURATION_REVISION,
+    PROVIDER_TELEMETRY_REVISION, claude_project_from_stored_path, encode_usage_modifiers_json,
     inherit_codex_exec_wrapper_models_tx, join_strings, now_unix_secs, reconcile_codex_copies,
 };
 use super::types::KnownFile;
@@ -15,7 +16,9 @@ use crate::providers::{Provider, ProviderRecord};
 pub(super) struct RederiveState {
     pub(super) codex_rev_key: String,
     pub(super) claude_rev_key: String,
+    pub(super) claude_usage_rev_key: String,
     pub(super) cursor_rev_key: String,
+    pub(super) telemetry_rev_key: String,
     pub(super) rederive_claude_project_paths: bool,
     pub(super) rederive_cursor_turn_durations: bool,
     pub(super) rederive_any: bool,
@@ -72,6 +75,13 @@ pub(super) fn stamp_provider_sync_meta(
                 CLAUDE_PROJECT_PATH_REVISION.to_string()
             ],
         )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                rederive.claude_usage_rev_key,
+                CLAUDE_USAGE_REVISION.to_string()
+            ],
+        )?;
     } else if provider_id == "cursor" {
         if rederive.rederive_cursor_turn_durations {
             tx.execute(
@@ -88,6 +98,16 @@ pub(super) fn stamp_provider_sync_meta(
             params![
                 rederive.cursor_rev_key,
                 CURSOR_TURN_DURATION_REVISION.to_string()
+            ],
+        )?;
+    }
+
+    if provider_id != "claude" {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                rederive.telemetry_rev_key,
+                PROVIDER_TELEMETRY_REVISION.to_string()
             ],
         )?;
     }
@@ -139,14 +159,19 @@ fn write_token_usage(
     row_id: i64,
     entry: &ProviderRecord,
 ) -> Result<()> {
+    let first_ts = entry.first_timestamp.map(|dt| dt.timestamp_millis());
     if entry.model_usage.is_empty()
-        && (entry.usage.total_tokens() > 0 || entry.cache_write_coverage.reported > 0)
+        && (entry.usage.total_tokens() > 0
+            || entry.cache_write_coverage.reported > 0
+            || entry.embedded_cost.is_some())
     {
         let coverage = entry.cache_write_coverage.for_usage(&entry.usage);
         let (cost, cost_source) = match entry.embedded_cost {
             Some(c) => (c, "provider"),
             None => (
-                entry.usage.cost_for_model(entry.model.as_deref()),
+                entry
+                    .usage
+                    .cost_for_model_at(entry.model.as_deref(), first_ts),
                 "computed",
             ),
         };
@@ -193,7 +218,10 @@ fn write_token_usage(
         models_sorted.sort_by(|a, b| a.0.cmp(b.0));
         for (model, usage) in models_sorted {
             let coverage = usage.cache_write_coverage.for_usage(&usage.usage);
-            if usage.usage.total_tokens() == 0 && (session_total_tokens > 0 || model.is_empty()) {
+            if usage.usage.total_tokens() == 0
+                && usage.embedded_cost.is_none()
+                && (session_total_tokens > 0 || model.is_empty())
+            {
                 continue;
             }
             let model_opt = if model.is_empty() {
@@ -203,18 +231,13 @@ fn write_token_usage(
             };
             let (cost, cost_source) = match usage.embedded_cost {
                 Some(c) => (c, "provider"),
-                None => (
-                    usage
-                        .usage
-                        .cost_with_fast_usage(model_opt, &usage.fast_usage),
-                    "computed",
-                ),
+                None => (usage.cost_usd(model_opt, first_ts), "computed"),
             };
-            let fast_json = if usage.fast_usage.total_tokens() == 0 {
-                None
-            } else {
-                Some(serde_json::to_string(&usage.fast_usage)?)
-            };
+            let fast_json = encode_usage_modifiers_json(
+                &usage.fast_usage,
+                usage.cache_creation_1h_tokens,
+                usage.fast_cache_creation_1h_tokens,
+            )?;
             stmt.execute(params![
                 row_id,
                 model_opt,

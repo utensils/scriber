@@ -15,6 +15,11 @@ pub struct ModelSessionStats {
     pub cache_write_coverage: crate::types::CacheWriteCoverage,
     /// Subset explicitly recorded as speed="fast"; preserved for repricing.
     pub fast_usage: TokenUsage,
+    /// Subset of `usage.cache_creation_tokens` explicitly recorded as Claude
+    /// 1-hour ephemeral cache writes (`ephemeral_1h_input_tokens`, 2.0× input).
+    pub cache_creation_1h_tokens: u64,
+    /// Subset of `cache_creation_1h_tokens` recorded under `speed="fast"`.
+    pub fast_cache_creation_1h_tokens: u64,
     pub assistant_message_count: u64,
     pub inference_geos: BTreeSet<String>,
     pub service_tiers: BTreeSet<String>,
@@ -34,6 +39,22 @@ impl ModelSessionStats {
         } else {
             Some(self.speed_sum / self.speed_samples as f64)
         }
+    }
+
+    /// Authoritative cost calculation for this model bucket, honoring
+    /// `embedded_cost`, effective-date schedules, Claude fast mode, and 1-hour
+    /// ephemeral cache writes.
+    pub fn cost_usd(&self, model: Option<&str>, timestamp_ms: Option<i64>) -> f64 {
+        if let Some(c) = self.embedded_cost {
+            return c;
+        }
+        self.usage.cost_with_usage_details(
+            model,
+            &self.fast_usage,
+            self.cache_creation_1h_tokens,
+            self.fast_cache_creation_1h_tokens,
+            timestamp_ms,
+        )
     }
 }
 
@@ -66,8 +87,9 @@ pub struct SessionStats {
 
 impl SessionStats {
     pub fn cost_usd(&self) -> f64 {
+        let ts_ms = self.first_timestamp.map(|dt| dt.timestamp_millis());
         if self.model_usage.is_empty() {
-            return self.usage.cost_for_model(self.model.as_deref());
+            return self.usage.cost_for_model_at(self.model.as_deref(), ts_ms);
         }
         self.model_usage
             .iter()
@@ -77,7 +99,7 @@ impl SessionStats {
                 } else {
                     Some(model.as_str())
                 };
-                stats.usage.cost_with_fast_usage(model, &stats.fast_usage)
+                stats.cost_usd(model, ts_ms)
             })
             .sum()
     }
@@ -152,6 +174,8 @@ impl SessionStats {
             entry.inference_geos.extend(stats.inference_geos);
             entry.service_tiers.extend(stats.service_tiers);
             entry.fast_usage.add(&stats.fast_usage);
+            entry.cache_creation_1h_tokens += stats.cache_creation_1h_tokens;
+            entry.fast_cache_creation_1h_tokens += stats.fast_cache_creation_1h_tokens;
             entry.speed_sum += stats.speed_sum;
             entry.speed_samples += stats.speed_samples;
             entry.iterations += stats.iterations;

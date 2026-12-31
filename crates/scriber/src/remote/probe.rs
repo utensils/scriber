@@ -52,7 +52,7 @@ pub fn probe_remote(target: &RemoteTarget) -> Result<RemoteProbe> {
 }
 
 /// Build the static POSIX `sh` probe script fed to `sh -s` over stdin.
-fn build_probe_script(
+pub(super) fn build_probe_script(
     filter_providers: &[ProviderKind],
     extra_dirs: &BTreeMap<String, Vec<String>>,
 ) -> Result<String> {
@@ -109,6 +109,26 @@ emit_file() {
   prov="$1"
   f="$2"
   [ -f "$f" ] && printf '%s\t%s\0' "$prov" "$f"
+}
+emit_find_aider() {
+  root="$1"
+  if [ -f "$root" ]; then
+    emit_file aider "$root"
+    return 0
+  fi
+  [ -d "$root" ] || return 0
+  emit_file aider "$root/.aider.chat.history.md"
+  tmp_out=$(mktemp)
+  find "$root" -mindepth 1 -maxdepth 6 '(' -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name dist -o -name build -o -name .next -o -name .cache -o -name vendor ')' -prune -o -type f -name '.aider.chat.history.md' -print >"$tmp_out" 2>/dev/null
+  rc=$?
+  while IFS= read -r f; do
+    f="${f#./}"
+    [ -n "$f" ] && [ "$f" != "$root/.aider.chat.history.md" ] && printf 'aider\t%s\0' "$f"
+  done <"$tmp_out"
+  rm -f "$tmp_out"
+  if [ "$rc" -ne 0 ]; then
+    printf 'ROOT_ERR\taider\0'
+  fi
 }
 "#,
     );
@@ -189,6 +209,7 @@ done
   emit_file cursor "$base/globalStorage/state.vscdb-wal"
   emit_find cursor "$base/workspaceStorage" '(' -name 'workspace.json' -o -name 'state.vscdb' -o -name 'state.vscdb-wal' ')'
 done
+emit_find cursor '.cursor/projects' '(' -path '*/agent-transcripts/*.jsonl' -o -path '*/agent-transcripts/*.json' ')'
 "#,
         );
     }
@@ -216,10 +237,17 @@ done
     }
     if want(ProviderKind::Kiro) {
         s.push_str("emit_find kiro '.kiro/sessions/cli' -name '*.jsonl'\n");
+        s.push_str("emit_find kiro '.aws/amazonq' -name '*.jsonl'\n");
+        s.push_str("emit_file kiro '.aws/amazonq/data.sqlite3'\n");
+        s.push_str("emit_file kiro '.aws/amazonq/data.sqlite3-wal'\n");
         s.push_str("emit_file kiro '.local/share/kiro-cli/data.sqlite3'\n");
         s.push_str("emit_file kiro '.local/share/kiro-cli/data.sqlite3-wal'\n");
+        s.push_str("emit_file kiro '.local/share/amazon-q/data.sqlite3'\n");
+        s.push_str("emit_file kiro '.local/share/amazon-q/data.sqlite3-wal'\n");
         s.push_str("emit_file kiro 'Library/Application Support/kiro-cli/data.sqlite3'\n");
         s.push_str("emit_file kiro 'Library/Application Support/kiro-cli/data.sqlite3-wal'\n");
+        s.push_str("emit_file kiro 'Library/Application Support/amazon-q/data.sqlite3'\n");
+        s.push_str("emit_file kiro 'Library/Application Support/amazon-q/data.sqlite3-wal'\n");
     }
     if want(ProviderKind::Vibe) {
         s.push_str("emit_find vibe '.vibe/logs/session' '(' -name 'messages.jsonl' -o -name 'meta.json' ')'\n");
@@ -231,6 +259,16 @@ done
     if want(ProviderKind::OpenHands) {
         s.push_str("emit_find openhands '.openhands/conversations' '(' -name 'base_state.json' -o -path '*/events/*.json' ')'\n");
         s.push_str("emit_find openhands '.openhands/agent-canvas/dev_conversations' '(' -name 'base_state.json' -o -path '*/events/*.json' ')'\n");
+    }
+    if want(ProviderKind::Qwen) {
+        s.push_str("emit_find qwen '.qwen/projects' '(' -path '*/chats/*.jsonl' -o -path '*/chats/*.json' -o -name '.project_root' ')'\n");
+        s.push_str("emit_find qwen '.qwen/tmp' '(' -path '*/chats/session-*.json' -o -path '*/chats/session-*.jsonl' -o -name '.project_root' ')'\n");
+    }
+    if want(ProviderKind::Continue) {
+        s.push_str("emit_find continue '.continue/sessions' -name '*.json'\n");
+    }
+    if want(ProviderKind::Aider) {
+        s.push_str("emit_file aider '.aider.chat.history.md'\n");
     }
 
     // Extra user-configured directories relative to remote `$HOME`.
@@ -248,9 +286,13 @@ done
         for dir in dirs {
             let clean = validate_remote_rel_path(dir)?;
             let escaped = sh_single_quote(&clean);
-            s.push_str(&format!(
-                "emit_find {prov_id} {escaped} '(' -name '*.jsonl' -o -name '*.jsonl.zst' -o -name '*.json' -o -name '*.db' -o -name '*.db-wal' ')'\n"
-            ));
+            if kind == ProviderKind::Aider {
+                s.push_str(&format!("emit_find_aider {escaped}\n"));
+            } else {
+                s.push_str(&format!(
+                    "emit_find {prov_id} {escaped} '(' -name '*.jsonl' -o -name '*.jsonl.zst' -o -name '*.json' -o -name '*.db' -o -name '*.db-wal' ')'\n"
+                ));
+            }
         }
     }
 

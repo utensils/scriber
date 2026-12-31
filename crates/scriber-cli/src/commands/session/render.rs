@@ -1,6 +1,6 @@
 use crate::ui::{self, Col, SmartCell, SmartTable};
 use scriber::index::{SessionModelUsageRow, StopReasonRow, ToolRow, TurnStatsRow};
-use scriber::parser::{ModelSessionStats, SessionStats};
+use scriber::parser::SessionStats;
 
 use super::json::model_stats_rows;
 
@@ -91,11 +91,9 @@ pub(super) fn print_models_indexed(rows: &[SessionModelUsageRow]) {
     println!("{table}");
 }
 
-pub(super) fn print_models_file(rows: &std::collections::BTreeMap<String, ModelSessionStats>) {
-    let rows = model_stats_rows(&SessionStats {
-        model_usage: rows.clone(),
-        ..SessionStats::default()
-    });
+pub(super) fn print_models_file(stats: &SessionStats) {
+    let ts_ms = stats.first_timestamp.map(|d| d.timestamp_millis());
+    let rows = model_stats_rows(stats);
     println!("\n{}", ui::section_title("Models"));
     let mut table = SmartTable::new(vec![
         Col::flex_end("Model", 12).max_width(28),
@@ -114,10 +112,7 @@ pub(super) fn print_models_file(rows: &std::collections::BTreeMap<String, ModelS
             SmartCell::tokens(row.usage.output_tokens),
             SmartCell::tokens(row.usage.cache_creation_tokens),
             SmartCell::tokens(row.usage.cache_read_tokens),
-            SmartCell::cost(
-                row.usage
-                    .cost_with_fast_usage(Some(&model), &row.fast_usage),
-            ),
+            SmartCell::cost(row.cost_usd(Some(&model), ts_ms)),
         ]);
     }
     println!("{table}");

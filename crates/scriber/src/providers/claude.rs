@@ -70,7 +70,7 @@ impl SessionProvider for ClaudeProvider {
 // already counted for that API response so streaming chunks never double-count
 // yet upward updates on later blocks are still captured accurately.
 struct SeenMessage {
-    counts: (u64, u64, u64, u64),
+    counts: (u64, u64, u64, u64, u64),
     usage_model: Option<String>,
     writes: Option<u64>,
 }
@@ -84,7 +84,7 @@ struct SeenMessage {
 /// of the same API response.
 pub fn parse_claude_session(path: &Path) -> Result<ProviderRecord> {
     let mut entry = ProviderRecord::default();
-    let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut seen_assistant_ids = HashMap::<String, SeenMessage>::new();
 
     stream_records(path, |record| {
@@ -111,6 +111,7 @@ pub fn parse_claude_session(path: &Path) -> Result<ProviderRecord> {
     {
         entry.duration_ms = last.signed_duration_since(first).num_milliseconds().max(0) as u64;
     }
+    super::telemetry::normalize_record_modified_files(&mut entry);
 
     Ok(entry)
 }
@@ -118,7 +119,7 @@ pub fn parse_claude_session(path: &Path) -> Result<ProviderRecord> {
 fn apply_claude_record(
     entry: &mut ProviderRecord,
     record: &serde_json::Value,
-    seen_files: &mut std::collections::HashSet<String>,
+    seen_files: &mut std::collections::BTreeSet<String>,
     seen_assistant_ids: &mut HashMap<String, SeenMessage>,
 ) {
     if entry.project_display.is_empty()
@@ -150,7 +151,13 @@ fn apply_claude_record(
 
     match record["type"].as_str().unwrap_or("") {
         "assistant" => {
-            apply_assistant_record(entry, &record["message"], timestamp_ms, seen_assistant_ids);
+            apply_assistant_record(
+                entry,
+                &record["message"],
+                timestamp_ms,
+                seen_files,
+                seen_assistant_ids,
+            );
         }
         "user" => apply_user_record(entry, record, timestamp_ms),
         other => apply_other_claude_record(entry, other, record, timestamp_str, seen_files),
@@ -162,11 +169,15 @@ fn dedup_assistant_usage(
     usage: &serde_json::Value,
     model: &mut String,
     seen_assistant_ids: &mut HashMap<String, SeenMessage>,
-) -> (bool, u64, u64, u64, u64, Option<u64>) {
+) -> (bool, u64, u64, u64, u64, u64, Option<u64>) {
     let raw_input = usage["input_tokens"].as_u64().unwrap_or(0);
     let raw_output = usage["output_tokens"].as_u64().unwrap_or(0);
     let writes = usage["cache_creation_input_tokens"].as_u64();
     let raw_cache_creation = writes.unwrap_or(0);
+    let raw_cache_1h = usage["cache_creation"]["ephemeral_1h_input_tokens"]
+        .as_u64()
+        .unwrap_or(0)
+        .min(raw_cache_creation);
     let raw_cache_read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
 
     // Deduplicate multi-block streaming lines sharing `message.id`:
@@ -178,6 +189,7 @@ fn dedup_assistant_usage(
             raw_input,
             raw_output,
             raw_cache_creation,
+            raw_cache_1h,
             raw_cache_read,
             writes,
         );
@@ -193,22 +205,30 @@ fn dedup_assistant_usage(
                 seen.usage_model = Some(model.clone());
             }
             seen.writes = seen.writes.or(writes);
-            let (prev_in, prev_out, prev_cw, prev_cr) = &mut seen.counts;
+            let (prev_in, prev_out, prev_cw, prev_cw_1h, prev_cr) = &mut seen.counts;
             let d_in = raw_input.saturating_sub(*prev_in);
             let d_out = raw_output.saturating_sub(*prev_out);
             let d_cw = raw_cache_creation.saturating_sub(*prev_cw);
+            let d_cw_1h = raw_cache_1h.saturating_sub(*prev_cw_1h);
             let d_cr = raw_cache_read.saturating_sub(*prev_cr);
             *prev_in = (*prev_in).max(raw_input);
             *prev_out = (*prev_out).max(raw_output);
             *prev_cw = (*prev_cw).max(raw_cache_creation);
+            *prev_cw_1h = (*prev_cw_1h).max(raw_cache_1h);
             *prev_cr = (*prev_cr).max(raw_cache_read);
-            (false, d_in, d_out, d_cw, d_cr, writes)
+            (false, d_in, d_out, d_cw, d_cw_1h, d_cr, writes)
         }
         None => {
             seen_assistant_ids.insert(
                 id.to_string(),
                 SeenMessage {
-                    counts: (raw_input, raw_output, raw_cache_creation, raw_cache_read),
+                    counts: (
+                        raw_input,
+                        raw_output,
+                        raw_cache_creation,
+                        raw_cache_1h,
+                        raw_cache_read,
+                    ),
                     usage_model: usage.is_object().then(|| model.to_owned()),
                     writes,
                 },
@@ -218,6 +238,7 @@ fn dedup_assistant_usage(
                 raw_input,
                 raw_output,
                 raw_cache_creation,
+                raw_cache_1h,
                 raw_cache_read,
                 writes,
             )
@@ -229,6 +250,7 @@ fn apply_assistant_record(
     entry: &mut ProviderRecord,
     msg: &serde_json::Value,
     timestamp_ms: Option<i64>,
+    seen_files: &mut std::collections::BTreeSet<String>,
     seen_assistant_ids: &mut HashMap<String, SeenMessage>,
 ) {
     let msg_id = msg["id"].as_str().filter(|id| !id.is_empty());
@@ -241,8 +263,15 @@ fn apply_assistant_record(
 
     let usage = &msg["usage"];
     let mut model = msg["model"].as_str().unwrap_or("").to_owned();
-    let (is_new_msg, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, writes) =
-        dedup_assistant_usage(msg_id, usage, &mut model, seen_assistant_ids);
+    let (
+        is_new_msg,
+        input_tokens,
+        output_tokens,
+        cache_creation_tokens,
+        cache_creation_1h_tokens,
+        cache_read_tokens,
+        writes,
+    ) = dedup_assistant_usage(msg_id, usage, &mut model, seen_assistant_ids);
 
     if is_new_msg {
         entry.message_count += 1;
@@ -272,6 +301,7 @@ fn apply_assistant_record(
     model_stats.usage.input_tokens += input_tokens;
     model_stats.usage.output_tokens += output_tokens;
     model_stats.usage.cache_creation_tokens += cache_creation_tokens;
+    model_stats.cache_creation_1h_tokens += cache_creation_1h_tokens;
     model_stats.usage.cache_read_tokens += cache_read_tokens;
     if usage["speed"].as_str() == Some("fast") {
         model_stats.fast_usage.add(&crate::types::TokenUsage {
@@ -280,6 +310,7 @@ fn apply_assistant_record(
             cache_creation_tokens,
             cache_read_tokens,
         });
+        model_stats.fast_cache_creation_1h_tokens += cache_creation_1h_tokens;
     }
     if is_new_msg {
         model_stats.assistant_message_count += 1;
@@ -307,13 +338,14 @@ fn apply_assistant_record(
             .or_insert(0) += 1;
     }
 
-    apply_assistant_content(entry, &msg["content"], timestamp_ms);
+    apply_assistant_content(entry, &msg["content"], timestamp_ms, seen_files);
 }
 
 fn apply_assistant_content(
     entry: &mut ProviderRecord,
     content_val: &serde_json::Value,
     timestamp_ms: Option<i64>,
+    seen_files: &mut std::collections::BTreeSet<String>,
 ) {
     let mut text_parts: Vec<String> = Vec::new();
     if let Some(content) = content_val.as_array() {
@@ -322,6 +354,12 @@ fn apply_assistant_content(
                 Some("tool_use") => {
                     if let Some(name) = block["name"].as_str() {
                         entry.tool_names.push(name.to_string());
+                        super::telemetry::extract_tool_modified_files(
+                            name,
+                            &block["input"],
+                            seen_files,
+                            &mut entry.file_paths_modified,
+                        );
                     }
                 }
                 Some("text") => {
@@ -379,7 +417,7 @@ fn apply_other_claude_record(
     record_type: &str,
     record: &serde_json::Value,
     timestamp_str: Option<&str>,
-    seen_files: &mut std::collections::HashSet<String>,
+    seen_files: &mut std::collections::BTreeSet<String>,
 ) {
     match record_type {
         "system" => {

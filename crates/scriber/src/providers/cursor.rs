@@ -22,6 +22,7 @@ use super::{DiscoveredFile, MessageForFts, ProviderRecord, SessionProvider, expa
 
 pub struct CursorProvider {
     user_dirs: Vec<PathBuf>,
+    cli_projects_dir: Option<PathBuf>,
     /// Per-composer `(value_len, last_updated_ms)` cached during `enumerate()`
     /// so `source_fingerprint()` is O(1) and avoids whole-DB invalidation.
     fingerprints: Mutex<HashMap<PathBuf, (i64, i64)>>,
@@ -29,23 +30,40 @@ pub struct CursorProvider {
 
 impl CursorProvider {
     pub fn new() -> Result<Self> {
-        let user_dirs = if let Ok(v) = std::env::var("SCRIBER_CURSOR_DIR")
+        let (user_dirs, cli_projects_dir) = if let Ok(v) = std::env::var("SCRIBER_CURSOR_DIR")
             && !v.trim().is_empty()
         {
-            vec![expand_home(v.trim())?]
+            let dir = expand_home(v.trim())?;
+            let cli = super::cursor_cli::resolve_cli_projects_dir(&dir);
+            (vec![dir], cli)
         } else {
+            let home = dirs::home_dir().context("could not find home directory")?;
             let config = dirs::config_dir().context("could not find config directory")?;
-            vec![config.join("Cursor").join("User")]
+            (
+                vec![config.join("Cursor").join("User")],
+                Some(super::cursor_cli::cursor_cli_projects_dir(&home)),
+            )
         };
         Ok(Self {
             user_dirs,
+            cli_projects_dir,
             fingerprints: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn at(user_dir: PathBuf) -> Self {
+        let cli_projects_dir = super::cursor_cli::resolve_cli_projects_dir(&user_dir);
         Self {
             user_dirs: vec![user_dir],
+            cli_projects_dir,
+            fingerprints: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn at_with_cli(user_dir: PathBuf, cli_projects_dir: Option<PathBuf>) -> Self {
+        Self {
+            user_dirs: vec![user_dir],
+            cli_projects_dir,
             fingerprints: Mutex::new(HashMap::new()),
         }
     }
@@ -67,10 +85,17 @@ impl SessionProvider for CursorProvider {
 
     fn enabled(&self) -> bool {
         self.user_dirs.iter().any(|d| state_db_path(d).is_file())
+            || self.cli_projects_dir.as_ref().is_some_and(|d| d.is_dir())
     }
 
     fn root_dirs(&self) -> Vec<PathBuf> {
-        self.user_dirs.clone()
+        let mut roots = self.user_dirs.clone();
+        if let Some(ref cli) = self.cli_projects_dir
+            && cli.is_dir()
+        {
+            roots.push(cli.clone());
+        }
+        roots
     }
 
     fn enumerate(&self) -> Result<Vec<DiscoveredFile>> {
@@ -135,7 +160,7 @@ impl SessionProvider for CursorProvider {
                 let Some(composer_id) = key.strip_prefix("composerData:") else {
                     continue;
                 };
-                if composer_id.is_empty() {
+                if composer_id.is_empty() || composer_id.starts_with("empty-state-") {
                     continue;
                 }
                 let (bcount, blen) = bubble_stats.get(composer_id).copied().unwrap_or((0, 0));
@@ -155,6 +180,23 @@ impl SessionProvider for CursorProvider {
             }
         }
 
+        if let Some(ref cli_dir) = self.cli_projects_dir
+            && cli_dir.is_dir()
+        {
+            let seen_ide: BTreeSet<String> =
+                files.iter().filter_map(|f| f.source_key.clone()).collect();
+            for cli_file in super::cursor_cli::enumerate_cursor_cli_transcripts(cli_dir) {
+                if cli_file
+                    .source_key
+                    .as_ref()
+                    .is_some_and(|k| seen_ide.contains(k))
+                {
+                    continue;
+                }
+                files.push(cli_file);
+            }
+        }
+
         if let Ok(mut guard) = self.fingerprints.lock() {
             *guard = fp_cache;
         }
@@ -163,6 +205,14 @@ impl SessionProvider for CursorProvider {
     }
 
     fn source_fingerprint(&self, file: &DiscoveredFile) -> Result<(i64, i64)> {
+        if super::cursor_cli::is_cursor_cli_file(&file.path) {
+            let meta = std::fs::metadata(&file.path)?;
+            let mtime = meta
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs() as i64;
+            return Ok((meta.len() as i64, mtime));
+        }
         if let Ok(guard) = self.fingerprints.lock()
             && let Some(&fp) = guard.get(&file.path)
         {
@@ -210,6 +260,9 @@ impl SessionProvider for CursorProvider {
     }
 
     fn parse(&self, file: &DiscoveredFile) -> Result<ProviderRecord> {
+        if super::cursor_cli::is_cursor_cli_file(&file.path) {
+            return super::cursor_cli::parse_cursor_cli_transcript(file);
+        }
         let db_path = file.path.parent().context("missing Cursor state.vscdb")?;
         let composer_id = file
             .path

@@ -7,7 +7,10 @@ directly — it's an implementation detail — but a few things are worth knowin
 
 ```
 ~/.scriber/
-├── index.db          # SQLite, schema_version = 10
+├── index.db          # SQLite, schema_version = 14 (zstd + contentless FTS5)
+├── config.json       # optional extra session_dirs, projects, monthly_budget_usd, pricing_overrides
+├── remotes.json      # optional multi-host SSH remote sync configuration
+├── remotes/          # narrow per-host transcript mirrors (`scriber sync --remote`)
 └── debug/            # only when you use `scriber watch`
     └── latest.log
 ```
@@ -17,18 +20,20 @@ on first use.
 
 ## Sync semantics
 
-The index covers all six providers. Each is synced independently with its own
+The index covers all 24 providers. Each is synced independently with its own
 staleness window and data-root stamp.
 
-| Trigger                            | What happens                                                |
-| ---------------------------------- | ----------------------------------------------------------- |
-| First run of any read command      | Full scan of every provider's transcripts, populate tables. |
-| Subsequent runs, last sync ≤ 5 min | Use the cached index as-is.                                 |
-| Subsequent runs, last sync > 5 min | Incremental per-provider sync — add new, update changed.    |
-| `scriber sync`                     | Force a sync of every provider right now (incremental).     |
-| `scriber sync --rebuild`           | Wipe the database and rebuild from scratch.                 |
+| Trigger                            | What happens                                                                 |
+| ---------------------------------- | ---------------------------------------------------------------------------- |
+| First run of any read command      | Full scan of every installed provider's transcripts, populate tables.        |
+| Subsequent runs, last sync ≤ 5 min | Use the cached index as-is.                                                  |
+| Subsequent runs, last sync > 5 min | Incremental per-provider sync — add new, update changed.                     |
+| `scriber sync`                     | Force an incremental sync of every local provider plus `auto_sync` remotes.  |
+| `scriber sync --repair-rollups`    | Non-destructively recompute materialized session rollups & refresh triggers. |
+| `scriber sync --merge <db>`        | Read-only merge of another workstation's `index.db` into this index.         |
+| `scriber sync --rebuild`           | Wipe the local host (or `--all-hosts`) and rebuild from disk.                |
 
-The staleness window is `STALE_SECS = 300` in `crates/scriber/src/index.rs`.
+The staleness window is `STALE_SECS = 300` in `crates/scriber/src/index/helpers.rs`.
 
 ## How incremental sync works
 

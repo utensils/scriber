@@ -395,35 +395,16 @@ impl IndexStore {
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let unfiltered = project_filter.is_none() && filter.is_unfiltered();
         let top_sql = Self::sql_file_mods_top(unfiltered, &pred);
-        let top_binds = if unfiltered {
-            vec![
-                path_pat.clone(),
-                path_pat.clone(),
-                SqlValue::Integer(limit as i64),
-            ]
-        } else {
-            let fp = opt_like(project_filter);
-            let mut b: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp, path_pat.clone(), path_pat];
-            b.extend(pred_params.clone());
-            b.push(SqlValue::Integer(limit as i64));
-            b
-        };
-        let mut top_stmt = self.conn.prepare(&top_sql)?;
-        let top_files: Vec<(String, i64, i64)> = top_stmt
-            .query_map(params_from_iter(top_binds), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        if top_files.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Pass 2: enrich only the winning `<= limit` files with `last_touched`
-        // and dominant `top_project` via `idx_file_mods_path`.
+        // Pass 1 fetches candidate file paths using the covering-index fast
+        // path (`sql_file_mods_top`), then Pass 2 splits each candidate by
+        // `s.project_name` so repo-relative paths (`Cargo.toml`, `src/lib.rs`)
+        // in different repositories never merge. Widen the candidate window if
+        // needed until no unseen file path can outrank the `limit`-th result.
         let fp = opt_like(project_filter);
         let detail_sql = format!(
-            r#"SELECT s.project_name, COUNT(*) AS proj_cnt, MAX(s.last_timestamp) AS last_ts
+            r#"SELECT s.project_name, COUNT(*) AS proj_cnt,
+                      COUNT(DISTINCT fm.session_rowid) AS proj_ds,
+                      MAX(s.last_timestamp) AS last_ts
                FROM file_modifications fm
                JOIN sessions s ON s.id = fm.session_rowid
                WHERE fm.file_path = ?
@@ -431,37 +412,83 @@ impl IndexStore {
                GROUP BY s.project_name
                ORDER BY proj_cnt DESC, s.project_name ASC"#
         );
+        let mut top_stmt = self.conn.prepare(&top_sql)?;
         let mut detail_stmt = self.conn.prepare(&detail_sql)?;
-        let mut out = Vec::with_capacity(top_files.len());
-        for (file_path, modification_count, distinct_session_count) in top_files {
-            let mut b: Vec<SqlValue> = vec![
-                SqlValue::Text(file_path.clone()),
-                fp.clone(),
-                fp.clone(),
-                fp.clone(),
-            ];
-            b.extend(pred_params.clone());
-            let mut top_project: Option<String> = None;
-            let mut last_touched: Option<i64> = None;
-            let mut rows = detail_stmt.query(params_from_iter(b))?;
-            while let Some(r) = rows.next()? {
-                let proj: String = r.get(0)?;
-                let ts: Option<i64> = r.get(2)?;
-                if top_project.is_none() {
-                    top_project = Some(proj);
-                }
-                if let Some(t) = ts {
-                    last_touched = Some(last_touched.map_or(t, |prev| prev.max(t)));
+
+        let mut candidate_limit = limit.saturating_mul(4).max(32);
+        let mut out = Vec::new();
+        loop {
+            let top_binds = if unfiltered {
+                vec![
+                    path_pat.clone(),
+                    path_pat.clone(),
+                    SqlValue::Integer(candidate_limit as i64),
+                ]
+            } else {
+                let mut b: Vec<SqlValue> = vec![
+                    fp.clone(),
+                    fp.clone(),
+                    fp.clone(),
+                    path_pat.clone(),
+                    path_pat.clone(),
+                ];
+                b.extend(pred_params.clone());
+                b.push(SqlValue::Integer(candidate_limit as i64));
+                b
+            };
+            let top_files: Vec<(String, i64, i64)> = top_stmt
+                .query_map(params_from_iter(top_binds), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            out.clear();
+            for (file_path, _, _) in &top_files {
+                let mut b: Vec<SqlValue> = vec![
+                    SqlValue::Text(file_path.clone()),
+                    fp.clone(),
+                    fp.clone(),
+                    fp.clone(),
+                ];
+                b.extend(pred_params.clone());
+                let mut rows = detail_stmt.query(params_from_iter(b))?;
+                while let Some(r) = rows.next()? {
+                    let proj: String = r.get(0)?;
+                    let proj_cnt: i64 = r.get(1)?;
+                    let proj_ds: i64 = r.get(2)?;
+                    let last_touched: Option<i64> = r.get(3)?;
+                    out.push(FileModRow {
+                        file_path: file_path.clone(),
+                        modification_count: proj_cnt,
+                        distinct_session_count: proj_ds,
+                        last_touched_timestamp_ms: last_touched,
+                        top_project: (!proj.is_empty()).then_some(proj),
+                    });
                 }
             }
-            out.push(FileModRow {
-                file_path,
-                modification_count,
-                distinct_session_count,
-                last_touched_timestamp_ms: last_touched,
-                top_project,
+            out.sort_by(|a, b| {
+                b.modification_count
+                    .cmp(&a.modification_count)
+                    .then_with(|| a.file_path.cmp(&b.file_path))
+                    .then_with(|| a.top_project.cmp(&b.top_project))
             });
+
+            let exhausted = top_files.len() < candidate_limit;
+            let min_unseen_upper_bound = top_files.last().map(|(_, cnt, _)| *cnt).unwrap_or(0);
+            let kth_count = if limit > 0 {
+                out.get(limit - 1).map(|r| r.modification_count)
+            } else {
+                Some(i64::MAX)
+            };
+            if exhausted
+                || candidate_limit >= 16_384
+                || kth_count.is_some_and(|k| k > min_unseen_upper_bound)
+            {
+                break;
+            }
+            candidate_limit = candidate_limit.saturating_mul(4).min(16_384);
         }
+        out.truncate(limit);
         Ok(out)
     }
 

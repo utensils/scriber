@@ -521,13 +521,29 @@ pub(super) fn prune_stale_mirror_files(
     active_manifest: &HashSet<String>,
     skip_providers: &HashSet<String>,
     _os: RemoteOs,
-) -> Result<()> {
+) -> Result<HashSet<String>> {
+    let mut pruned_providers = HashSet::new();
     for (prov_id, rel_root) in managed_roots {
         if skip_providers.contains(prov_id) {
             continue;
         }
         let abs_root = mirror_dir.join(rel_root);
-        if !abs_root.exists() {
+        let Ok(root_meta) = std::fs::symlink_metadata(&abs_root) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&abs_root);
+            pruned_providers.insert(prov_id.clone());
+            continue;
+        }
+        if !root_meta.is_dir() {
+            if let Ok(rel) = abs_root.strip_prefix(mirror_dir) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !active_manifest.contains(&rel_str) {
+                    let _ = std::fs::remove_file(&abs_root);
+                    pruned_providers.insert(prov_id.clone());
+                }
+            }
             continue;
         }
         let mut stack = vec![abs_root];
@@ -548,12 +564,13 @@ pub(super) fn prune_stale_mirror_files(
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     if !active_manifest.contains(&rel_str) {
                         let _ = std::fs::remove_file(&path);
+                        pruned_providers.insert(prov_id.clone());
                     }
                 }
             }
         }
     }
-    Ok(())
+    Ok(pruned_providers)
 }
 
 pub(super) struct MirrorLockGuard {

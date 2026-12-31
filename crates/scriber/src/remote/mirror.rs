@@ -6,10 +6,11 @@ use anyhow::Result;
 use super::specs::{REMOTE_PROVIDER_SPECS, RemoteOs, validate_remote_rel_path};
 use crate::filter::ProviderKind;
 use crate::providers::{
-    AntigravityProvider, ClaudeProvider, ClineProvider, CodexProvider, CopilotProvider,
-    CopilotVscodeProvider, CrushProvider, CursorProvider, DroidProvider, GeminiProvider,
-    GooseProvider, KiloProvider, KiroProvider, OmpProvider, OpenClawProvider, OpenCodeProvider,
-    OpenHandsProvider, PiProvider, Provider, RooProvider, VibeProvider, ZedProvider,
+    AiderProvider, AntigravityProvider, ClaudeProvider, ClineProvider, CodexProvider,
+    ContinueProvider, CopilotProvider, CopilotVscodeProvider, CrushProvider, CursorProvider,
+    DroidProvider, GeminiProvider, GooseProvider, KiloProvider, KiroProvider, OmpProvider,
+    OpenClawProvider, OpenCodeProvider, OpenHandsProvider, PiProvider, Provider, QwenProvider,
+    RooProvider, VibeProvider, ZedProvider,
 };
 use crate::store::SessionStore;
 
@@ -83,9 +84,18 @@ pub fn build_mirror_providers(
         RemoteOs::MacOs => "Library/Application Support/Cursor/User",
         _ => ".config/Cursor/User",
     };
-    b.push_single(ProviderKind::Cursor, "cursor", cursor_rel, |r| {
-        Provider::Cursor(CursorProvider::at(r))
-    });
+    let cursor_cli_dir = mirror_dir.join(".cursor/projects");
+    let cursor_ide_dir = mirror_dir.join(cursor_rel);
+    if b.want(ProviderKind::Cursor)
+        && (cursor_ide_dir.exists()
+            || cursor_cli_dir.exists()
+            || b.extra_dirs.contains_key("cursor"))
+    {
+        let cli_opt = cursor_cli_dir.is_dir().then_some(cursor_cli_dir);
+        let p = Provider::Cursor(CursorProvider::at_with_cli(cursor_ide_dir, cli_opt));
+        let p = b.attach_extras(p, "cursor");
+        b.out.push(p);
+    }
     b.push_single(
         ProviderKind::Goose,
         "goose",
@@ -121,6 +131,41 @@ pub fn build_mirror_providers(
         ".openhands/agent-canvas/dev_conversations",
         |r| Provider::OpenHands(OpenHandsProvider::at(r)),
     );
+    b.push_existing(
+        ProviderKind::Qwen,
+        "qwen",
+        &[".qwen/projects", ".qwen/tmp"],
+        |r| Provider::Qwen(QwenProvider::at(r)),
+    );
+    b.push_single(
+        ProviderKind::Continue,
+        "continue",
+        ".continue/sessions",
+        |r| Provider::Continue(ContinueProvider::at(r)),
+    );
+    if b.want(ProviderKind::Aider) {
+        let mut aider_roots = Vec::new();
+        let default_file = mirror_dir.join(".aider.chat.history.md");
+        if default_file.exists() {
+            aider_roots.push(default_file);
+        }
+        if let Some(extras) = extra_dirs.get("aider") {
+            for rel in extras {
+                if let Ok(clean) = validate_remote_rel_path(rel) {
+                    let p = mirror_dir.join(clean);
+                    if p.exists() {
+                        aider_roots.push(p);
+                    }
+                }
+            }
+        }
+        if !aider_roots.is_empty() {
+            b.out.push(Provider::Aider(AiderProvider::at_mirrored(
+                aider_roots,
+                mirror_dir.to_path_buf(),
+            )));
+        }
+    }
 
     Ok(b.out)
 }

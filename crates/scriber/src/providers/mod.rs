@@ -17,14 +17,17 @@ use crate::parser::ModelSessionStats;
 use crate::types::TokenUsage;
 
 mod additional;
+pub mod aider;
 pub mod antigravity;
 pub mod claude;
 pub mod cline;
 pub mod codex;
+pub mod continue_dev;
 pub mod copilot;
 pub mod copilot_vscode;
 pub mod crush;
 pub mod cursor;
+mod cursor_cli;
 pub mod droid;
 pub mod gemini;
 pub mod goose;
@@ -36,13 +39,17 @@ pub mod opencode;
 pub mod openhands;
 pub mod pi;
 pub(crate) mod pr;
+pub mod qwen;
+pub(crate) mod telemetry;
 pub mod vibe;
 pub mod zed;
 
+pub use aider::AiderProvider;
 pub use antigravity::AntigravityProvider;
 pub use claude::ClaudeProvider;
 pub use cline::{ClineProvider, RooProvider};
 pub use codex::CodexProvider;
+pub use continue_dev::ContinueProvider;
 pub use copilot::CopilotProvider;
 pub use copilot_vscode::CopilotVscodeProvider;
 pub use crush::CrushProvider;
@@ -57,6 +64,7 @@ pub use openclaw::OpenClawProvider;
 pub use opencode::OpenCodeProvider;
 pub use openhands::OpenHandsProvider;
 pub use pi::PiProvider;
+pub use qwen::QwenProvider;
 pub use vibe::VibeProvider;
 pub use zed::ZedProvider;
 
@@ -205,6 +213,9 @@ pub enum Provider {
     Vibe(VibeProvider),
     Crush(CrushProvider),
     OpenHands(OpenHandsProvider),
+    Qwen(QwenProvider),
+    Continue(ContinueProvider),
+    Aider(AiderProvider),
     Additional(Box<additional::AdditionalProvider>),
 }
 
@@ -232,6 +243,9 @@ impl Provider {
             Provider::Vibe(p) => p,
             Provider::Crush(p) => p,
             Provider::OpenHands(p) => p,
+            Provider::Qwen(p) => p,
+            Provider::Continue(p) => p,
+            Provider::Aider(p) => p,
             Provider::Additional(p) => p.as_ref(),
         }
     }
@@ -297,7 +311,24 @@ impl Provider {
     }
 
     pub fn parse(&self, file: &DiscoveredFile) -> Result<ProviderRecord> {
-        self.inner().parse(file)
+        let mut record = self.inner().parse(file)?;
+        telemetry::normalize_record_modified_files(&mut record);
+        // Derive whole-turn durations only for harnesses that lack native
+        // turn-duration events (Claude emits authoritative `turn_duration`
+        // records and Cursor IDE emits per-bubble timing).
+        let id = self.id();
+        if !matches!(id, "claude" | "cursor") {
+            telemetry::derive_turn_durations_if_empty(&mut record);
+        }
+        // Only run message-text PR scanning for harnesses without native
+        // structured or command-scoped PR extraction.
+        if !matches!(
+            id,
+            "claude" | "codex" | "pi" | "omp" | "antigravity" | "cursor"
+        ) {
+            telemetry::extract_pr_links_from_messages(&mut record);
+        }
+        Ok(record)
     }
 }
 
@@ -341,6 +372,9 @@ pub fn all_configured(config: &crate::config::SourceConfig) -> Result<Vec<Provid
         Provider::Vibe(VibeProvider::new()?),
         Provider::Crush(CrushProvider::new()?),
         Provider::OpenHands(OpenHandsProvider::new()?),
+        Provider::Qwen(QwenProvider::new()?),
+        Provider::Continue(ContinueProvider::new()?),
+        Provider::Aider(AiderProvider::new()?),
     ];
     Ok(candidates
         .into_iter()

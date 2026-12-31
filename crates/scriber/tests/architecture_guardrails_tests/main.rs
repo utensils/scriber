@@ -153,19 +153,26 @@ fn production_sources_have_zero_allow_attributes_and_acyclic_index_remote() {
 
     let mut index_files = Vec::new();
     collect_rs_files(&root.join("crates/scriber/src/index"), &mut index_files);
+    index_files.push(root.join("crates/scriber/src/lib.rs"));
     let mut cycle_hits = Vec::new();
     for path in &index_files {
         let content = fs::read_to_string(path).unwrap();
         for (idx, line) in content.lines().enumerate() {
-            if line.contains("crate::remote") {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if line.contains("crate::remote")
+                || (path.ends_with("lib.rs") && trimmed.contains("remote::"))
+            {
                 let rel = path.strip_prefix(&root).unwrap_or(path);
-                cycle_hits.push(format!("{}:{}: {}", rel.display(), idx + 1, line.trim()));
+                cycle_hits.push(format!("{}:{}: {}", rel.display(), idx + 1, trimmed));
             }
         }
     }
     assert!(
         cycle_hits.is_empty(),
-        "`index/` must remain strictly acyclic and never import `crate::remote`:\n{}",
+        "`index/` and `lib.rs` must remain strictly acyclic and never call into `remote`:\n{}",
         cycle_hits.join("\n")
     );
 }

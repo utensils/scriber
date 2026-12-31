@@ -316,7 +316,7 @@ fn v13_migration_preserves_retained_rows_and_matches_fresh_v14_schema() {
         conn.execute_batch(
             "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              INSERT INTO meta VALUES ('schema_version', '13');
-             INSERT INTO meta VALUES ('pricing_revision', '14');
+             INSERT INTO meta VALUES ('pricing_revision', '15');
              INSERT INTO meta VALUES ('codex_identity_revision', '1');
              INSERT INTO meta VALUES ('codex_fork_model_revision', '1');
              INSERT INTO meta VALUES ('project_normalization_revision', '1');

@@ -19,7 +19,7 @@ pub fn run() -> Result<()> {
     if kpis.total_sessions == 0 {
         println!("{}  No sessions indexed yet.", ui::section_title("scriber"));
         ui::print_note_wrapped(
-            "Checked default transcript directories (~/.claude, ~/.codex, ~/.copilot, ~/.gemini, ...). Run 'scriber sync --status --deep' to inspect all 21 providers, or pass '--session-dir <provider>=<path>'.",
+            "Checked default transcript directories (~/.claude, ~/.codex, ~/.copilot, ~/.gemini, ...). Run 'scriber sync --status --deep' to inspect all 24 providers, or pass '--session-dir <provider>=<path>'.",
         );
         return Ok(());
     }

@@ -106,6 +106,20 @@ impl IndexStore {
         self.delete_host_sessions_locked(host)
     }
 
+    /// Soft-delete (`present_on_disk = 0`) any still-active sessions for
+    /// `(host, provider_id)` when the remote mirror pruned the provider's last
+    /// mirrored transcript (e.g. deleted `~/.aider.chat.history.md`).
+    pub fn soft_delete_host_provider(&mut self, host: &str, provider_id: &str) -> Result<usize> {
+        let _lock = self.acquire_write_lock()?;
+        let now_secs = crate::time_utils::now_unix_secs() as i64;
+        let updated = self.conn.execute(
+            "UPDATE sessions SET present_on_disk = 0, archived_at = COALESCE(archived_at, ?1)
+             WHERE host = ?2 AND provider = ?3 AND present_on_disk = 1",
+            params![now_secs, host, provider_id],
+        )?;
+        Ok(updated)
+    }
+
     pub(super) fn delete_host_sessions_locked(&mut self, host: &str) -> Result<usize> {
         let ids: Vec<i64> = {
             let mut stmt = self

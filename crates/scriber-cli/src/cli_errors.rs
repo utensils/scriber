@@ -94,6 +94,9 @@ pub(crate) fn format_friendly_clap_error(
             "vibe",
             "crush",
             "openhands",
+            "qwen",
+            "continue",
+            "aider",
         ];
         let joined = providers.join(", ");
         let wrapped = ui::wrap_text(&joined, width.saturating_sub(2).max(40));

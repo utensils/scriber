@@ -244,11 +244,11 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
 - `crates/scriber/src/filter.rs` — shared provider/model/date/on-disk filter
   logic. CLI clap types convert into these library filters instead of
   duplicating business rules.
-- `crates/scriber/src/providers/{mod,claude,codex,copilot,copilot_vscode,openclaw/,pi,omp,gemini,opencode,cline,antigravity,cursor,goose,zed,kilo,droid,kiro,vibe,crush,openhands,additional}.rs`
-  — provider abstraction covering all 21 harnesses. `SessionProvider` + `Provider` enum discover each agent's
+- `crates/scriber/src/providers/{mod,claude,codex,copilot,copilot_vscode,openclaw/,pi,omp,gemini,opencode,cline,antigravity,cursor,cursor_cli,goose,zed,kilo,droid,kiro,vibe,crush,openhands,qwen,continue_dev,aider,telemetry,additional}.rs`
+  — provider abstraction covering all 24 harnesses. `SessionProvider` + `Provider` enum discover each agent's
   transcripts and normalize them to `ProviderRecord`. `providers/pr.rs` is the
-  crate-internal GitHub PR link extractor that populates
-  `ProviderRecord::pr_links` (backs `scriber stats --prs`).
+  crate-internal GitHub PR link extractor and `providers/telemetry.rs` provides shared file-edit,
+  derived turn-duration, and message PR-link extraction.
 - `crates/scriber/src/project/{mod,git,heuristics,tests}.rs` — 4-layer pure-Rust git-first project/worktree
   normalizer (config overrides → `.git` file/dir walk + `remote.origin.url` →
   transcript remote → multi-provider deleted-worktree path heuristics).
@@ -300,10 +300,11 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
 
 ### Key invariants
 
-- **Providers are first-class and additive (21 harnesses).** Claude, Codex,
+- **Providers are first-class and additive (24 harnesses).** Claude, Codex,
   Copilot (CLI and VS Code), Pi, OMP, Gemini CLI, OpenCode, Cline, Roo Code,
-  OpenClaw, Antigravity, Cursor, Goose, Zed, Kilo Code, Factory Droid, Kiro,
-  Mistral Vibe, Crush, and OpenHands flow through the same `IndexStore` pipeline.
+  OpenClaw, Antigravity, Cursor (IDE & CLI), Goose, Zed, Kilo Code, Factory Droid,
+  Kiro / Amazon Q, Mistral Vibe, Crush, OpenHands, Qwen Code, Continue, and Aider
+  flow through the same `IndexStore` pipeline.
   `ensure_fresh` / `sync_now` / `force_rebuild` take provider lists; default
   reporting spans every provider whose root exists (`providers::enabled_default()`).
   Filtering happens at query time (`--provider`), never at sync time — the index

@@ -27,7 +27,7 @@ Add `scriber` to your agent's MCP server configuration:
 
 | Tool               | Description                                                                                   |
 | ------------------ | --------------------------------------------------------------------------------------------- |
-| `scriber_search`   | Full-text FTS5 search across all 21 harnesses with role/tool/file/PR facets and `context`.    |
+| `scriber_search`   | Full-text FTS5 search across all 24 harnesses with role/tool/file/PR facets and `context`.    |
 | `scriber_show`     | Inspect one session's tokens, cost, tools, files, PRs, and optional compressed messages.      |
 | `scriber_projects` | List canonical projects rolled up across git worktrees, subdirectories, and providers.        |
 | `scriber_sessions` | Browse and filter sessions by project, file, provider, model, and date range.                 |

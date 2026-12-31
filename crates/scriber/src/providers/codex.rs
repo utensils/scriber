@@ -371,6 +371,7 @@ fn parse_codex_session(path: &Path) -> Result<ProviderRecord> {
     {
         entry.duration_ms = last.signed_duration_since(first).num_milliseconds().max(0) as u64;
     }
+    super::telemetry::derive_turn_durations_if_empty(&mut entry);
 
     Ok(entry)
 }
@@ -471,7 +472,19 @@ fn handle_payload(
         Some("reasoning") | Some("agent_reasoning") => entry.thinking_block_count += 1,
         Some("function_call") | Some("custom_tool_call") => {
             *last_msg = None;
-            push_tool(entry, payload["name"].as_str().unwrap_or("tool"));
+            let tool_name = payload["name"].as_str().unwrap_or("tool");
+            push_tool(entry, tool_name);
+            let args = if !payload["input"].is_null() {
+                &payload["input"]
+            } else {
+                &payload["arguments"]
+            };
+            super::telemetry::extract_tool_modified_files(
+                tool_name,
+                args,
+                seen_files,
+                &mut entry.file_paths_modified,
+            );
             if payload_command_mentions_gh_pr(payload)
                 && let Some(call_id) = payload["call_id"]
                     .as_str()

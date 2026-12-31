@@ -586,13 +586,25 @@ pub(super) fn reprice_merged_sessions(
     merged_dst_rowids: &[i64],
 ) -> Result<()> {
     let mut sel = tx.prepare_cached(
-        "SELECT rowid, model, input_tokens, output_tokens,
-                cache_creation_tokens, cache_read_tokens, cost_usd, fast_usage
-         FROM token_usage
-         WHERE session_id = ? AND cost_source = 'computed'",
+        "SELECT t.rowid, t.model, t.input_tokens, t.output_tokens,
+                t.cache_creation_tokens, t.cache_read_tokens, t.cost_usd,
+                t.fast_usage, s.first_timestamp
+         FROM token_usage t
+         JOIN sessions s ON s.id = t.session_id
+         WHERE t.session_id = ? AND t.cost_source = 'computed'",
     )?;
     let mut upd = tx.prepare_cached("UPDATE token_usage SET cost_usd = ? WHERE rowid = ?")?;
-    type RepriceRow = (i64, Option<String>, i64, i64, i64, i64, f64, Option<String>);
+    type RepriceRow = (
+        i64,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+        f64,
+        Option<String>,
+        Option<i64>,
+    );
     for dst_id in merged_dst_rowids {
         let to_reprice: Vec<RepriceRow> = sel
             .query_map(params![dst_id], |r| {
@@ -605,18 +617,27 @@ pub(super) fn reprice_merged_sessions(
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (rowid, model, input, output, cache_w, cache_r, old_cost, fast_json) in to_reprice {
+        for (rowid, model, input, output, cache_w, cache_r, old_cost, fast_json, first_ts) in
+            to_reprice
+        {
             let usage = crate::types::TokenUsage {
                 input_tokens: input as u64,
                 output_tokens: output as u64,
                 cache_creation_tokens: cache_w as u64,
                 cache_read_tokens: cache_r as u64,
             };
-            let fast = super::helpers::parse_fast_usage_json(fast_json.as_deref())?;
-            let cost = usage.cost_with_fast_usage(model.as_deref(), &fast);
+            let mods = super::helpers::parse_usage_modifiers_json(fast_json.as_deref())?;
+            let cost = usage.cost_with_usage_details(
+                model.as_deref(),
+                &mods.fast,
+                mods.cache_creation_1h_tokens,
+                mods.fast_cache_creation_1h_tokens,
+                first_ts,
+            );
             if !old_cost.is_finite() || (cost - old_cost).abs() > 1e-12 {
                 upd.execute(params![cost, rowid])?;
             }

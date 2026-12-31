@@ -30,9 +30,10 @@ impl KiroProvider {
             return Ok(Self::at(expand_home(v.trim())?));
         }
         let home = dirs::home_dir().context("could not find home directory")?;
-        let mut roots = vec![home.join(".kiro/sessions/cli")];
+        let mut roots = vec![home.join(".kiro/sessions/cli"), home.join(".aws/amazonq")];
         if cfg!(target_os = "macos") {
             roots.push(home.join("Library/Application Support/kiro-cli"));
+            roots.push(home.join("Library/Application Support/amazon-q"));
         } else {
             let data = std::env::var("XDG_DATA_HOME")
                 .ok()
@@ -41,6 +42,7 @@ impl KiroProvider {
                 .transpose()?
                 .unwrap_or_else(|| home.join(".local/share"));
             roots.push(data.join("kiro-cli"));
+            roots.push(data.join("amazon-q"));
         }
         Ok(Self {
             roots,
@@ -85,6 +87,7 @@ impl SessionProvider for KiroProvider {
         let mut files = Vec::new();
         let mut fp_cache = HashMap::new();
         let mut visited = BTreeSet::new();
+        let mut seen_conv_ids = HashSet::new();
 
         for root in &self.roots {
             if root.is_dir() {
@@ -98,54 +101,24 @@ impl SessionProvider for KiroProvider {
             if db.is_file()
                 && let Some(conn) = open_ro(&db)
             {
-                let cols = table_columns(&conn, "conversations_v2");
-                let conv_id_expr = if cols.contains("conversation_id") {
-                    "COALESCE(conversation_id, '')"
-                } else {
-                    "''"
-                };
-                let ts_expr = if cols.contains("updated_at") && cols.contains("created_at") {
-                    "COALESCE(updated_at, created_at, 0)"
-                } else if cols.contains("updated_at") {
-                    "COALESCE(updated_at, 0)"
-                } else if cols.contains("created_at") {
-                    "COALESCE(created_at, 0)"
-                } else {
-                    "0"
-                };
-                let sql = format!(
-                    "SELECT rowid, COALESCE(key, ''), {conv_id_expr}, COALESCE(LENGTH(value), 0), {ts_expr}
-                     FROM conversations_v2 WHERE value IS NOT NULL"
+                enumerate_sqlite_table(
+                    &conn,
+                    &db,
+                    "conversations_v2",
+                    "row-",
+                    &mut seen_conv_ids,
+                    &mut files,
+                    &mut fp_cache,
                 );
-                if let Ok(mut stmt) = conn.prepare(&sql)
-                    && let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1).unwrap_or_default(),
-                            r.get::<_, String>(2).unwrap_or_default(),
-                            r.get::<_, i64>(3).unwrap_or(0),
-                            r.get::<_, i64>(4).unwrap_or(0),
-                        ))
-                    })
-                {
-                    for row in rows.flatten() {
-                        let (rowid, key, conv_id, len, updated) = row;
-                        let vpath = db.join(format!("row-{rowid}"));
-                        fp_cache.insert(vpath.clone(), (len, updated));
-                        let source_key = if !conv_id.is_empty() {
-                            conv_id
-                        } else {
-                            format!("{key}#row-{rowid}")
-                        };
-                        files.push(DiscoveredFile {
-                            path: vpath,
-                            project_display: key,
-                            parent_session_id: None,
-                            archived: false,
-                            source_key: Some(source_key),
-                        });
-                    }
-                }
+                enumerate_sqlite_table(
+                    &conn,
+                    &db,
+                    "conversations",
+                    "v1-row-",
+                    &mut seen_conv_ids,
+                    &mut files,
+                    &mut fp_cache,
+                );
             }
         }
 
@@ -168,9 +141,10 @@ impl SessionProvider for KiroProvider {
                 return Ok(fp);
             }
             let db = file.path.parent().context("missing Kiro data.sqlite3")?;
-            let rowid = parse_kiro_rowid(&file.path).context("missing Kiro rowid")?;
+            let (table, rowid) =
+                parse_kiro_table_and_rowid(&file.path).context("missing Kiro table/rowid")?;
             let conn = open_ro(db).context("opening Kiro data.sqlite3")?;
-            let cols = table_columns(&conn, "conversations_v2");
+            let cols = table_columns(&conn, table);
             let ts_expr = if cols.contains("updated_at") && cols.contains("created_at") {
                 "COALESCE(updated_at, created_at, 0)"
             } else if cols.contains("updated_at") {
@@ -181,7 +155,7 @@ impl SessionProvider for KiroProvider {
                 "0"
             };
             let sql = format!(
-                "SELECT COALESCE(LENGTH(value), 0), {ts_expr} FROM conversations_v2 WHERE rowid = ?1"
+                "SELECT COALESCE(LENGTH(value), 0), {ts_expr} FROM {table} WHERE rowid = ?1"
             );
             let fp: (i64, i64) = conn.query_row(&sql, params![rowid], |r| {
                 Ok((
@@ -212,11 +186,100 @@ impl SessionProvider for KiroProvider {
     }
 }
 
+fn enumerate_sqlite_table(
+    conn: &Connection,
+    db: &Path,
+    table: &str,
+    row_prefix: &str,
+    seen_conv_ids: &mut HashSet<String>,
+    files: &mut Vec<DiscoveredFile>,
+    fp_cache: &mut HashMap<PathBuf, (i64, i64)>,
+) {
+    let cols = table_columns(conn, table);
+    if cols.is_empty() || !cols.contains("value") {
+        return;
+    }
+    let key_expr = if cols.contains("key") {
+        "COALESCE(key, '')"
+    } else {
+        "''"
+    };
+    let conv_id_expr = if cols.contains("conversation_id") {
+        "COALESCE(conversation_id, '')"
+    } else {
+        "CASE WHEN json_valid(CAST(value AS TEXT)) THEN COALESCE(json_extract(CAST(value AS TEXT), '$.conversation_id'), '') ELSE '' END"
+    };
+    let ts_expr = if cols.contains("updated_at") && cols.contains("created_at") {
+        "COALESCE(updated_at, created_at, 0)"
+    } else if cols.contains("updated_at") {
+        "COALESCE(updated_at, 0)"
+    } else if cols.contains("created_at") {
+        "COALESCE(created_at, 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT rowid, {key_expr}, {conv_id_expr}, COALESCE(LENGTH(value), 0), {ts_expr}
+         FROM {table} WHERE value IS NOT NULL"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1).unwrap_or_default(),
+            r.get::<_, String>(2).unwrap_or_default(),
+            r.get::<_, i64>(3).unwrap_or(0),
+            r.get::<_, i64>(4).unwrap_or(0),
+        ))
+    }) else {
+        return;
+    };
+    for (rowid, key, conv_id, len, updated) in rows.flatten() {
+        // Deduplicate migrated conversations shared across `kiro-cli` and legacy `amazon-q` DBs.
+        if !conv_id.is_empty() && !seen_conv_ids.insert(conv_id.clone()) {
+            continue;
+        }
+        let vpath = db.join(format!("{row_prefix}{rowid}"));
+        fp_cache.insert(vpath.clone(), (len, updated));
+        let source_key = if !conv_id.is_empty() {
+            conv_id
+        } else {
+            format!("{key}#{row_prefix}{rowid}")
+        };
+        files.push(DiscoveredFile {
+            path: vpath,
+            project_display: key,
+            parent_session_id: None,
+            archived: false,
+            source_key: Some(source_key),
+        });
+    }
+}
+
+fn parse_kiro_table_and_rowid(path: &Path) -> Option<(&'static str, i64)> {
+    let name = path.file_name()?.to_str()?;
+    if let Some(rest) = name.strip_prefix("v1-row-") {
+        return rest.parse().ok().map(|id| ("conversations", id));
+    }
+    name.strip_prefix("row-")?
+        .parse()
+        .ok()
+        .map(|id| ("conversations_v2", id))
+}
+
 fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
     let db = file.path.parent().context("missing Kiro data.sqlite3")?;
-    let rowid = parse_kiro_rowid(&file.path).context("missing Kiro rowid")?;
+    let (table, rowid) =
+        parse_kiro_table_and_rowid(&file.path).context("missing Kiro table/rowid")?;
     let conn = open_ro(db).context("opening Kiro data.sqlite3")?;
-    let cols = table_columns(&conn, "conversations_v2");
+    let cols = table_columns(&conn, table);
+    let key_expr = if cols.contains("key") {
+        "COALESCE(key, '')"
+    } else {
+        "''"
+    };
     let conv_id_expr = if cols.contains("conversation_id") {
         "conversation_id"
     } else {
@@ -233,8 +296,8 @@ fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
         "NULL"
     };
     let sql = format!(
-        "SELECT COALESCE(key, ''), {conv_id_expr}, CAST(value AS TEXT), {created_expr}, {updated_expr}
-         FROM conversations_v2 WHERE rowid = ?1"
+        "SELECT {key_expr}, {conv_id_expr}, CAST(value AS TEXT), {created_expr}, {updated_expr}
+         FROM {table} WHERE rowid = ?1"
     );
     let (key, col_conv_id, raw, created_at, updated_at): (
         String,
@@ -286,6 +349,18 @@ fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
 
     if let Some(history) = val["history"].as_array() {
         for turn in history {
+            let user_ts = parse_json_ts(&turn["user"]["timestamp"])
+                .or_else(|| parse_json_ts(&turn["timestamp"]));
+            let asst_ts = parse_json_ts(&turn["assistant"]["timestamp"])
+                .or_else(|| parse_json_ts(&turn["assistant"]["Response"]["timestamp"]));
+            for dt in [user_ts, asst_ts].into_iter().flatten() {
+                if entry.first_timestamp.is_none_or(|p| dt < p) {
+                    entry.first_timestamp = Some(dt);
+                }
+                if entry.last_timestamp.is_none_or(|p| dt > p) {
+                    entry.last_timestamp = Some(dt);
+                }
+            }
             if let Some(u_text) = turn["user"]["content"]["Prompt"]["prompt"]
                 .as_str()
                 .or_else(|| turn["user"]["content"].as_str())
@@ -295,7 +370,7 @@ fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
                 entry.messages.push(MessageForFts {
                     msg_type: "user".to_string(),
                     content: u_text.to_string(),
-                    timestamp_ms: first_ts.map(|d| d.timestamp_millis()),
+                    timestamp_ms: user_ts.or(first_ts).map(|d| d.timestamp_millis()),
                 });
             }
             if let Some(a_text) = turn["assistant"]["Response"]["content"]
@@ -307,7 +382,10 @@ fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
                 entry.messages.push(MessageForFts {
                     msg_type: "assistant".to_string(),
                     content: a_text.to_string(),
-                    timestamp_ms: last_ts.map(|d| d.timestamp_millis()),
+                    timestamp_ms: asst_ts
+                        .or(user_ts)
+                        .or(last_ts)
+                        .map(|d| d.timestamp_millis()),
                 });
             }
             if let Some(tools) = turn["assistant"]["ToolUse"]["tool_uses"].as_array() {
@@ -319,12 +397,37 @@ fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
             }
         }
     }
+    // Legacy Amazon Q `conversations` rows lack timestamp columns; fall back
+    // to DB mtime if no turn timestamp was present either.
+    if entry.first_timestamp.is_none()
+        && let Ok(meta) = std::fs::metadata(db)
+        && let Ok(modified) = meta.modified()
+    {
+        let dt = DateTime::<Utc>::from(modified);
+        entry.first_timestamp = Some(dt);
+        entry.last_timestamp = Some(dt);
+    }
+    if entry.duration_ms == 0
+        && let (Some(f), Some(l)) = (entry.first_timestamp, entry.last_timestamp)
+    {
+        entry.duration_ms = l.signed_duration_since(f).num_milliseconds().max(0) as u64;
+    }
     if entry.model_usage.is_empty()
         && let Some(ref m) = entry.model
     {
         entry.model_usage.entry(m.clone()).or_default();
     }
     Ok(entry)
+}
+
+fn parse_json_ts(v: &Value) -> Option<DateTime<Utc>> {
+    if let Some(s) = v.as_str() {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|d| d.with_timezone(&Utc))
+    } else {
+        v.as_i64().and_then(ts_from_epoch)
+    }
 }
 
 fn parse_jsonl(file: &DiscoveredFile) -> Result<ProviderRecord> {
@@ -479,13 +582,6 @@ fn collect_jsonl(
         }
     }
     Ok(())
-}
-
-fn parse_kiro_rowid(path: &Path) -> Option<i64> {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|s| s.strip_prefix("row-"))
-        .and_then(|s| s.parse::<i64>().ok())
 }
 
 fn ts_from_epoch(val: i64) -> Option<DateTime<Utc>> {

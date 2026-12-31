@@ -1,6 +1,14 @@
 use super::matchers::*;
 use super::{ModelPricing, lookup_pricing_override};
 
+/// UTC epoch milliseconds for `2026-12-01T00:00:00Z` — scheduled end of
+/// Gemini 4 Carbon & Argon promotional rates ($2/$10 → $4/$20).
+pub const PROMO_2026_DEC_CUTOFF_MS: i64 = 1_796_083_200_000;
+
+/// UTC epoch milliseconds for `2027-01-01T00:00:00Z` — scheduled end of
+/// 2026 promotional rates (e.g. Gemini 3.6–3.8 Flash standardizing at $1.50/$7.50).
+pub const PROMO_2027_CUTOFF_MS: i64 = 1_798_761_600_000;
+
 impl ModelPricing {
     /// Per-million-token pricing for a model id.
     ///
@@ -11,6 +19,12 @@ impl ModelPricing {
     /// an embedded cost (see `ModelSessionStats::embedded_cost`). This avoids
     /// fabricating Sonnet charges for Ollama/MLX/vLLM/OpenRouter-style models.
     pub fn for_model(model: Option<&str>) -> Self {
+        Self::for_model_at(model, None)
+    }
+
+    /// Date-aware variant of [`Self::for_model`] that honors effective-date
+    /// promotional rate transitions when a session timestamp is known.
+    pub fn for_model_at(model: Option<&str>, timestamp_ms: Option<i64>) -> Self {
         let raw = model.unwrap_or("").trim().to_ascii_lowercase();
         if !raw.is_empty()
             && let Some(overridden) = lookup_pricing_override(&raw)
@@ -23,10 +37,22 @@ impl ModelPricing {
         // Explicitly free OpenRouter variants or local/self-hosted model namespaces.
         if raw.ends_with(":free")
             || raw.starts_with("ollama/")
+            || raw.starts_with("ollama-")
+            || raw.starts_with("ollama_chat/")
             || raw.starts_with("local/")
             || raw.starts_with("lmstudio/")
+            || raw.starts_with("lmstudio-")
             || raw.starts_with("vllm/")
             || raw.starts_with("mlx/")
+            || raw.starts_with("mlx-")
+            || raw.starts_with("mlx-community/")
+            || raw.starts_with("gguf/")
+            || raw.starts_with("huggingface/")
+            || raw.starts_with("hf.co/")
+            || raw.starts_with("llama.cpp/")
+            || raw.starts_with("bonsai2-")
+            || raw.starts_with("plato/")
+            || raw.starts_with("hal9000/")
         {
             return free_pricing();
         }
@@ -38,18 +64,18 @@ impl ModelPricing {
             })
             .unwrap_or(&raw)
             .to_string();
-        let pricing = Self::for_normalized_model(&m);
+        let pricing = Self::for_normalized_model(&m, timestamp_ms);
         if pricing.input_per_mtok > 0.0 || pricing.output_per_mtok > 0.0 {
             return pricing;
         }
         // Fallback: peel trailing reasoning/effort/tier suffixes iteratively
-        // (e.g. `gemini-4-hydrogen-tiered-high`, `gemini-4-neon-thinking-high`, `gpt-6-sol-xhigh`).
+        // (e.g. `gemini-4-hydrogen-tiered-high`, `gemini-helium-tiered-xhigh`, `gpt-6-sol-xhigh`).
         let mut cur = m.as_str();
         for _ in 0..3 {
             let Some(stripped) = strip_effort_suffix(cur) else {
                 break;
             };
-            let p = Self::for_normalized_model(stripped);
+            let p = Self::for_normalized_model(stripped, timestamp_ms);
             if p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0 {
                 return p;
             }
@@ -58,11 +84,11 @@ impl ModelPricing {
         pricing
     }
 
-    fn for_normalized_model(m: &str) -> Self {
+    fn for_normalized_model(m: &str, timestamp_ms: Option<i64>) -> Self {
         Self::price_claude(m)
             .or_else(|| Self::price_openai_modern(m))
             .or_else(|| Self::price_openai_legacy(m))
-            .or_else(|| Self::price_gemini(m))
+            .or_else(|| Self::price_gemini(m, timestamp_ms))
             .or_else(|| Self::price_grok(m))
             .or_else(|| Self::price_other_vendors(m))
             .unwrap_or_else(free_pricing)
@@ -352,23 +378,38 @@ impl ModelPricing {
         }
     }
 
-    fn price_gemini(m: &str) -> Option<Self> {
+    fn price_gemini(m: &str, timestamp_ms: Option<i64>) -> Option<Self> {
         if ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"]
             .iter()
             .any(|id| matches_model_or_snapshot(m, id))
         {
-            // Google paid-tier Standard promotional text-token rates through
-            // 2026-12-31. Cache creation is estimated at input price because
-            // transcript usage lacks Google's cache storage duration.
-            Some(openai_pricing(0.75, 0.075, 3.75))
+            // Google paid-tier Standard promotional text-token rates ran through
+            // 2026-12-31 ($0.75/$3.75, $0.075 cache read); from 2027-01-01 the
+            // standard card is $1.50/$7.50 ($0.15 cache read). Historical 2026
+            // sessions keep the promo rate when timestamped.
+            if timestamp_ms.is_some_and(|ts| ts >= PROMO_2027_CUTOFF_MS) {
+                Some(openai_pricing(1.50, 0.15, 7.50))
+            } else {
+                Some(openai_pricing(0.75, 0.075, 3.75))
+            }
         } else if matches_model_or_snapshot(m, "gemini-4-carbon")
             || matches_model_or_snapshot(m, "gemini-4-argon")
         {
-            // Permanent rate card effective 2026-12-01 ($4/$20, $0.20 cache reads).
-            Some(openai_pricing(4.0, 0.20, 20.0))
+            // Promotional through 2026-11-30 ($2/$10, $0.10 cache read);
+            // permanent rate card from 2026-12-01 onward ($4/$20, $0.20 cache read).
+            if timestamp_ms.is_some_and(|ts| ts < PROMO_2026_DEC_CUTOFF_MS) {
+                Some(openai_pricing(2.0, 0.10, 10.0))
+            } else {
+                Some(openai_pricing(4.0, 0.20, 20.0))
+            }
         } else if matches_model_or_snapshot(m, "gemini-4-neon") {
             Some(openai_pricing(3.0, 0.15, 15.0))
-        } else if matches_model_or_snapshot(m, "gemini-4-hydrogen") {
+        } else if matches_model_or_snapshot(m, "gemini-4-helium")
+            || matches_model_or_snapshot(m, "gemini-helium")
+            || matches_model_or_snapshot(m, "gemini-4-hydrogen")
+        {
+            // Gemini Helium (`gemini-helium` / `gemini-4-helium`) & Hydrogen:
+            // $1.50 input, $7.50 output, $0.075 cached input (95% discount).
             Some(openai_pricing(1.50, 0.075, 7.50))
         } else if matches_model_or_snapshot(m, "gemini-3.5-flash-lite") {
             Some(openai_pricing(0.30, 0.03, 2.50))
@@ -459,6 +500,59 @@ impl ModelPricing {
             Some(openai_pricing(0.30, 0.30, 0.90))
         } else if matches_model_or_snapshot(m, "mistral-large") {
             Some(openai_pricing(2.0, 2.0, 6.0))
+        } else if is_cloud_api_namespace(m) {
+            // Open-weight 2026 models require an explicit commercial cloud
+            // namespace so self-hosted bare weights (`kimi-k2.5-thinking`,
+            // `minimax-m2.5`, `glm-4.7`, `devstral-small`, etc.) remain $0.
+            if matches_model_or_snapshot(m, "deepseek-v4-pro")
+                || matches_model_or_snapshot(m, "deepseek-v4")
+            {
+                Some(openai_pricing(1.32, 0.132, 3.96))
+            } else if matches_model_or_snapshot(m, "deepseek-v4.1-flash")
+                || matches_model_or_snapshot(m, "deepseek-v4-flash")
+            {
+                Some(openai_pricing(0.30, 0.03, 1.20))
+            } else if matches_model_or_snapshot(m, "kimi-k2.5") {
+                Some(openai_pricing(0.60, 0.10, 3.00))
+            } else if matches_model_or_snapshot(m, "kimi-k2") {
+                Some(openai_pricing(0.50, 0.10, 2.50))
+            } else if matches_model_or_snapshot(m, "glm-5.3-flash")
+                || matches_model_or_snapshot(m, "glm-5-flash")
+            {
+                Some(openai_pricing(0.20, 0.04, 0.80))
+            } else if matches_model_or_snapshot(m, "glm-5.2")
+                || matches_model_or_snapshot(m, "glm-5")
+            {
+                Some(openai_pricing(1.40, 0.26, 4.40))
+            } else if matches_model_or_snapshot(m, "glm-4.7")
+                || matches_model_or_snapshot(m, "glm-4.6")
+                || matches_model_or_snapshot(m, "glm-4.5")
+            {
+                Some(openai_pricing(0.60, 0.11, 2.20))
+            } else if matches_model_or_snapshot(m, "minimax-m2.5")
+                || matches_model_or_snapshot(m, "minimax-m2")
+            {
+                Some(openai_pricing(0.30, 0.03, 1.20))
+            } else if matches_model_or_snapshot(m, "devstral-2")
+                || matches_model_or_snapshot(m, "devstral-small")
+                || matches_model_or_snapshot(m, "devstral")
+            {
+                Some(openai_pricing(0.40, 0.04, 2.00))
+            } else if is_cloud_qwen_namespace(m) {
+                if matches_model_or_snapshot(m, "qwen3-coder")
+                    || matches_model_or_snapshot(m, "qwen3-coder-plus")
+                {
+                    Some(openai_pricing(0.22, 0.022, 1.80))
+                } else if matches_model_or_snapshot(m, "qwen-max") {
+                    Some(openai_pricing(1.60, 0.16, 6.40))
+                } else if matches_model_or_snapshot(m, "qwen-plus") {
+                    Some(openai_pricing(0.40, 0.04, 1.20))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -473,6 +567,18 @@ impl ModelPricing {
                 matches!(tag, "nitro" | "floor" | "online" | "exacto" | "thinking").then_some(base)
             })
             .unwrap_or(&raw);
+        // Prefer the bare model segment after any `provider/` or `ollama-` prefix so
+        // prefixes like `ollama/` or `llama.cpp/` don't hijack family detection as "Llama".
+        let bare = m.rsplit_once('/').map(|(_, tail)| tail).unwrap_or(m);
+        let bare = bare.strip_prefix("ollama-").unwrap_or(bare);
+        let label = Self::resolve_family_label(bare);
+        if label != "Other" || bare == m {
+            return label;
+        }
+        Self::resolve_family_label(m)
+    }
+
+    fn resolve_family_label(m: &str) -> &'static str {
         let label = Self::name_normalized(m);
         if label != "Other" {
             return label;
@@ -558,6 +664,8 @@ impl ModelPricing {
             || matches_model_id(m, "gpt-rosalind-discovery")
         {
             Some("Rosalind")
+        } else if matches_model_id(m, "codex-auto-review") {
+            Some("Codex")
         } else if has_any(m, &["gpt-oss", "gpt_oss", "gptoss"]) {
             Some("GPT-OSS")
         } else if is_gpt5(m) {

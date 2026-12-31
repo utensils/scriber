@@ -84,7 +84,7 @@ fn finish_sync_status(
             "No coding-agent transcripts found in default directories (~/.claude, ~/.codex, ~/.copilot, ~/.gemini, ~/.pi, ~/.omp, ...).",
         );
         ui::print_note_wrapped(
-            "Next: run 'scriber sync --status --deep' to inspect all 21 provider paths, or pass '--session-dir <provider>=<path>'.",
+            "Next: run 'scriber sync --status --deep' to inspect all 24 provider paths, or pass '--session-dir <provider>=<path>'.",
         );
         return Ok(());
     }

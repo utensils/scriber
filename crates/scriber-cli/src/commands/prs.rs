@@ -19,6 +19,7 @@ pub fn run(project: Option<&str>, limit: usize, json: bool, filter: &ResolvedFil
             .iter()
             .map(|r| {
                 serde_json::json!({
+                    "host": r.host,
                     "provider": r.provider,
                     "project": r.project,
                     "session_id": r.session_id,

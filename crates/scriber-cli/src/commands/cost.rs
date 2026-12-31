@@ -21,6 +21,7 @@ pub enum CostGroupBy {
     Project,
     Model,
     Provider,
+    Host,
     Session,
     Day,
     Week,
@@ -70,6 +71,12 @@ pub fn run_grouped(opts: CostOptions<'_>) -> Result<()> {
                 bail!("--by provider requires the index; remove --no-index");
             }
             return run_by_provider(opts.project, opts.limit, opts.json, opts.filter);
+        }
+        CostGroupBy::Host => {
+            if opts.no_index {
+                bail!("--by host requires the index; remove --no-index");
+            }
+            return run_by_host(opts.project, opts.limit, opts.json, opts.filter);
         }
         CostGroupBy::Day => {
             if opts.no_index {
@@ -127,7 +134,15 @@ fn run_by_provider(
 ) -> Result<()> {
     let providers = enabled_default()?;
     let idx = open_fresh_index(&providers)?;
-    let mut rows = idx.query_cost_by_provider(project, filter)?;
+    let all_rows = idx.query_cost_by_provider(project, filter)?;
+    let total_row_count = all_rows.len() as i64;
+    let total_sessions: i64 = all_rows.iter().map(|r| r.session_count).sum();
+    let total_in: i64 = all_rows.iter().map(|r| r.input_tokens).sum();
+    let total_out: i64 = all_rows.iter().map(|r| r.output_tokens).sum();
+    let total_cw: i64 = all_rows.iter().map(|r| r.cache_creation_tokens).sum();
+    let total_cr: i64 = all_rows.iter().map(|r| r.cache_read_tokens).sum();
+    let total_cost: f64 = all_rows.iter().map(|r| r.cost_usd).sum();
+    let mut rows = all_rows;
     rows.truncate(limit);
 
     if json {
@@ -169,20 +184,7 @@ fn run_by_provider(
     ]));
     ui::right_align(&mut table, &[1, 2, 3, 4, 5, 7]);
 
-    let mut total_sessions = 0i64;
-    let mut total_in = 0i64;
-    let mut total_out = 0i64;
-    let mut total_cw = 0i64;
-    let mut total_cr = 0i64;
-    let mut total_cost = 0.0f64;
-
     for r in &rows {
-        total_sessions += r.session_count;
-        total_in += r.input_tokens;
-        total_out += r.output_tokens;
-        total_cw += r.cache_creation_tokens;
-        total_cr += r.cache_read_tokens;
-        total_cost += r.cost_usd;
         let models = if r.models.is_empty() {
             "-".to_string()
         } else {
@@ -199,7 +201,7 @@ fn run_by_provider(
             ui::cell_cost(r.cost_usd),
         ]);
     }
-    if rows.len() > 1 {
+    if total_row_count > 1 {
         table.add_row(ui::total_row([
             "TOTAL".to_string(),
             ui::fmt_count(total_sessions as u64),
@@ -212,6 +214,109 @@ fn run_by_provider(
         ]));
     }
     println!("{table}");
+    print_truncation_note(rows.len(), total_row_count, "providers");
+    Ok(())
+}
+
+fn run_by_host(
+    project: Option<&str>,
+    limit: usize,
+    json: bool,
+    filter: &ResolvedFilter,
+) -> Result<()> {
+    let providers = enabled_default()?;
+    let idx = open_fresh_index(&providers)?;
+    let all_rows = idx.query_cost_by_host(project, filter)?;
+    let total_row_count = all_rows.len() as i64;
+    let total_sessions: i64 = all_rows.iter().map(|r| r.session_count).sum();
+    let total_in: i64 = all_rows.iter().map(|r| r.input_tokens).sum();
+    let total_out: i64 = all_rows.iter().map(|r| r.output_tokens).sum();
+    let total_cw: i64 = all_rows.iter().map(|r| r.cache_creation_tokens).sum();
+    let total_cr: i64 = all_rows.iter().map(|r| r.cache_read_tokens).sum();
+    let total_cost: f64 = all_rows.iter().map(|r| r.cost_usd).sum();
+    let mut rows = all_rows;
+    rows.truncate(limit);
+
+    if json {
+        let output: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "host": r.host,
+                    "is_local": r.is_local,
+                    "session_count": r.session_count,
+                    "providers": r.providers,
+                    "input_tokens": r.input_tokens,
+                    "output_tokens": r.output_tokens,
+                    "cache_creation_tokens": r.cache_creation_tokens,
+                    "cache_write_coverage": r.cache_write_coverage,
+                    "cache_read_tokens": r.cache_read_tokens,
+                    "models": r.models,
+                    "cost_usd": r.cost_usd,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
+    }
+
+    if rows.is_empty() {
+        println!("No host cost data found.");
+        return Ok(());
+    }
+
+    let mut table = ui::table();
+    table.set_header(ui::header([
+        "Host",
+        "Sessions",
+        "Providers",
+        "Input",
+        "Output",
+        "Cache Write",
+        "Cache Read",
+        "Model(s)",
+        "Cost (USD)",
+    ]));
+    ui::right_align(&mut table, &[1, 3, 4, 5, 6, 8]);
+
+    for r in &rows {
+        let models = if r.models.is_empty() {
+            "-".to_string()
+        } else {
+            r.models.join("/")
+        };
+        let label = if r.is_local {
+            format!("{} (local)", r.host)
+        } else {
+            r.host.clone()
+        };
+        table.add_row([
+            ui::cell_host(&label),
+            ui::cell_count(r.session_count as u64),
+            ui::cell_plain(r.providers.join(", ")),
+            ui::cell_count(r.input_tokens as u64),
+            ui::cell_count(r.output_tokens as u64),
+            ui::cell_count(r.cache_creation_tokens as u64),
+            ui::cell_count(r.cache_read_tokens as u64),
+            ui::cell_model(&models),
+            ui::cell_cost(r.cost_usd),
+        ]);
+    }
+    if total_row_count > 1 {
+        table.add_row(ui::total_row([
+            "TOTAL".to_string(),
+            ui::fmt_count(total_sessions as u64),
+            String::new(),
+            ui::fmt_count(total_in as u64),
+            ui::fmt_count(total_out as u64),
+            ui::fmt_count(total_cw as u64),
+            ui::fmt_count(total_cr as u64),
+            String::new(),
+            ui::fmt_cost(total_cost),
+        ]));
+    }
+    println!("{table}");
+    print_truncation_note(rows.len(), total_row_count, "hosts");
     Ok(())
 }
 
@@ -253,6 +358,7 @@ fn run_indexed(
                         .map(|d| d.to_rfc3339());
                     let model = single_model(&r.models);
                     serde_json::json!({
+                        "host": r.host,
                         "provider": r.provider,
                         "project": r.project,
                         "session_id": r.session_id,

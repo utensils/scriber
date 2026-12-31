@@ -6,6 +6,7 @@ Accepted filter formats:
   --provider: claude, codex, copilot, copilot-vscode, openclaw, pi, omp, gemini, opencode,
               cline, roo, antigravity, cursor, goose, zed, kilo, droid, kiro, vibe, crush,
               openhands (repeatable or comma-separated)
+  --host: host label (e.g. hal9000, plato, local; repeatable or comma-separated)
   --model: substring match, for example opus, sonnet, gpt-6, or gemini-4";
 
 pub const ROOT_EXAMPLES: &str = "\
@@ -47,12 +48,13 @@ Examples:
 
 pub const COST_EXAMPLES: &str = "\
 Accepted --by values:
-  project (default), model, provider, session, day, week
+  project (default), model, provider, host, session, day, week
 
 Examples:
   scriber cost --since 30d
   scriber cost --by model --since 30d
   scriber cost --by provider --json
+  scriber cost --by host
   scriber cost --by session --provider codex --model gpt-5
   scriber cost --by week --limit 12
   scriber cost --budget 250
@@ -90,9 +92,14 @@ Examples:
 pub const SYNC_EXAMPLES: &str = "\
 Examples:
   scriber sync
+  scriber sync --local-only
+  scriber sync --remote hal9000
+  scriber sync --remote hal9000,plato
+  scriber sync --remote all
   scriber sync --status
   scriber sync --status --deep --json
-  scriber sync --merge /path/to/other-machine/index.db
+  scriber sync --merge /path/to/other-machine/index.db --merge-host hal9000
+  scriber sync --reassign-host hal9000 --path-prefix ~/.scriber/sources/hal9000-codex
   scriber sync --prune 180 --vacuum
   scriber sync --rebuild";
 

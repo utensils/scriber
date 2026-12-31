@@ -1,6 +1,6 @@
 # `scriber sync`
 
-Manage the SQLite index and inspect provider health.
+Manage the SQLite index, sync remote hosts over SSH, and inspect host/provider health.
 
 ## Usage
 
@@ -10,23 +10,47 @@ scriber sync [OPTIONS]
 
 ## Options
 
-- _(no flags)_ — incremental sync across all enabled providers
-- `--status` — **read-only** index retention totals and per-provider health table (never triggers a sync)
+- _(no flags)_ — incremental sync across all enabled local providers, plus any `auto_sync: true` remotes configured in `~/.scriber/remotes.json`
+- `--remote <SSH_HOST[,SSH_HOST...]>` — sync one or more remote hosts over SSH (repeatable or comma-separated; use `all` for every host in `remotes.json`)
+- `--remote-mode <transcripts|index>` — transport mode for `--remote`: `transcripts` (default; mirrors narrow transcript files via SSH/`rsync` with zero remote install) or `index` (pulls and merges remote `~/.scriber/index.db`)
+- `--local-only` — sync only local providers and skip `auto_sync` remotes
+- `--status` — **read-only** index retention totals, per-host status table, and per-provider health table (never triggers a sync)
 - `--deep` — parse every discovered transcript across providers and count parse failures
 - `--prune <DAYS>` — delete retained off-disk sessions older than `<DAYS>` days
 - `--merge <PATH>` — merge sessions, derived analytics, compressed messages, and FTS5 postings from another `scriber`/`claudex` `index.db` (opened strictly read-only; deduplicates and keeps richer copies; supports legacy v5–v8 databases too)
+- `--merge-host <HOST>` — attribute local rows in `--merge <PATH>` to `<HOST>`
+- `--reassign-host <HOST>` + `--path-prefix <PREFIX>` — reassign `sessions.host` for previously imported sessions under `<PREFIX>` (exact directory boundary match; refuses active local `config.json` `session_dirs`)
 - `--vacuum` — run SQLite `VACUUM` after maintenance
-- `--rebuild` — wipe and rebuild the index from scratch (discards retained off-disk history)
+- `--rebuild` — rebuild the local host (or `--remote <HOST>`) from scratch; combine with `--all-hosts` to wipe every host
 - `--json` — emit structured JSON
-- Shared filters: `--provider`, `--model`, `--since`, `--until`, `--on-disk-only`
+- Shared filters: `--provider`, `--host`, `--model`, `--since`, `--until`, `--on-disk-only`
+
+## Multi-Host Configuration (`~/.scriber/remotes.json`)
+
+Configure remote hosts in `~/.scriber/remotes.json` (or `$SCRIBER_REMOTES_CONFIG` / `--remotes-config FILE`) so bare `scriber sync` keeps every host up to date:
+
+```json
+{
+  "local_host": "halcyon",
+  "remotes": {
+    "hal9000": { "ssh": "hal9000", "auto_sync": true },
+    "plato": { "ssh": "plato", "auto_sync": true }
+  }
+}
+```
 
 ## Examples
 
 ```bash
 scriber sync
+scriber sync --local-only
+scriber sync --remote hal9000
+scriber sync --remote hal9000,plato
+scriber sync --remote all
 scriber sync --status
 scriber sync --status --deep --json
-scriber sync --merge /path/to/other-machine/index.db
+scriber sync --merge /path/to/other-machine/index.db --merge-host hal9000
+scriber sync --reassign-host hal9000 --path-prefix ~/.scriber/sources/hal9000-codex
 scriber sync --prune 180 --vacuum
 scriber sync --rebuild
 ```

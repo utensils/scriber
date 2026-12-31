@@ -159,6 +159,25 @@ pub fn spans_providers<'a, I: IntoIterator<Item = &'a str>>(providers: I) -> boo
     false
 }
 
+/// Whether a result set spans more than one host — used to decide if a table
+/// should carry a Host column (omitted for single-host setups).
+pub fn spans_hosts<'a, I: IntoIterator<Item = &'a str>>(hosts: I) -> bool {
+    let mut seen: Option<&str> = None;
+    for h in hosts {
+        match seen {
+            None => seen = Some(h),
+            Some(first) if first != h => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Host label cell, styled cleanly for multi-host tables.
+pub fn cell_host(s: &str) -> Cell {
+    Cell::new(s).fg(Color::DarkCyan)
+}
+
 /// Provider label cell, colored per agent so mixed result sets read at a glance.
 pub fn cell_provider(s: &str) -> Cell {
     let color = match s {

@@ -23,6 +23,7 @@ pub struct ShowOptions<'a> {
     pub selector: &'a str,
     pub project_filter: Option<&'a str>,
     pub provider_filter: Option<&'a str>,
+    pub host_filter: Option<&'a str>,
     pub messages: bool,
     pub json: bool,
     pub no_index: bool,
@@ -33,6 +34,11 @@ pub fn run_show(opts: ShowOptions<'_>) -> Result<()> {
         if opts.provider_filter.is_some_and(|p| p != "claude") {
             bail!(
                 "--no-index only scans Claude transcripts; remove --no-index to use indexed provider data, or use --provider claude"
+            );
+        }
+        if opts.host_filter.is_some() {
+            bail!(
+                "--no-index only scans local Claude transcripts; remove --no-index to filter by --host"
             );
         }
         if opts.messages {
@@ -46,6 +52,7 @@ pub fn run_show(opts: ShowOptions<'_>) -> Result<()> {
             opts.selector,
             opts.project_filter,
             opts.provider_filter,
+            opts.host_filter,
         )? {
             let msgs = if opts.messages {
                 Some(idx.query_session_messages(rowid)?)
@@ -54,7 +61,10 @@ pub fn run_show(opts: ShowOptions<'_>) -> Result<()> {
             };
             return render_indexed(detail, msgs.as_deref(), opts.json);
         }
-        if opts.provider_filter.is_some_and(|p| p != "claude") || opts.messages {
+        if opts.provider_filter.is_some_and(|p| p != "claude")
+            || opts.host_filter.is_some()
+            || opts.messages
+        {
             bail!("no sessions found matching {:?}", opts.selector);
         }
     }
@@ -122,6 +132,7 @@ fn render_indexed(
     }
 
     section("Overview");
+    println!("  Host:         {}", detail.host);
     println!("  Provider:     {}", detail.provider);
     println!("  Project:      {}", ui::project(&detail.project));
     println!("  File:         {}", detail.file_path);
@@ -360,10 +371,16 @@ fn resolve_indexed_session(
     selector: &str,
     project_filter: Option<&str>,
     provider_filter: Option<&str>,
+    host_filter: Option<&str>,
 ) -> Result<Option<(i64, SessionDetail)>> {
     let mut matches = idx.query_session_matches(selector, project_filter)?;
     if let Some(prov) = provider_filter {
         matches.retain(|row| row.provider == prov);
+    }
+    if let Some(host_raw) = host_filter {
+        let norm = scriber::normalize_host_name(host_raw)?;
+        let local = idx.local_host();
+        matches.retain(|row| row.host == norm || (norm == "local" && row.host == local));
     }
     let selected = match matches.as_slice() {
         [] => return Ok(None),
@@ -372,14 +389,15 @@ fn resolve_indexed_session(
             let mut preview = Vec::new();
             for row in many.iter().take(8) {
                 preview.push(format!(
-                    "{}  {}  {}",
+                    "{}  {}  {}  {}",
                     short_session_id(row.session_id.as_deref()),
+                    row.host,
                     row.provider,
                     ui::display_project(&row.project_name),
                 ));
             }
             bail!(
-                "selector {:?} matched {} sessions; refine it:\n{}",
+                "selector {:?} matched {} sessions; refine it (e.g. with --host or --provider):\n{}",
                 selector,
                 many.len(),
                 preview.join("\n")
@@ -393,6 +411,7 @@ fn resolve_indexed_session(
 
 fn indexed_json(detail: &SessionDetail) -> serde_json::Value {
     serde_json::json!({
+        "host": detail.host,
         "provider": detail.provider,
         "project": detail.project,
         "file_path": detail.file_path,
@@ -734,6 +753,7 @@ fn print_prs_file(project: &str, session_id: Option<&str>, prs: &[(i64, String, 
         .iter()
         .map(
             |(pr_number, pr_url, pr_repository, timestamp)| scriber::index::PrLinkRow {
+                host: scriber::local_host_name(),
                 provider: String::new(),
                 project: project.to_string(),
                 session_id: session_id.map(|s| s.to_string()),

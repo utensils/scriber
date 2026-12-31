@@ -44,6 +44,7 @@ fn run_indexed(
                     .and_then(DateTime::from_timestamp_millis)
                     .map(|d| d.to_rfc3339());
                 serde_json::json!({
+                    "host": s.host,
                     "provider": s.provider,
                     "project": s.project_name,
                     "session_id": s.session_id,
@@ -62,16 +63,23 @@ fn run_indexed(
         return Ok(());
     }
 
+    let show_host = ui::spans_hosts(rows.iter().map(|r| r.host.as_str()));
     let show_provider = ui::spans_providers(rows.iter().map(|r| r.provider.as_str()));
     let mut table = ui::table();
     let mut headers = vec![
         "Project", "Session", "Date", "Messages", "Duration", "Model",
     ];
+    let mut offset = 0usize;
     if show_provider {
         headers.insert(0, "Provider");
+        offset += 1;
+    }
+    if show_host {
+        headers.insert(0, "Host");
+        offset += 1;
     }
     table.set_header(ui::header(headers));
-    ui::right_align(&mut table, if show_provider { &[4, 5] } else { &[3, 4] });
+    ui::right_align(&mut table, &[3 + offset, 4 + offset]);
 
     for s in &rows {
         let sid: String = s
@@ -102,6 +110,9 @@ fn run_indexed(
         ];
         if show_provider {
             cells.insert(0, ui::cell_provider(&s.provider));
+        }
+        if show_host {
+            cells.insert(0, ui::cell_host(&s.host));
         }
         table.add_row(cells);
     }

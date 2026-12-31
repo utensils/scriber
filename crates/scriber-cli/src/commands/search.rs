@@ -63,6 +63,7 @@ fn run_indexed(opts: &SearchCommand<'_>) -> Result<()> {
                     .and_then(DateTime::from_timestamp_millis)
                     .map(|d| d.to_rfc3339());
                 serde_json::json!({
+                    "host": hit.host,
                     "provider": hit.provider,
                     "project": hit.project_name,
                     "session_id": hit.session_id,
@@ -84,6 +85,7 @@ fn run_indexed(opts: &SearchCommand<'_>) -> Result<()> {
         return Ok(());
     }
 
+    let show_host = ui::spans_hosts(hits.iter().map(|h| h.host.as_str()));
     let show_provider = ui::spans_providers(hits.iter().map(|h| h.provider.as_str()));
     for hit in &hits {
         let date_str = hit
@@ -100,11 +102,13 @@ fn run_indexed(opts: &SearchCommand<'_>) -> Result<()> {
             .collect();
         let project_display = ui::display_project(&hit.project_name);
 
-        let prefix = if show_provider {
-            format!("{} ", ui::record_type(&hit.provider))
-        } else {
-            String::new()
-        };
+        let mut prefix = String::new();
+        if show_host {
+            prefix.push_str(&format!("[{}] ", hit.host));
+        }
+        if show_provider {
+            prefix.push_str(&format!("{} ", ui::record_type(&hit.provider)));
+        }
         println!(
             "{prefix}{} {} [{}] {}",
             ui::project_headline(&project_display),

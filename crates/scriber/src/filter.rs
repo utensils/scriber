@@ -90,10 +90,15 @@ impl ProviderKind {
 /// User-facing filter builder for API calls.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryFilter {
+    #[serde(default)]
     pub providers: Vec<ProviderKind>,
+    /// Host labels to include; empty means all hosts.
+    #[serde(default)]
+    pub hosts: Vec<String>,
     pub model: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
+    #[serde(default)]
     pub on_disk_only: bool,
 }
 
@@ -103,8 +108,15 @@ impl QueryFilter {
             self.providers.iter().map(|p| p.id().to_string()).collect();
         providers.sort();
         providers.dedup();
+        let mut hosts = Vec::with_capacity(self.hosts.len());
+        for raw in &self.hosts {
+            hosts.push(crate::normalize_host_name(raw)?);
+        }
+        hosts.sort();
+        hosts.dedup();
         Ok(ResolvedFilter {
             providers,
+            hosts,
             model: self.model.clone(),
             since_ms: self
                 .since
@@ -121,26 +133,35 @@ impl QueryFilter {
     }
 }
 
-/// A resolved filter: epoch-millisecond bounds and concrete provider ids, ready
-/// to be turned into SQL predicates or matched against parsed sessions.
+/// A resolved filter: epoch-millisecond bounds and concrete provider/host ids,
+/// ready to be turned into SQL predicates or matched against parsed sessions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResolvedFilter {
     /// Provider ids to include; empty means all.
+    #[serde(default)]
     pub providers: Vec<String>,
+    /// Normalized host labels to include; empty means all.
+    #[serde(default)]
+    pub hosts: Vec<String>,
     pub model: Option<String>,
     pub since_ms: Option<i64>,
     pub until_ms: Option<i64>,
+    #[serde(default)]
     pub on_disk_only: bool,
 }
 
 impl ResolvedFilter {
     /// The `--no-index` fallback reads Claude Code transcript files directly.
-    /// Other providers require the unified index because their on-disk formats
-    /// are normalized through provider parsers during sync.
+    /// Other providers and host filters require the unified index.
     pub fn ensure_no_index_supported(&self) -> Result<()> {
         if self.providers.iter().any(|p| p != "claude") {
             bail!(
                 "--no-index only scans Claude transcripts; remove --no-index to use indexed provider data, or use --provider claude"
+            );
+        }
+        if !self.hosts.is_empty() {
+            bail!(
+                "--no-index only scans local Claude transcripts; remove --no-index to filter by --host"
             );
         }
         Ok(())
@@ -151,9 +172,22 @@ impl ResolvedFilter {
         self.providers.is_empty() || self.providers.iter().any(|p| p == provider)
     }
 
+    /// Whether a stored `host` (`""` for local) is in scope given `local_host`.
+    pub fn includes_host(&self, stored_host: &str, local_host: &str) -> bool {
+        if self.hosts.is_empty() {
+            return true;
+        }
+        if stored_host.is_empty() {
+            self.hosts.iter().any(|h| h == local_host || h == "local")
+        } else {
+            self.hosts.iter().any(|h| h == stored_host)
+        }
+    }
+
     /// Whether any filter is active (lets callers skip work when unfiltered).
     pub fn is_unfiltered(&self) -> bool {
         self.providers.is_empty()
+            && self.hosts.is_empty()
             && self.model.is_none()
             && self.since_ms.is_none()
             && self.until_ms.is_none()
@@ -163,6 +197,16 @@ impl ResolvedFilter {
     /// Build the additional `AND ...` SQL predicates for a `sessions` row
     /// aliased `alias`, plus the parameters to bind, in order.
     pub fn sql_predicates(&self, alias: &str) -> (String, Vec<SqlValue>) {
+        self.sql_predicates_for_local_host(alias, &crate::local_host_name())
+    }
+
+    /// Like [`Self::sql_predicates`], resolving `"local"` and `local_host`
+    /// against the local sentinel `host = ''`.
+    pub fn sql_predicates_for_local_host(
+        &self,
+        alias: &str,
+        local_host: &str,
+    ) -> (String, Vec<SqlValue>) {
         let mut sql = format!(" AND {alias}.superseded_by IS NULL");
         let mut params: Vec<SqlValue> = Vec::new();
 
@@ -170,6 +214,20 @@ impl ResolvedFilter {
             let placeholders = vec!["?"; self.providers.len()].join(", ");
             sql.push_str(&format!(" AND {alias}.provider IN ({placeholders})"));
             params.extend(self.providers.iter().map(|p| SqlValue::Text(p.clone())));
+        }
+        if !self.hosts.is_empty() {
+            let mut match_values: Vec<String> = Vec::new();
+            for h in &self.hosts {
+                if (h == local_host || h == "local") && !match_values.iter().any(|v| v.is_empty()) {
+                    match_values.push(String::new());
+                }
+                if !match_values.contains(h) {
+                    match_values.push(h.clone());
+                }
+            }
+            let placeholders = vec!["?"; match_values.len()].join(", ");
+            sql.push_str(&format!(" AND {alias}.host IN ({placeholders})"));
+            params.extend(match_values.into_iter().map(SqlValue::Text));
         }
         if let Some(since) = self.since_ms {
             sql.push_str(&format!(" AND {alias}.first_timestamp >= ?"));

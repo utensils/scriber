@@ -31,6 +31,7 @@ pub fn run(
                     "session_count": r.session_count,
                     "worktree_count": r.worktree_count,
                     "providers": r.providers,
+                    "hosts": r.hosts,
                     "models": r.models,
                     "input_tokens": r.input_tokens,
                     "output_tokens": r.output_tokens,

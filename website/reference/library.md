@@ -31,7 +31,7 @@ Key types:
 
 - `Scriber` — owns an index handle and the configured providers.
 - `ScriberConfig` — optional state directory, provider list, and custom `pricing_overrides` (`BTreeMap<String, ModelPricing>`).
-- `QueryFilter` / `Filter` — provider, model, date, and on-disk filters.
+- `QueryFilter` / `Filter` — provider, host, model, date, and on-disk filters.
 - `ProviderKind` / `Provider` — all 21 harnesses (`Claude`, `Codex`, `Copilot`, `CopilotVscode`, `OpenClaw`, `Pi`, `Omp`, `Gemini`, `OpenCode`, `Cline`, `Roo`, `Antigravity`, `Cursor`, `Goose`, `Zed`, `Kilo`, `Droid`, `Kiro`, `Vibe`, `Crush`, `OpenHands`).
 
 ## Additional sources
@@ -70,13 +70,15 @@ let filter = Filter {
 let sessions = cx.sessions(None, None, filter, 20)?;
 ```
 
-The facade includes `projects`, `summary`, `sessions`, `sessions_iter`, `search`, `search_iter`, `merge_index`, `costs_by_project`, `costs_by_provider`, `costs_per_session`, `tools`, `models`, `timeline`,
+The facade includes `projects`, `summary`, `sessions`, `sessions_iter`, `search`, `search_iter`, `merge_index`, `merge_index_for_host`, `sync_all`, `sync_remote`, `sync_remote_by_name`, `sync_configured_remotes`, `reassign_host_by_path_prefix`, `hosts`, `host_status`, `costs_by_project`, `costs_by_provider`, `costs_by_host`, `costs_per_session`, `tools`, `models`, `timeline`,
 `activity`, `provider_status`, `retention_stats`, `prs`, `files`, `turns`, `session_matches`, and `session_detail`.
 
-### Streaming & Multi-Machine Merging
+### Streaming, Remote Sync & Multi-Machine Merging
 
 - `sessions_iter(...)` and `search_iter(...)` lazily stream `Result<IndexedSession>` / `Result<SearchHit>` in bounded keyset/paginated batches (`O(batch_size)` memory) for large multi-harness databases.
-- `merge_index(&path)` merges deduplicated sessions, derived analytics, and compressed messages from another `scriber` or legacy `claudex` `index.db` (opened read-only).
+- `sync_remote(&target)` / `sync_remote_by_name("hal9000")` / `sync_all()` mirror remote hosts over SSH/`rsync` (or pull remote `index.db` in `RemoteSyncMode::Index`) and attribute sessions to their canonical host.
+- `costs_by_host(...)`, `host_status(...)`, `hosts()`, and `Filter { hosts: vec!["hal9000".into()], ..Default::default() }` support querying across multiple hosts.
+- `merge_index(&path)` and `merge_index_for_host(&path, Some("hal9000"))` merge deduplicated sessions, derived analytics, and compressed messages from another `scriber` or legacy `claudex` `index.db` (opened read-only).
 - `ScriberConfig::pricing_overrides` (or `pricing_overrides` in `config.json`) lets callers define custom per-million-token rates for private/self-hosted models or negotiated enterprise tiers, with automatic in-place repricing whenever overrides change.
 
 ## Sync Behavior

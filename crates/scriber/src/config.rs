@@ -81,6 +81,18 @@ impl SourceConfig {
                 if path.is_relative() {
                     *path = base.join(&*path);
                 }
+                if let Ok(state_dir) = crate::scriber_dir() {
+                    let remotes_dir = state_dir.join("remotes");
+                    let canon_remotes = std::fs::canonicalize(&remotes_dir).unwrap_or(remotes_dir);
+                    let canon_path = std::fs::canonicalize(&*path).unwrap_or_else(|_| path.clone());
+                    if canon_path == canon_remotes || canon_path.starts_with(&canon_remotes) {
+                        bail!(
+                            "session_dir {} cannot point inside {} (managed by remote sync)",
+                            path.display(),
+                            canon_remotes.display()
+                        );
+                    }
+                }
             }
             paths.session_dirs.sort();
             paths.session_dirs.dedup();

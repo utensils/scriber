@@ -1,6 +1,7 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 pub mod api;
 pub mod config;
@@ -10,10 +11,127 @@ pub mod parser;
 pub mod plan;
 pub mod project;
 pub mod providers;
+pub mod remote;
 pub mod stats;
 pub mod store;
 pub mod time_utils;
 pub mod types;
+
+/// Normalize and validate a host label (e.g. `"Halcyon.local"` -> `"halcyon"`).
+///
+/// Host labels are used in SQLite queries and as local mirror directory names
+/// under `<scriber_dir>/remotes/<host>/`, so path separators, traversal
+/// segments, whitespace, and leading `-`/`.` are rejected.
+pub fn normalize_host_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("host name must not be empty");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower.strip_suffix(".local").unwrap_or(&lower);
+    if stripped.is_empty() || stripped.len() > 128 {
+        bail!("invalid host name {raw:?}");
+    }
+    if stripped.starts_with('-')
+        || stripped.starts_with('.')
+        || stripped.contains("..")
+        || !stripped.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+    {
+        bail!(
+            "invalid host name {raw:?}: expected ASCII letters, digits, '-', '_', or '.' (no path separators or leading '-' / '.')"
+        );
+    }
+    Ok(stripped.to_string())
+}
+
+/// Best-effort local OS hostname, cached for the process lifetime.
+pub fn detect_os_hostname() -> String {
+    static DETECTED: OnceLock<String> = OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            for args in [&["-s"][..], &[][..]] {
+                if let Ok(output) = std::process::Command::new("hostname").args(args).output()
+                    && output.status.success()
+                {
+                    let raw = String::from_utf8_lossy(&output.stdout);
+                    if let Ok(norm) = normalize_host_name(raw.trim()) {
+                        return norm;
+                    }
+                }
+            }
+            for var in ["HOSTNAME", "COMPUTERNAME"] {
+                if let Ok(val) = std::env::var(var)
+                    && let Ok(norm) = normalize_host_name(&val)
+                {
+                    return norm;
+                }
+            }
+            "local".to_string()
+        })
+        .clone()
+}
+
+/// Resolve the display label for the local machine.
+///
+/// Priority: `SCRIBER_HOST` env var -> `remotes.json` `local_host` -> OS hostname.
+/// Note that local rows in SQLite store the empty sentinel `host = ''` so
+/// changing this display label never triggers re-parsing or splits history.
+pub fn local_host_name() -> String {
+    if let Some(val) = std::env::var_os("SCRIBER_HOST")
+        && let Some(s) = val.to_str()
+        && let Ok(norm) = normalize_host_name(s)
+    {
+        return norm;
+    }
+    if let Ok(cfg) = remote::remotes_config()
+        && let Some(host) = cfg.local_host
+    {
+        return host;
+    }
+    detect_os_hostname()
+}
+
+/// Best-effort stable hardware/OS machine identifier for the local host,
+/// used to prevent accidentally syncing localhost as a remote host.
+pub fn local_machine_id() -> Option<String> {
+    static MACHINE_ID: OnceLock<Option<String>> = OnceLock::new();
+    MACHINE_ID
+        .get_or_init(|| {
+            for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_ascii_lowercase());
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(output) = std::process::Command::new("ioreg")
+                    .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+                    .output()
+                    && output.status.success()
+                {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    for line in stdout.lines() {
+                        if let Some(pos) = line.find("IOPlatformUUID") {
+                            let tail = &line[pos..];
+                            if let Some((_, rhs)) = tail.split_once('=') {
+                                let cleaned = rhs.trim().trim_matches('"').trim();
+                                if !cleaned.is_empty() {
+                                    return Some(cleaned.to_ascii_lowercase());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .clone()
+}
 
 /// Returns the scriber state directory, creating it if missing.
 ///

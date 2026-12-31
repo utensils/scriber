@@ -72,173 +72,39 @@ impl IndexStore {
         let mut binds = vec![fp.clone(), fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
 
-        struct WtAcc {
-            raw_cwd: String,
-            keys: HashSet<String>,
-            cost_usd: f64,
-            last_ts: Option<i64>,
-        }
-        struct ProjAcc {
-            repo_remote: Option<String>,
-            keys: HashSet<String>,
-            provider_costs: HashMap<String, (f64, usize)>,
-            hosts: BTreeSet<String>,
-            model_costs: HashMap<String, f64>,
-            worktrees: BTreeMap<String, WtAcc>,
-            input_tokens: i64,
-            output_tokens: i64,
-            cache_creation_tokens: i64,
-            cache_write_coverage: CacheWriteCoverage,
-            cache_read_tokens: i64,
-            cost_usd: f64,
-            last_ts: Option<i64>,
-        }
-
         let mut by_project: HashMap<String, ProjAcc> = HashMap::new();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |r| {
             let raw_host: String = r.get(5)?;
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                self.resolve_display_host(raw_host),
-                r.get::<_, String>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-                r.get::<_, i64>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, i64>(10)?,
-                r.get::<_, i64>(11)?,
-                r.get::<_, f64>(12)?,
-                r.get::<_, Option<String>>(13)?,
-                read_coverage(r, 14)?,
-            ))
+            Ok(ProjectSessionRow {
+                project: r.get(0)?,
+                raw_cwd: r.get(1)?,
+                wt_name: r.get(2)?,
+                repo_remote: r.get(3)?,
+                provider: r.get(4)?,
+                host: self.resolve_display_host(raw_host),
+                logical_key: r.get(6)?,
+                activity_ts: r.get(7)?,
+                input_tokens: r.get(8)?,
+                output_tokens: r.get(9)?,
+                cache_creation_tokens: r.get(10)?,
+                cache_read_tokens: r.get(11)?,
+                cost_usd: r.get(12)?,
+                models_raw: r.get(13)?,
+                coverage: read_coverage(r, 14)?,
+            })
         })?;
         for row in rows {
-            let (
-                project,
-                raw_cwd,
-                wt_name,
-                repo_remote,
-                provider,
-                host,
-                logical_key,
-                activity_ts,
-                inp,
-                out,
-                cw,
-                cr,
-                cost,
-                models_raw,
-                coverage,
-            ) = row?;
-            let acc = by_project.entry(project).or_insert_with(|| ProjAcc {
-                repo_remote: None,
-                keys: HashSet::new(),
-                provider_costs: HashMap::new(),
-                hosts: BTreeSet::new(),
-                model_costs: HashMap::new(),
-                worktrees: BTreeMap::new(),
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_creation_tokens: 0,
-                cache_write_coverage: CacheWriteCoverage::default(),
-                cache_read_tokens: 0,
-                cost_usd: 0.0,
-                last_ts: None,
-            });
-            if acc.repo_remote.is_none() && repo_remote.is_some() {
-                acc.repo_remote = repo_remote;
-            }
-            acc.keys.insert(logical_key.clone());
-            let p_slot = acc.provider_costs.entry(provider).or_insert((0.0, 0));
-            p_slot.0 += cost;
-            p_slot.1 += 1;
-            acc.hosts.insert(host);
-            if let Some(raw_models) = models_raw.as_deref() {
-                for entry in raw_models.split('\x1f') {
-                    if let Some((m, c_str)) = entry.split_once('\x1e') {
-                        let fam = ModelPricing::name(Some(m)).to_string();
-                        let c: f64 = c_str.parse().unwrap_or(0.0);
-                        *acc.model_costs.entry(fam).or_insert(0.0) += c;
-                    }
-                }
-            }
-            acc.input_tokens += inp;
-            acc.output_tokens += out;
-            acc.cache_creation_tokens += cw;
-            acc.cache_write_coverage.add(coverage);
-            acc.cache_read_tokens += cr;
-            acc.cost_usd += cost;
-            if let Some(ts) = activity_ts {
-                acc.last_ts = Some(acc.last_ts.map_or(ts, |prev| prev.max(ts)));
-            }
-            if let Some(wt) = wt_name.filter(|s| !s.is_empty()) {
-                let w = acc.worktrees.entry(wt).or_insert_with(|| WtAcc {
-                    raw_cwd: raw_cwd.clone(),
-                    keys: HashSet::new(),
-                    cost_usd: 0.0,
-                    last_ts: None,
-                });
-                w.keys.insert(logical_key);
-                w.cost_usd += cost;
-                if let Some(ts) = activity_ts {
-                    w.last_ts = Some(w.last_ts.map_or(ts, |prev| prev.max(ts)));
-                }
-            }
+            let row = row?;
+            by_project
+                .entry(row.project.clone())
+                .or_default()
+                .ingest(row);
         }
 
         let mut results: Vec<ProjectSummaryRow> = by_project
             .into_iter()
-            .map(|(project, acc)| {
-                let label = short_project_label(&project, acc.repo_remote.as_deref());
-                let mut worktrees: Vec<WorktreeSummaryRow> = acc
-                    .worktrees
-                    .into_iter()
-                    .map(|(wt, w)| WorktreeSummaryRow {
-                        worktree: wt,
-                        raw_cwd: w.raw_cwd,
-                        session_count: w.keys.len() as i64,
-                        cost_usd: w.cost_usd,
-                        last_timestamp_ms: w.last_ts,
-                    })
-                    .collect();
-                worktrees.sort_by(|a, b| {
-                    b.cost_usd
-                        .partial_cmp(&a.cost_usd)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| b.session_count.cmp(&a.session_count))
-                });
-                let worktree_count = worktrees.len();
-                let mut model_pairs: Vec<(String, f64)> = acc.model_costs.into_iter().collect();
-                model_pairs.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-                let models: Vec<String> = model_pairs.into_iter().map(|(m, _)| m).collect();
-                let providers = sort_ranked_by_cost(acc.provider_costs);
-                ProjectSummaryRow {
-                    project,
-                    label,
-                    repo_remote: acc.repo_remote,
-                    session_count: acc.keys.len() as i64,
-                    worktree_count,
-                    worktrees,
-                    providers,
-                    hosts: acc.hosts.into_iter().collect(),
-                    models,
-                    input_tokens: acc.input_tokens,
-                    output_tokens: acc.output_tokens,
-                    cache_creation_tokens: acc.cache_creation_tokens,
-                    cache_write_coverage: acc.cache_write_coverage,
-                    cache_read_tokens: acc.cache_read_tokens,
-                    cost_usd: acc.cost_usd,
-                    last_timestamp_ms: acc.last_ts,
-                }
-            })
+            .map(|(project, acc)| acc.into_summary(project))
             .collect();
 
         results.sort_by(|a, b| {
@@ -252,5 +118,139 @@ impl IndexStore {
             results.truncate(limit);
         }
         Ok(results)
+    }
+}
+
+struct ProjectSessionRow {
+    project: String,
+    raw_cwd: String,
+    wt_name: Option<String>,
+    repo_remote: Option<String>,
+    provider: String,
+    host: String,
+    logical_key: String,
+    activity_ts: Option<i64>,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_creation_tokens: i64,
+    cache_read_tokens: i64,
+    cost_usd: f64,
+    models_raw: Option<String>,
+    coverage: CacheWriteCoverage,
+}
+
+struct WtAcc {
+    raw_cwd: String,
+    keys: HashSet<String>,
+    cost_usd: f64,
+    last_ts: Option<i64>,
+}
+
+#[derive(Default)]
+struct ProjAcc {
+    repo_remote: Option<String>,
+    keys: HashSet<String>,
+    provider_costs: HashMap<String, (f64, usize)>,
+    hosts: BTreeSet<String>,
+    model_costs: HashMap<String, f64>,
+    worktrees: BTreeMap<String, WtAcc>,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_creation_tokens: i64,
+    cache_write_coverage: CacheWriteCoverage,
+    cache_read_tokens: i64,
+    cost_usd: f64,
+    last_ts: Option<i64>,
+}
+
+impl ProjAcc {
+    fn ingest(&mut self, row: ProjectSessionRow) {
+        if self.repo_remote.is_none() && row.repo_remote.is_some() {
+            self.repo_remote = row.repo_remote;
+        }
+        self.keys.insert(row.logical_key.clone());
+        let p_slot = self.provider_costs.entry(row.provider).or_insert((0.0, 0));
+        p_slot.0 += row.cost_usd;
+        p_slot.1 += 1;
+        self.hosts.insert(row.host);
+        if let Some(raw_models) = row.models_raw.as_deref() {
+            for entry in raw_models.split('\x1f') {
+                if let Some((m, c_str)) = entry.split_once('\x1e') {
+                    let fam = ModelPricing::name(Some(m)).to_string();
+                    let c: f64 = c_str.parse().unwrap_or(0.0);
+                    *self.model_costs.entry(fam).or_insert(0.0) += c;
+                }
+            }
+        }
+        self.input_tokens += row.input_tokens;
+        self.output_tokens += row.output_tokens;
+        self.cache_creation_tokens += row.cache_creation_tokens;
+        self.cache_write_coverage.add(row.coverage);
+        self.cache_read_tokens += row.cache_read_tokens;
+        self.cost_usd += row.cost_usd;
+        if let Some(ts) = row.activity_ts {
+            self.last_ts = Some(self.last_ts.map_or(ts, |prev| prev.max(ts)));
+        }
+        if let Some(wt) = row.wt_name.filter(|s| !s.is_empty()) {
+            let w = self.worktrees.entry(wt).or_insert_with(|| WtAcc {
+                raw_cwd: row.raw_cwd.clone(),
+                keys: HashSet::new(),
+                cost_usd: 0.0,
+                last_ts: None,
+            });
+            w.keys.insert(row.logical_key);
+            w.cost_usd += row.cost_usd;
+            if let Some(ts) = row.activity_ts {
+                w.last_ts = Some(w.last_ts.map_or(ts, |prev| prev.max(ts)));
+            }
+        }
+    }
+
+    fn into_summary(self, project: String) -> ProjectSummaryRow {
+        let label = short_project_label(&project, self.repo_remote.as_deref());
+        let mut worktrees: Vec<WorktreeSummaryRow> = self
+            .worktrees
+            .into_iter()
+            .map(|(wt, w)| WorktreeSummaryRow {
+                worktree: wt,
+                raw_cwd: w.raw_cwd,
+                session_count: w.keys.len() as i64,
+                cost_usd: w.cost_usd,
+                last_timestamp_ms: w.last_ts,
+            })
+            .collect();
+        worktrees.sort_by(|a, b| {
+            b.cost_usd
+                .partial_cmp(&a.cost_usd)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.session_count.cmp(&a.session_count))
+        });
+        let worktree_count = worktrees.len();
+        let mut model_pairs: Vec<(String, f64)> = self.model_costs.into_iter().collect();
+        model_pairs.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let models: Vec<String> = model_pairs.into_iter().map(|(m, _)| m).collect();
+        let providers = sort_ranked_by_cost(self.provider_costs);
+        ProjectSummaryRow {
+            project,
+            label,
+            repo_remote: self.repo_remote,
+            session_count: self.keys.len() as i64,
+            worktree_count,
+            worktrees,
+            providers,
+            hosts: self.hosts.into_iter().collect(),
+            models,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_creation_tokens: self.cache_creation_tokens,
+            cache_write_coverage: self.cache_write_coverage,
+            cache_read_tokens: self.cache_read_tokens,
+            cost_usd: self.cost_usd,
+            last_timestamp_ms: self.last_ts,
+        }
     }
 }

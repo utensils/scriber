@@ -41,7 +41,7 @@ pub struct SyncOptions<'a> {
     pub filter: &'a ResolvedFilter,
 }
 
-pub fn run(opts: SyncOptions<'_>) -> Result<()> {
+fn validate_sync_options(opts: &SyncOptions<'_>, read_only_inspect: bool) -> Result<()> {
     let has_remotes = !opts.remotes.is_empty();
     let has_reassign = opts.reassign_host.is_some() || opts.path_prefix.is_some();
 
@@ -90,15 +90,6 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
             "--rebuild wipes the target host index and cannot be combined with filters (--provider/--host/--model/--since/--until/--on-disk-only)"
         );
     }
-
-    let read_only_inspect = (opts.status || opts.deep)
-        && !has_remotes
-        && !has_reassign
-        && !opts.rebuild
-        && opts.prune_days.is_none()
-        && opts.merge.is_none()
-        && !opts.vacuum;
-
     if !read_only_inspect
         && opts.prune_days.is_none()
         && (opts.filter.model.is_some()
@@ -111,6 +102,178 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
             "--host, --model, --since, --until, and --on-disk-only apply to --status, --deep, or --prune (use --remote <SSH_HOST> to sync a remote host)"
         );
     }
+    Ok(())
+}
+
+fn provider_filter_kinds(filter: &ResolvedFilter) -> Vec<ProviderKind> {
+    filter
+        .providers
+        .iter()
+        .filter_map(|id| ProviderKind::ALL.iter().copied().find(|k| k.id() == id))
+        .collect()
+}
+
+fn run_explicit_remotes(
+    idx: &mut scriber::index::IndexStore,
+    opts: &SyncOptions<'_>,
+) -> Result<(Vec<RemoteSyncReport>, Vec<RemoteSyncOutcome>, Vec<String>)> {
+    let cfg = remotes_config()?;
+    let mut targets = resolve_cli_remote_targets(opts.remotes, &cfg)?;
+    let provider_filter = provider_filter_kinds(opts.filter);
+
+    let mut remote_reports = Vec::new();
+    let mut remote_outcomes = Vec::new();
+    let mut explicit_remote_failures = Vec::new();
+
+    // M7 + M9: intersect configured target.providers with --provider, and
+    // continue syncing remaining hosts if one remote fails so earlier
+    // reports are preserved before exiting non-zero.
+    for target in &mut targets {
+        if let Some(mode) = opts.remote_mode {
+            target.mode = mode;
+        }
+        if !provider_filter.is_empty() {
+            if target.providers.is_empty() {
+                target.providers = provider_filter.clone();
+            } else {
+                target.providers.retain(|p| provider_filter.contains(p));
+                if target.providers.is_empty() {
+                    continue;
+                }
+            }
+        }
+        let label = target
+            .host
+            .as_deref()
+            .unwrap_or(&target.ssh_target)
+            .to_string();
+        let spinner = ui::Spinner::start(format!("Syncing remote {label}..."));
+        let res = sync_remote(idx, target, opts.rebuild);
+        spinner.finish();
+        match res {
+            Ok(report) => {
+                if !opts.json {
+                    print_remote_report(&report);
+                }
+                remote_reports.push(report);
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if !opts.json {
+                    eprintln!("error: remote {label} failed: {msg}");
+                }
+                remote_outcomes.push(RemoteSyncOutcome {
+                    host: label.clone(),
+                    ssh_target: target.ssh_target.clone(),
+                    report: None,
+                    error: Some(msg.clone()),
+                });
+                explicit_remote_failures.push(format!("{label}: {msg}"));
+            }
+        }
+    }
+    Ok((remote_reports, remote_outcomes, explicit_remote_failures))
+}
+
+fn sync_auto_remotes(
+    idx: &mut scriber::index::IndexStore,
+    opts: &SyncOptions<'_>,
+) -> Result<Vec<RemoteSyncOutcome>> {
+    let cfg = remotes_config()?;
+    let mut auto_targets = cfg.auto_sync_targets();
+    if !opts.filter.providers.is_empty() {
+        let provider_filter = provider_filter_kinds(opts.filter);
+        auto_targets.retain_mut(|t| {
+            if t.providers.is_empty() {
+                t.providers = provider_filter.clone();
+                true
+            } else {
+                t.providers.retain(|p| provider_filter.contains(p));
+                !t.providers.is_empty()
+            }
+        });
+    }
+    if auto_targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let spinner = ui::Spinner::start(format!(
+        "Syncing {} configured remote{}...",
+        auto_targets.len(),
+        if auto_targets.len() == 1 { "" } else { "s" }
+    ));
+    let remote_outcomes = sync_remote_targets_best_effort(idx, &auto_targets);
+    spinner.finish();
+    if !opts.json {
+        for outcome in &remote_outcomes {
+            if let Some(ref rep) = outcome.report {
+                print_remote_report(rep);
+            } else if let Some(ref err) = outcome.error {
+                eprintln!("warning: remote {} failed: {}", outcome.host, err);
+            }
+        }
+    }
+    Ok(remote_outcomes)
+}
+
+fn run_local_sync(
+    idx: &mut scriber::index::IndexStore,
+    all_providers: Vec<scriber::providers::Provider>,
+    opts: &SyncOptions<'_>,
+) -> Result<()> {
+    let owned_scoped: Vec<_> = all_providers
+        .into_iter()
+        .filter(|p| opts.filter.includes_provider(p.id()))
+        .collect();
+    let spinner = ui::Spinner::start("Updating local index...");
+    let res = idx.sync_now(&owned_scoped);
+    spinner.finish();
+    let count = res?;
+    if !opts.json {
+        println!("Updated {count} local sessions.");
+    }
+
+    // Bare `scriber sync` (unless `--local-only`) also syncs every
+    // `auto_sync` remote configured in `remotes.json` (best-effort so an
+    // offline remote warns instead of aborting local sync).
+    let remote_outcomes = if !opts.local_only {
+        sync_auto_remotes(idx, opts)?
+    } else {
+        Vec::new()
+    };
+
+    let status_providers = if opts.status || opts.deep {
+        owned_scoped
+    } else {
+        Vec::new()
+    };
+    finish_sync(
+        idx,
+        &status_providers,
+        opts,
+        FinishPayload {
+            indexed_count: Some(count),
+            pruned_count: None,
+            reassigned_count: None,
+            merge_report: None,
+            remote_reports: &[],
+            remote_outcomes: &remote_outcomes,
+            vacuumed: false,
+        },
+    )
+}
+
+pub fn run(opts: SyncOptions<'_>) -> Result<()> {
+    let has_remotes = !opts.remotes.is_empty();
+    let has_reassign = opts.reassign_host.is_some() || opts.path_prefix.is_some();
+    let read_only_inspect = (opts.status || opts.deep)
+        && !has_remotes
+        && !has_reassign
+        && !opts.rebuild
+        && opts.prune_days.is_none()
+        && opts.merge.is_none()
+        && !opts.vacuum;
+
+    validate_sync_options(&opts, read_only_inspect)?;
 
     // For `--deep` inspection, enumerate all 21 configured providers (including
     // harnesses whose default directory doesn't exist yet) so `--deep` always
@@ -145,62 +308,8 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
             );
         }
     } else if has_remotes {
-        let cfg = remotes_config()?;
-        let mut targets = resolve_cli_remote_targets(opts.remotes, &cfg)?;
-        let provider_filter: Vec<ProviderKind> = opts
-            .filter
-            .providers
-            .iter()
-            .filter_map(|id| ProviderKind::ALL.iter().copied().find(|k| k.id() == id))
-            .collect();
-
-        // M7 + M9: intersect configured target.providers with --provider, and
-        // continue syncing remaining hosts if one remote fails so earlier
-        // reports are preserved before exiting non-zero.
-        for target in &mut targets {
-            if let Some(mode) = opts.remote_mode {
-                target.mode = mode;
-            }
-            if !provider_filter.is_empty() {
-                if target.providers.is_empty() {
-                    target.providers = provider_filter.clone();
-                } else {
-                    target.providers.retain(|p| provider_filter.contains(p));
-                    if target.providers.is_empty() {
-                        continue;
-                    }
-                }
-            }
-            let label = target
-                .host
-                .as_deref()
-                .unwrap_or(&target.ssh_target)
-                .to_string();
-            let spinner = ui::Spinner::start(format!("Syncing remote {label}..."));
-            let res = sync_remote(&mut idx, target, opts.rebuild);
-            spinner.finish();
-            match res {
-                Ok(report) => {
-                    if !opts.json {
-                        print_remote_report(&report);
-                    }
-                    remote_reports.push(report);
-                }
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    if !opts.json {
-                        eprintln!("error: remote {label} failed: {msg}");
-                    }
-                    remote_outcomes.push(RemoteSyncOutcome {
-                        host: label.clone(),
-                        ssh_target: target.ssh_target.clone(),
-                        report: None,
-                        error: Some(msg.clone()),
-                    });
-                    explicit_remote_failures.push(format!("{label}: {msg}"));
-                }
-            }
-        }
+        (remote_reports, remote_outcomes, explicit_remote_failures) =
+            run_explicit_remotes(&mut idx, &opts)?;
     } else if let Some(merge_path) = opts.merge {
         let spinner = ui::Spinner::start(format!(
             "Merging index from {}...",
@@ -246,81 +355,7 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
             println!("Pruned {pruned} retained sessions older than {days} days.");
         }
     } else if !read_only_inspect && !opts.vacuum {
-        let owned_scoped: Vec<_> = all_providers
-            .into_iter()
-            .filter(|p| opts.filter.includes_provider(p.id()))
-            .collect();
-        let spinner = ui::Spinner::start("Updating local index...");
-        let res = idx.sync_now(&owned_scoped);
-        spinner.finish();
-        let count = res?;
-        indexed_count = Some(count);
-        if !opts.json {
-            println!("Updated {count} local sessions.");
-        }
-
-        // Bare `scriber sync` (unless `--local-only`) also syncs every
-        // `auto_sync` remote configured in `remotes.json` (best-effort so an
-        // offline remote warns instead of aborting local sync).
-        if !opts.local_only {
-            let cfg = remotes_config()?;
-            let mut auto_targets = cfg.auto_sync_targets();
-            if !opts.filter.providers.is_empty() {
-                let provider_filter: Vec<ProviderKind> = opts
-                    .filter
-                    .providers
-                    .iter()
-                    .filter_map(|id| ProviderKind::ALL.iter().copied().find(|k| k.id() == id))
-                    .collect();
-                auto_targets.retain_mut(|t| {
-                    if t.providers.is_empty() {
-                        t.providers = provider_filter.clone();
-                        true
-                    } else {
-                        t.providers.retain(|p| provider_filter.contains(p));
-                        !t.providers.is_empty()
-                    }
-                });
-            }
-            if !auto_targets.is_empty() {
-                let spinner = ui::Spinner::start(format!(
-                    "Syncing {} configured remote{}...",
-                    auto_targets.len(),
-                    if auto_targets.len() == 1 { "" } else { "s" }
-                ));
-                remote_outcomes = sync_remote_targets_best_effort(&mut idx, &auto_targets);
-                spinner.finish();
-                if !opts.json {
-                    for outcome in &remote_outcomes {
-                        if let Some(ref rep) = outcome.report {
-                            print_remote_report(rep);
-                        } else if let Some(ref err) = outcome.error {
-                            eprintln!("warning: remote {} failed: {}", outcome.host, err);
-                        }
-                    }
-                }
-            }
-        }
-
-        let status_providers = if opts.status || opts.deep {
-            owned_scoped
-        } else {
-            Vec::new()
-        };
-        return finish_sync(
-            &idx,
-            &status_providers,
-            &opts,
-            FinishPayload {
-                indexed_count,
-                pruned_count,
-                reassigned_count,
-                merge_report: merge_report.as_ref(),
-                remote_reports: &remote_reports,
-                remote_outcomes: &remote_outcomes,
-                vacuumed,
-            },
-        );
+        return run_local_sync(&mut idx, all_providers, &opts);
     }
 
     if opts.vacuum {

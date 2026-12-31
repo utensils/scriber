@@ -34,9 +34,9 @@ pub use types::{
 };
 
 pub struct IndexStore {
-    pub(super) conn: Connection,
-    pub(super) db_path: PathBuf,
-    pub(super) local_host: String,
+    conn: Connection,
+    db_path: PathBuf,
+    local_host: String,
 }
 
 /// Exclusive advisory file lock guard for mutating index operations

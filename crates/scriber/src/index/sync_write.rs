@@ -1,10 +1,123 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::Result;
 use rusqlite::params;
 
-use super::helpers::join_strings;
-use crate::providers::ProviderRecord;
+use super::helpers::{
+    CLAUDE_PROJECT_PATH_REVISION, CODEX_TOKEN_USAGE_REVISION, CORRUPT_EPOCH_DURATION_THRESHOLD_MS,
+    CURSOR_TURN_DURATION_REVISION, claude_project_from_stored_path,
+    inherit_codex_exec_wrapper_models_tx, join_strings, now_unix_secs, reconcile_codex_copies,
+};
+use super::types::KnownFile;
+use crate::providers::{Provider, ProviderRecord};
+
+pub(super) struct RederiveState {
+    pub(super) codex_rev_key: String,
+    pub(super) claude_rev_key: String,
+    pub(super) cursor_rev_key: String,
+    pub(super) rederive_claude_project_paths: bool,
+    pub(super) rederive_cursor_turn_durations: bool,
+    pub(super) rederive_any: bool,
+}
+
+pub(super) fn soft_delete_missing_sessions(
+    tx: &rusqlite::Transaction<'_>,
+    root_dir: &Path,
+    known: &HashMap<String, KnownFile>,
+    seen: &HashSet<String>,
+    rederive_claude_paths: bool,
+    now_secs: i64,
+) -> Result<()> {
+    let mut upd_proj = tx.prepare_cached("UPDATE sessions SET project_name = ? WHERE id = ?")?;
+    let mut upd_soft = tx.prepare_cached(
+        "UPDATE sessions SET present_on_disk = 0, archived_at = COALESCE(archived_at, ?) WHERE id = ?",
+    )?;
+    for (path, k) in known {
+        if rederive_claude_paths
+            && !seen.contains(path)
+            && let Some(project) = claude_project_from_stored_path(root_dir, path)
+        {
+            upd_proj.execute(params![project, k.id])?;
+        }
+        if !seen.contains(path) && k.present == 1 {
+            upd_soft.execute(params![now_secs, k.id])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn stamp_provider_sync_meta(
+    tx: &rusqlite::Transaction<'_>,
+    provider: &Provider,
+    host: &str,
+    rederive: &RederiveState,
+) -> Result<()> {
+    let provider_id = provider.id();
+    if provider_id == "codex" {
+        reconcile_codex_copies(tx)?;
+        inherit_codex_exec_wrapper_models_tx(tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                rederive.codex_rev_key,
+                CODEX_TOKEN_USAGE_REVISION.to_string()
+            ],
+        )?;
+    } else if provider_id == "claude" {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                rederive.claude_rev_key,
+                CLAUDE_PROJECT_PATH_REVISION.to_string()
+            ],
+        )?;
+    } else if provider_id == "cursor" {
+        if rederive.rederive_cursor_turn_durations {
+            tx.execute(
+                "DELETE FROM turn_durations
+                 WHERE (duration_ms >= ? OR duration_ms < 0)
+                   AND session_rowid IN (
+                       SELECT id FROM sessions WHERE provider = 'cursor' AND host = ?
+                   )",
+                params![CORRUPT_EPOCH_DURATION_THRESHOLD_MS, host],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                rederive.cursor_rev_key,
+                CURSOR_TURN_DURATION_REVISION.to_string()
+            ],
+        )?;
+    }
+
+    if host.is_empty() {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                format!("last_sync:{provider_id}"),
+                now_unix_secs().to_string()
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                format!("sessions_root:{provider_id}"),
+                provider.source_stamp()
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                format!("last_sync_host:{host}:{provider_id}"),
+                now_unix_secs().to_string()
+            ],
+        )?;
+    }
+    Ok(())
+}
 
 /// Insert all per-session derived rows (token_usage, tool_calls, turn_durations,
 /// pr_links, file_modifications, thinking_usage, stop_reasons, attachments,
@@ -14,6 +127,17 @@ pub(super) fn write_session_derived(
     row_id: i64,
     entry: &ProviderRecord,
     precompressed_msgs: Vec<(i64, Option<i64>, String, Vec<u8>)>,
+) -> Result<()> {
+    write_token_usage(tx, row_id, entry)?;
+    write_analytics_rows(tx, row_id, entry)?;
+    write_messages(tx, row_id, precompressed_msgs)?;
+    Ok(())
+}
+
+fn write_token_usage(
+    tx: &rusqlite::Transaction<'_>,
+    row_id: i64,
+    entry: &ProviderRecord,
 ) -> Result<()> {
     if entry.model_usage.is_empty()
         && (entry.usage.total_tokens() > 0 || entry.cache_write_coverage.reported > 0)
@@ -108,7 +232,14 @@ pub(super) fn write_session_derived(
             ])?;
         }
     }
+    Ok(())
+}
 
+fn write_analytics_rows(
+    tx: &rusqlite::Transaction<'_>,
+    row_id: i64,
+    entry: &ProviderRecord,
+) -> Result<()> {
     if !entry.tool_names.is_empty() {
         let mut tool_counts: HashMap<&str, i64> = HashMap::new();
         for name in &entry.tool_names {
@@ -124,8 +255,8 @@ pub(super) fn write_session_derived(
 
     if !entry.turn_durations.is_empty() {
         let mut stmt = tx.prepare_cached(
-        "INSERT INTO turn_durations (session_rowid, turn_number, duration_ms, timestamp) VALUES (?, ?, ?, ?)",
-    )?;
+            "INSERT INTO turn_durations (session_rowid, turn_number, duration_ms, timestamp) VALUES (?, ?, ?, ?)",
+        )?;
         for (i, (dur, ts)) in entry.turn_durations.iter().enumerate() {
             stmt.execute(params![row_id, (i + 1) as i64, *dur as i64, ts])?;
         }
@@ -133,8 +264,8 @@ pub(super) fn write_session_derived(
 
     if !entry.pr_links.is_empty() {
         let mut stmt = tx.prepare_cached(
-        "INSERT INTO pr_links (session_rowid, pr_number, pr_url, pr_repository, timestamp) VALUES (?, ?, ?, ?, ?)",
-    )?;
+            "INSERT INTO pr_links (session_rowid, pr_number, pr_url, pr_repository, timestamp) VALUES (?, ?, ?, ?, ?)",
+        )?;
         for (pr_num, url, repo, ts) in &entry.pr_links {
             stmt.execute(params![row_id, pr_num, url, repo, ts])?;
         }
@@ -142,8 +273,8 @@ pub(super) fn write_session_derived(
 
     if !entry.file_paths_modified.is_empty() {
         let mut stmt = tx.prepare_cached(
-        "INSERT INTO file_modifications (session_rowid, file_path, is_snapshot_update) VALUES (?, ?, 1)",
-    )?;
+            "INSERT INTO file_modifications (session_rowid, file_path, is_snapshot_update) VALUES (?, ?, 1)",
+        )?;
         for fp in &entry.file_paths_modified {
             stmt.execute(params![row_id, fp])?;
         }
@@ -151,8 +282,8 @@ pub(super) fn write_session_derived(
 
     if entry.thinking_block_count > 0 || entry.thinking_tokens.is_some() {
         let mut stmt = tx.prepare_cached(
-        "INSERT INTO thinking_usage (session_rowid, thinking_blocks, thinking_tokens) VALUES (?, ?, ?)",
-    )?;
+            "INSERT INTO thinking_usage (session_rowid, thinking_blocks, thinking_tokens) VALUES (?, ?, ?)",
+        )?;
         stmt.execute(params![
             row_id,
             entry.thinking_block_count as i64,
@@ -187,19 +318,27 @@ pub(super) fn write_session_derived(
         }
     }
 
-    if !precompressed_msgs.is_empty() {
-        let mut ins_msg = tx.prepare_cached(
-            "INSERT INTO messages (session_id, message_type, timestamp, content_zstd)
-         VALUES (?, ?, ?, ?)",
-        )?;
-        let mut ins_fts =
-            tx.prepare_cached("INSERT INTO messages_fts (rowid, content) VALUES (?, ?)")?;
-        for (msg_type, ts, content, blob) in precompressed_msgs {
-            ins_msg.execute(params![row_id, msg_type, ts, blob])?;
-            let msg_id = tx.last_insert_rowid();
-            ins_fts.execute(params![msg_id, content])?;
-        }
-    }
+    Ok(())
+}
 
+fn write_messages(
+    tx: &rusqlite::Transaction<'_>,
+    row_id: i64,
+    precompressed_msgs: Vec<(i64, Option<i64>, String, Vec<u8>)>,
+) -> Result<()> {
+    if precompressed_msgs.is_empty() {
+        return Ok(());
+    }
+    let mut ins_msg = tx.prepare_cached(
+        "INSERT INTO messages (session_id, message_type, timestamp, content_zstd)
+         VALUES (?, ?, ?, ?)",
+    )?;
+    let mut ins_fts =
+        tx.prepare_cached("INSERT INTO messages_fts (rowid, content) VALUES (?, ?)")?;
+    for (msg_type, ts, content, blob) in precompressed_msgs {
+        ins_msg.execute(params![row_id, msg_type, ts, blob])?;
+        let msg_id = tx.last_insert_rowid();
+        ins_fts.execute(params![msg_id, content])?;
+    }
     Ok(())
 }

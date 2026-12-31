@@ -142,181 +142,14 @@ impl IndexStore {
 
         // The index is retentive: archived or deleted sessions cannot be
         // rebuilt from source, so schema bumps always migrate non-destructively.
-        self.conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS meta (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-                id              INTEGER PRIMARY KEY,
-                project_name    TEXT    NOT NULL,
-                file_path       TEXT    NOT NULL UNIQUE,
-                file_size       INTEGER NOT NULL,
-                file_mtime      INTEGER NOT NULL,
-                session_id      TEXT,
-                parent_session_id TEXT,
-                first_timestamp INTEGER,
-                last_timestamp  INTEGER,
-                duration_ms     INTEGER NOT NULL DEFAULT 0,
-                message_count   INTEGER NOT NULL DEFAULT 0,
-                model           TEXT,
-                indexed_at      INTEGER NOT NULL,
-                provider        TEXT    NOT NULL DEFAULT 'claude',
-                present_on_disk INTEGER NOT NULL DEFAULT 1,
-                archived_at     INTEGER,
-                last_seen       INTEGER,
-                extras          TEXT,
-                superseded_by   INTEGER,
-                source_key      TEXT,
-                raw_cwd         TEXT,
-                worktree_name   TEXT,
-                repo_remote     TEXT,
-                cache_write_backfill_fp TEXT,
-                host            TEXT    NOT NULL DEFAULT '',
-                is_usage_primary INTEGER NOT NULL DEFAULT 1,
-                total_cost_usd  REAL    NOT NULL DEFAULT 0.0,
-                total_input_tokens INTEGER NOT NULL DEFAULT 0,
-                total_output_tokens INTEGER NOT NULL DEFAULT 0,
-                total_cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-                total_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-                cw_reported     INTEGER NOT NULL DEFAULT 0,
-                cw_unreported   INTEGER NOT NULL DEFAULT 0,
-                cw_unknown      INTEGER NOT NULL DEFAULT 0,
-                models_summary  TEXT,
-                logical_session_key TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_sessions_project   ON sessions(project_name);
-            CREATE INDEX IF NOT EXISTS idx_sessions_timestamp ON sessions(first_timestamp DESC);
-            CREATE INDEX IF NOT EXISTS idx_sessions_parent    ON sessions(parent_session_id);
-            CREATE INDEX IF NOT EXISTS idx_sessions_session_id ON sessions(session_id);
-            CREATE TABLE IF NOT EXISTS token_usage (
-                session_id            INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                model                 TEXT,
-                assistant_message_count INTEGER NOT NULL DEFAULT 0,
-                input_tokens          INTEGER NOT NULL DEFAULT 0,
-                output_tokens         INTEGER NOT NULL DEFAULT 0,
-                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-                cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
-                cost_usd              REAL    NOT NULL DEFAULT 0.0,
-                inference_geo         TEXT,
-                speed                 REAL,
-                service_tier          TEXT,
-                iterations            INTEGER NOT NULL DEFAULT 0,
-                cost_source           TEXT    NOT NULL DEFAULT 'computed',
-                fast_usage            TEXT,
-                cache_write_reported  INTEGER,
-                cache_write_unreported INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS tool_calls (
-                session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                tool_name  TEXT    NOT NULL,
-                count      INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS turn_durations (
-                session_rowid INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                turn_number   INTEGER NOT NULL,
-                duration_ms   INTEGER NOT NULL,
-                timestamp     TEXT
-            );
-            CREATE TABLE IF NOT EXISTS pr_links (
-                session_rowid  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                pr_number      INTEGER NOT NULL DEFAULT 0,
-                pr_url         TEXT    NOT NULL DEFAULT '',
-                pr_repository  TEXT    NOT NULL DEFAULT '',
-                timestamp      TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_pr_links_url     ON pr_links(pr_url);
-            CREATE TABLE IF NOT EXISTS file_modifications (
-                session_rowid      INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                file_path          TEXT    NOT NULL,
-                is_snapshot_update INTEGER NOT NULL DEFAULT 1
-            );
-            CREATE INDEX IF NOT EXISTS idx_file_mods_path    ON file_modifications(file_path);
-            CREATE TABLE IF NOT EXISTS thinking_usage (
-                session_rowid   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                thinking_blocks INTEGER NOT NULL DEFAULT 0,
-                thinking_tokens INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS stop_reasons (
-                session_rowid INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                stop_reason   TEXT    NOT NULL,
-                count         INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS attachments (
-                session_rowid INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                filename      TEXT    NOT NULL,
-                mime_type     TEXT    NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_attachments_session ON attachments(session_rowid);
-            CREATE TABLE IF NOT EXISTS permission_changes (
-                session_rowid INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                mode          TEXT    NOT NULL,
-                timestamp     TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_permission_session ON permission_changes(session_rowid);
-            CREATE TABLE IF NOT EXISTS messages (
-                id           INTEGER PRIMARY KEY,
-                session_id   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                message_type INTEGER NOT NULL,
-                timestamp    INTEGER,
-                content_zstd BLOB    NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
-            "#,
-        )?;
+        self.conn.execute_batch(BASE_SCHEMA_SQL)?;
 
         // Apply forward-only migrations for DBs created before the current schema.
         let migrated_v9 = if stored_version.is_some() || has_existing_sessions_table {
             self.migrate_schema(stored_version)?
         } else {
             // Brand-new DB: create the contentless FTS5 table + covering indexes directly.
-            self.conn.execute_batch(
-                r#"
-                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                    content,
-                    content = '',
-                    contentless_delete = 1,
-                    tokenize = 'porter unicode61'
-                );
-                CREATE INDEX IF NOT EXISTS idx_sessions_provider ON sessions(provider);
-                CREATE INDEX IF NOT EXISTS idx_sessions_present  ON sessions(present_on_disk);
-                CREATE INDEX IF NOT EXISTS idx_sessions_source   ON sessions(provider, source_key);
-                CREATE INDEX IF NOT EXISTS idx_sessions_host     ON sessions(host);
-                CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);
-                CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
-                    ON sessions(superseded_by, is_usage_primary, provider, host);
-                CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
-                    ON sessions(superseded_by, first_timestamp DESC);
-                CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
-                    ON sessions(superseded_by, session_id);
-                CREATE INDEX IF NOT EXISTS idx_sessions_active_provider_ts
-                    ON sessions(superseded_by, provider, first_timestamp DESC);
-                CREATE INDEX IF NOT EXISTS idx_sessions_activity_ts
-                    ON sessions(COALESCE(last_timestamp, first_timestamp));
-                CREATE INDEX IF NOT EXISTS idx_sessions_active_activity
-                    ON sessions(superseded_by, COALESCE(last_timestamp, first_timestamp));
-                CREATE INDEX IF NOT EXISTS idx_token_usage_cost_source ON token_usage(cost_source);
-                CREATE INDEX IF NOT EXISTS idx_token_usage_model_session
-                    ON token_usage(model, session_id);
-                CREATE INDEX IF NOT EXISTS idx_token_usage_covering
-                    ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported, service_tier, inference_geo, speed, iterations);
-                CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
-                    ON tool_calls(session_id, tool_name, count);
-                CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
-                    ON stop_reasons(session_rowid, stop_reason, count);
-                CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
-                    ON file_modifications(session_rowid, file_path);
-                CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
-                    ON pr_links(session_rowid, pr_number, pr_url, pr_repository, timestamp);
-                CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
-                    ON thinking_usage(session_rowid, thinking_blocks);
-                CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
-                    ON turn_durations(session_rowid, duration_ms);
-                CREATE INDEX IF NOT EXISTS idx_turn_durations_duration
-                    ON turn_durations(duration_ms, session_rowid);
-                "#,
-            )?;
+            self.conn.execute_batch(FRESH_DB_INDEXES_SQL)?;
             false
         };
 
@@ -548,3 +381,170 @@ impl IndexStore {
         Ok(())
     }
 }
+
+const BASE_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id              INTEGER PRIMARY KEY,
+    project_name    TEXT    NOT NULL,
+    file_path       TEXT    NOT NULL UNIQUE,
+    file_size       INTEGER NOT NULL,
+    file_mtime      INTEGER NOT NULL,
+    session_id      TEXT,
+    parent_session_id TEXT,
+    first_timestamp INTEGER,
+    last_timestamp  INTEGER,
+    duration_ms     INTEGER NOT NULL DEFAULT 0,
+    message_count   INTEGER NOT NULL DEFAULT 0,
+    model           TEXT,
+    indexed_at      INTEGER NOT NULL,
+    provider        TEXT    NOT NULL DEFAULT 'claude',
+    present_on_disk INTEGER NOT NULL DEFAULT 1,
+    archived_at     INTEGER,
+    last_seen       INTEGER,
+    extras          TEXT,
+    superseded_by   INTEGER,
+    source_key      TEXT,
+    raw_cwd         TEXT,
+    worktree_name   TEXT,
+    repo_remote     TEXT,
+    cache_write_backfill_fp TEXT,
+    host            TEXT    NOT NULL DEFAULT '',
+    is_usage_primary INTEGER NOT NULL DEFAULT 1,
+    total_cost_usd  REAL    NOT NULL DEFAULT 0.0,
+    total_input_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cw_reported     INTEGER NOT NULL DEFAULT 0,
+    cw_unreported   INTEGER NOT NULL DEFAULT 0,
+    cw_unknown      INTEGER NOT NULL DEFAULT 0,
+    models_summary  TEXT,
+    logical_session_key TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_project   ON sessions(project_name);
+CREATE INDEX IF NOT EXISTS idx_sessions_timestamp ON sessions(first_timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent    ON sessions(parent_session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_session_id ON sessions(session_id);
+CREATE TABLE IF NOT EXISTS token_usage (
+    session_id            INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    model                 TEXT,
+    assistant_message_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens          INTEGER NOT NULL DEFAULT 0,
+    output_tokens         INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+    cost_usd              REAL    NOT NULL DEFAULT 0.0,
+    inference_geo         TEXT,
+    speed                 REAL,
+    service_tier          TEXT,
+    iterations            INTEGER NOT NULL DEFAULT 0,
+    cost_source           TEXT    NOT NULL DEFAULT 'computed',
+    fast_usage            TEXT,
+    cache_write_reported  INTEGER,
+    cache_write_unreported INTEGER
+);
+CREATE TABLE IF NOT EXISTS tool_calls (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    tool_name  TEXT    NOT NULL,
+    count      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS turn_durations (
+    session_rowid INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_number   INTEGER NOT NULL,
+    duration_ms   INTEGER NOT NULL,
+    timestamp     TEXT
+);
+CREATE TABLE IF NOT EXISTS pr_links (
+    session_rowid  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    pr_number      INTEGER NOT NULL DEFAULT 0,
+    pr_url         TEXT    NOT NULL DEFAULT '',
+    pr_repository  TEXT    NOT NULL DEFAULT '',
+    timestamp      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pr_links_url     ON pr_links(pr_url);
+CREATE TABLE IF NOT EXISTS file_modifications (
+    session_rowid      INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    file_path          TEXT    NOT NULL,
+    is_snapshot_update INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_file_mods_path    ON file_modifications(file_path);
+CREATE TABLE IF NOT EXISTS thinking_usage (
+    session_rowid   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    thinking_blocks INTEGER NOT NULL DEFAULT 0,
+    thinking_tokens INTEGER
+);
+CREATE TABLE IF NOT EXISTS stop_reasons (
+    session_rowid INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    stop_reason   TEXT    NOT NULL,
+    count         INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS attachments (
+    session_rowid INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    filename      TEXT    NOT NULL,
+    mime_type     TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_session ON attachments(session_rowid);
+CREATE TABLE IF NOT EXISTS permission_changes (
+    session_rowid INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    mode          TEXT    NOT NULL,
+    timestamp     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_permission_session ON permission_changes(session_rowid);
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY,
+    session_id   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    message_type INTEGER NOT NULL,
+    timestamp    INTEGER,
+    content_zstd BLOB    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+"#;
+
+const FRESH_DB_INDEXES_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    content,
+    content = '',
+    contentless_delete = 1,
+    tokenize = 'porter unicode61'
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_provider ON sessions(provider);
+CREATE INDEX IF NOT EXISTS idx_sessions_present  ON sessions(present_on_disk);
+CREATE INDEX IF NOT EXISTS idx_sessions_source   ON sessions(provider, source_key);
+CREATE INDEX IF NOT EXISTS idx_sessions_host     ON sessions(host);
+CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);
+CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
+    ON sessions(superseded_by, is_usage_primary, provider, host);
+CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
+    ON sessions(superseded_by, first_timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
+    ON sessions(superseded_by, session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_active_provider_ts
+    ON sessions(superseded_by, provider, first_timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_activity_ts
+    ON sessions(COALESCE(last_timestamp, first_timestamp));
+CREATE INDEX IF NOT EXISTS idx_sessions_active_activity
+    ON sessions(superseded_by, COALESCE(last_timestamp, first_timestamp));
+CREATE INDEX IF NOT EXISTS idx_token_usage_cost_source ON token_usage(cost_source);
+CREATE INDEX IF NOT EXISTS idx_token_usage_model_session
+    ON token_usage(model, session_id);
+CREATE INDEX IF NOT EXISTS idx_token_usage_covering
+    ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported, service_tier, inference_geo, speed, iterations);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
+    ON tool_calls(session_id, tool_name, count);
+CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
+    ON stop_reasons(session_rowid, stop_reason, count);
+CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
+    ON file_modifications(session_rowid, file_path);
+CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
+    ON pr_links(session_rowid, pr_number, pr_url, pr_repository, timestamp);
+CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
+    ON thinking_usage(session_rowid, thinking_blocks);
+CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
+    ON turn_durations(session_rowid, duration_ms);
+CREATE INDEX IF NOT EXISTS idx_turn_durations_duration
+    ON turn_durations(duration_ms, session_rowid);
+"#;

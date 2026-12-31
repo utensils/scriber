@@ -66,6 +66,15 @@ impl SessionProvider for ClaudeProvider {
     }
 }
 
+// Maps seen `message.id` -> per-field high-water marks (in, out, cache_w, cache_r)
+// already counted for that API response so streaming chunks never double-count
+// yet upward updates on later blocks are still captured accurately.
+struct SeenMessage {
+    counts: (u64, u64, u64, u64),
+    usage_model: Option<String>,
+    writes: Option<u64>,
+}
+
 /// Stream a Claude Code transcript into a normalized [`ProviderRecord`]. Reads
 /// one JSONL record at a time so large sessions don't balloon memory.
 ///
@@ -76,291 +85,10 @@ impl SessionProvider for ClaudeProvider {
 pub fn parse_claude_session(path: &Path) -> Result<ProviderRecord> {
     let mut entry = ProviderRecord::default();
     let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Maps seen `message.id` -> per-field high-water marks (in, out, cache_w, cache_r)
-    // already counted for that API response so streaming chunks never double-count
-    // yet upward updates on later blocks are still captured accurately.
-    struct SeenMessage {
-        counts: (u64, u64, u64, u64),
-        usage_model: Option<String>,
-        writes: Option<u64>,
-    }
-    let mut seen_assistant_ids = std::collections::HashMap::<String, SeenMessage>::new();
+    let mut seen_assistant_ids = HashMap::<String, SeenMessage>::new();
 
     stream_records(path, |record| {
-        if entry.project_display.is_empty()
-            && let Some(cwd) = record["cwd"].as_str()
-            && !cwd.is_empty()
-        {
-            entry.project_display = cwd.to_string();
-        }
-        if entry.session_id.is_none()
-            && let Some(sid) = record["sessionId"].as_str()
-        {
-            entry.session_id = Some(sid.to_string());
-        }
-
-        let timestamp_str = record["timestamp"].as_str();
-        let parsed_dt = timestamp_str
-            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        let timestamp_ms = parsed_dt.map(|dt| dt.timestamp_millis());
-
-        if let Some(dt) = parsed_dt {
-            if entry.first_timestamp.is_none_or(|prev| dt < prev) {
-                entry.first_timestamp = Some(dt);
-            }
-            if entry.last_timestamp.is_none_or(|prev| dt > prev) {
-                entry.last_timestamp = Some(dt);
-            }
-        }
-
-        match record["type"].as_str().unwrap_or("") {
-            "assistant" => {
-                let msg = &record["message"];
-                let msg_id = msg["id"].as_str().filter(|id| !id.is_empty());
-
-                if entry.model.is_none()
-                    && let Some(m) = msg["model"].as_str()
-                {
-                    entry.model = Some(m.to_string());
-                }
-
-                let usage = &msg["usage"];
-                let raw_input = usage["input_tokens"].as_u64().unwrap_or(0);
-                let raw_output = usage["output_tokens"].as_u64().unwrap_or(0);
-                let writes = usage["cache_creation_input_tokens"].as_u64();
-                let raw_cache_creation = writes.unwrap_or(0);
-                let mut model = msg["model"].as_str().unwrap_or("").to_owned();
-                let raw_cache_read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
-
-                // Deduplicate multi-block streaming lines sharing `message.id`:
-                // track per-field high-water marks so repeated blocks add 0 while
-                // late-chunk token updates contribute only their positive delta.
-                let (
-                    is_new_msg,
-                    input_tokens,
-                    output_tokens,
-                    cache_creation_tokens,
-                    cache_read_tokens,
-                ) = match msg_id {
-                    Some(id) => match seen_assistant_ids.get_mut(id) {
-                        Some(seen) => {
-                            if model.is_empty()
-                                && let Some(previous) = &seen.usage_model
-                            {
-                                model.clone_from(previous);
-                            }
-                            if usage.is_object()
-                                && seen.usage_model.as_deref().is_none_or(str::is_empty)
-                            {
-                                seen.usage_model = Some(model.clone());
-                            }
-                            seen.writes = seen.writes.or(writes);
-                            let (prev_in, prev_out, prev_cw, prev_cr) = &mut seen.counts;
-                            let d_in = raw_input.saturating_sub(*prev_in);
-                            let d_out = raw_output.saturating_sub(*prev_out);
-                            let d_cw = raw_cache_creation.saturating_sub(*prev_cw);
-                            let d_cr = raw_cache_read.saturating_sub(*prev_cr);
-                            *prev_in = (*prev_in).max(raw_input);
-                            *prev_out = (*prev_out).max(raw_output);
-                            *prev_cw = (*prev_cw).max(raw_cache_creation);
-                            *prev_cr = (*prev_cr).max(raw_cache_read);
-                            (false, d_in, d_out, d_cw, d_cr)
-                        }
-                        None => {
-                            seen_assistant_ids.insert(
-                                id.to_string(),
-                                SeenMessage {
-                                    counts: (
-                                        raw_input,
-                                        raw_output,
-                                        raw_cache_creation,
-                                        raw_cache_read,
-                                    ),
-                                    usage_model: usage.is_object().then(|| model.to_owned()),
-                                    writes,
-                                },
-                            );
-                            (
-                                true,
-                                raw_input,
-                                raw_output,
-                                raw_cache_creation,
-                                raw_cache_read,
-                            )
-                        }
-                    },
-                    None => (
-                        true,
-                        raw_input,
-                        raw_output,
-                        raw_cache_creation,
-                        raw_cache_read,
-                    ),
-                };
-
-                if is_new_msg {
-                    entry.message_count += 1;
-                }
-
-                entry.usage.input_tokens += input_tokens;
-                entry.usage.output_tokens += output_tokens;
-                entry.usage.cache_creation_tokens += cache_creation_tokens;
-                entry.usage.cache_read_tokens += cache_read_tokens;
-
-                if entry.inference_geo.is_none() {
-                    entry.inference_geo = usage["inference_geo"].as_str().map(|s| s.to_string());
-                }
-                if entry.speed.is_none() {
-                    entry.speed = usage["speed"].as_f64();
-                }
-                if entry.service_tier.is_none() {
-                    entry.service_tier = usage["service_tier"].as_str().map(|s| s.to_string());
-                }
-                if is_new_msg {
-                    entry.iterations += usage["iterations"].as_u64().unwrap_or(0);
-                }
-
-                let model_stats = entry.model_usage.entry(model).or_default();
-                if msg_id.is_none() && usage.is_object() {
-                    entry.cache_write_coverage.observe(writes);
-                    model_stats.cache_write_coverage.observe(writes);
-                }
-                model_stats.usage.input_tokens += input_tokens;
-                model_stats.usage.output_tokens += output_tokens;
-                model_stats.usage.cache_creation_tokens += cache_creation_tokens;
-                model_stats.usage.cache_read_tokens += cache_read_tokens;
-                if usage["speed"].as_str() == Some("fast") {
-                    model_stats.fast_usage.add(&crate::types::TokenUsage {
-                        input_tokens,
-                        output_tokens,
-                        cache_creation_tokens,
-                        cache_read_tokens,
-                    });
-                }
-                if is_new_msg {
-                    model_stats.assistant_message_count += 1;
-                    model_stats.iterations += usage["iterations"].as_u64().unwrap_or(0);
-                    if let Some(speed) = usage["speed"].as_f64() {
-                        model_stats.speed_sum += speed;
-                        model_stats.speed_samples += 1;
-                    }
-                }
-                if let Some(geo) = usage["inference_geo"].as_str()
-                    && !geo.is_empty()
-                {
-                    model_stats.inference_geos.insert(geo.to_string());
-                }
-                if let Some(tier) = usage["service_tier"].as_str()
-                    && !tier.is_empty()
-                {
-                    model_stats.service_tiers.insert(tier.to_string());
-                }
-
-                if let Some(stop) = msg["stop_reason"].as_str() {
-                    *entry
-                        .stop_reason_counts
-                        .entry(stop.to_string())
-                        .or_insert(0) += 1;
-                }
-
-                let mut text_parts: Vec<String> = Vec::new();
-                if let Some(content) = msg["content"].as_array() {
-                    for block in content {
-                        match block["type"].as_str() {
-                            Some("tool_use") => {
-                                if let Some(name) = block["name"].as_str() {
-                                    entry.tool_names.push(name.to_string());
-                                }
-                            }
-                            Some("text") => {
-                                if let Some(t) = block["text"].as_str()
-                                    && !t.is_empty()
-                                {
-                                    text_parts.push(t.to_string());
-                                }
-                            }
-                            Some("thinking") => {
-                                entry.thinking_block_count += 1;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !text_parts.is_empty() {
-                    entry.messages.push(MessageForFts {
-                        msg_type: "assistant".to_string(),
-                        content: text_parts.join(" "),
-                        timestamp_ms,
-                    });
-                }
-            }
-            "user" => {
-                entry.message_count += 1;
-                let content_val = &record["message"]["content"];
-                let content = if let Some(s) = content_val.as_str() {
-                    s.to_string()
-                } else if let Some(arr) = content_val.as_array() {
-                    arr.iter()
-                        .filter(|b| b["type"].as_str() == Some("text"))
-                        .filter_map(|b| b["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                } else {
-                    String::new()
-                };
-                if !content.is_empty() {
-                    entry.messages.push(MessageForFts {
-                        msg_type: "user".to_string(),
-                        content,
-                        timestamp_ms,
-                    });
-                }
-            }
-            "system" => {
-                if let Some(dur) = record["durationMs"].as_u64() {
-                    entry.duration_ms += dur;
-                    if record["subtype"].as_str() == Some("turn_duration") {
-                        let ts = timestamp_str.unwrap_or("").to_string();
-                        entry.turn_durations.push((dur, ts));
-                    }
-                }
-            }
-            "pr-link" => {
-                let number = record["prNumber"].as_i64().unwrap_or(0);
-                let url = record["prUrl"].as_str().unwrap_or("").to_string();
-                let repo = record["prRepository"].as_str().unwrap_or("").to_string();
-                let ts = timestamp_str.unwrap_or("").to_string();
-                if entry.repo_remote.is_none() && !repo.is_empty() {
-                    entry.repo_remote = Some(repo.clone());
-                }
-                entry.pr_links.push((number, url, repo, ts));
-            }
-            "file-history-snapshot" => {
-                if let Some(backups) = record["snapshot"]["trackedFileBackups"].as_object() {
-                    for key in backups.keys() {
-                        if seen_files.insert(key.clone()) {
-                            entry.file_paths_modified.push(key.clone());
-                        }
-                    }
-                }
-            }
-            "attachment" => {
-                let filename = record["filename"].as_str().unwrap_or("").to_string();
-                let mime = record["mimeType"].as_str().unwrap_or("").to_string();
-                if !filename.is_empty() {
-                    entry.attachments.push((filename, mime));
-                }
-            }
-            "permission-mode" => {
-                let mode = record["mode"].as_str().unwrap_or("").to_string();
-                let ts = timestamp_str.unwrap_or("").to_string();
-                if !mode.is_empty() {
-                    entry.permission_modes.push((mode, ts));
-                }
-            }
-            _ => {}
-        }
+        apply_claude_record(&mut entry, record, &mut seen_files, &mut seen_assistant_ids);
         true
     })?;
 
@@ -385,4 +113,317 @@ pub fn parse_claude_session(path: &Path) -> Result<ProviderRecord> {
     }
 
     Ok(entry)
+}
+
+fn apply_claude_record(
+    entry: &mut ProviderRecord,
+    record: &serde_json::Value,
+    seen_files: &mut std::collections::HashSet<String>,
+    seen_assistant_ids: &mut HashMap<String, SeenMessage>,
+) {
+    if entry.project_display.is_empty()
+        && let Some(cwd) = record["cwd"].as_str()
+        && !cwd.is_empty()
+    {
+        entry.project_display = cwd.to_string();
+    }
+    if entry.session_id.is_none()
+        && let Some(sid) = record["sessionId"].as_str()
+    {
+        entry.session_id = Some(sid.to_string());
+    }
+
+    let timestamp_str = record["timestamp"].as_str();
+    let parsed_dt = timestamp_str
+        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let timestamp_ms = parsed_dt.map(|dt| dt.timestamp_millis());
+
+    if let Some(dt) = parsed_dt {
+        if entry.first_timestamp.is_none_or(|prev| dt < prev) {
+            entry.first_timestamp = Some(dt);
+        }
+        if entry.last_timestamp.is_none_or(|prev| dt > prev) {
+            entry.last_timestamp = Some(dt);
+        }
+    }
+
+    match record["type"].as_str().unwrap_or("") {
+        "assistant" => {
+            apply_assistant_record(entry, &record["message"], timestamp_ms, seen_assistant_ids);
+        }
+        "user" => apply_user_record(entry, record, timestamp_ms),
+        other => apply_other_claude_record(entry, other, record, timestamp_str, seen_files),
+    }
+}
+
+fn dedup_assistant_usage(
+    msg_id: Option<&str>,
+    usage: &serde_json::Value,
+    model: &mut String,
+    seen_assistant_ids: &mut HashMap<String, SeenMessage>,
+) -> (bool, u64, u64, u64, u64, Option<u64>) {
+    let raw_input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let raw_output = usage["output_tokens"].as_u64().unwrap_or(0);
+    let writes = usage["cache_creation_input_tokens"].as_u64();
+    let raw_cache_creation = writes.unwrap_or(0);
+    let raw_cache_read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+
+    // Deduplicate multi-block streaming lines sharing `message.id`:
+    // track per-field high-water marks so repeated blocks add 0 while
+    // late-chunk token updates contribute only their positive delta.
+    let Some(id) = msg_id else {
+        return (
+            true,
+            raw_input,
+            raw_output,
+            raw_cache_creation,
+            raw_cache_read,
+            writes,
+        );
+    };
+    match seen_assistant_ids.get_mut(id) {
+        Some(seen) => {
+            if model.is_empty()
+                && let Some(previous) = &seen.usage_model
+            {
+                model.clone_from(previous);
+            }
+            if usage.is_object() && seen.usage_model.as_deref().is_none_or(str::is_empty) {
+                seen.usage_model = Some(model.clone());
+            }
+            seen.writes = seen.writes.or(writes);
+            let (prev_in, prev_out, prev_cw, prev_cr) = &mut seen.counts;
+            let d_in = raw_input.saturating_sub(*prev_in);
+            let d_out = raw_output.saturating_sub(*prev_out);
+            let d_cw = raw_cache_creation.saturating_sub(*prev_cw);
+            let d_cr = raw_cache_read.saturating_sub(*prev_cr);
+            *prev_in = (*prev_in).max(raw_input);
+            *prev_out = (*prev_out).max(raw_output);
+            *prev_cw = (*prev_cw).max(raw_cache_creation);
+            *prev_cr = (*prev_cr).max(raw_cache_read);
+            (false, d_in, d_out, d_cw, d_cr, writes)
+        }
+        None => {
+            seen_assistant_ids.insert(
+                id.to_string(),
+                SeenMessage {
+                    counts: (raw_input, raw_output, raw_cache_creation, raw_cache_read),
+                    usage_model: usage.is_object().then(|| model.to_owned()),
+                    writes,
+                },
+            );
+            (
+                true,
+                raw_input,
+                raw_output,
+                raw_cache_creation,
+                raw_cache_read,
+                writes,
+            )
+        }
+    }
+}
+
+fn apply_assistant_record(
+    entry: &mut ProviderRecord,
+    msg: &serde_json::Value,
+    timestamp_ms: Option<i64>,
+    seen_assistant_ids: &mut HashMap<String, SeenMessage>,
+) {
+    let msg_id = msg["id"].as_str().filter(|id| !id.is_empty());
+
+    if entry.model.is_none()
+        && let Some(m) = msg["model"].as_str()
+    {
+        entry.model = Some(m.to_string());
+    }
+
+    let usage = &msg["usage"];
+    let mut model = msg["model"].as_str().unwrap_or("").to_owned();
+    let (is_new_msg, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, writes) =
+        dedup_assistant_usage(msg_id, usage, &mut model, seen_assistant_ids);
+
+    if is_new_msg {
+        entry.message_count += 1;
+        entry.iterations += usage["iterations"].as_u64().unwrap_or(0);
+    }
+
+    entry.usage.input_tokens += input_tokens;
+    entry.usage.output_tokens += output_tokens;
+    entry.usage.cache_creation_tokens += cache_creation_tokens;
+    entry.usage.cache_read_tokens += cache_read_tokens;
+
+    if entry.inference_geo.is_none() {
+        entry.inference_geo = usage["inference_geo"].as_str().map(|s| s.to_string());
+    }
+    if entry.speed.is_none() {
+        entry.speed = usage["speed"].as_f64();
+    }
+    if entry.service_tier.is_none() {
+        entry.service_tier = usage["service_tier"].as_str().map(|s| s.to_string());
+    }
+
+    let model_stats = entry.model_usage.entry(model).or_default();
+    if msg_id.is_none() && usage.is_object() {
+        entry.cache_write_coverage.observe(writes);
+        model_stats.cache_write_coverage.observe(writes);
+    }
+    model_stats.usage.input_tokens += input_tokens;
+    model_stats.usage.output_tokens += output_tokens;
+    model_stats.usage.cache_creation_tokens += cache_creation_tokens;
+    model_stats.usage.cache_read_tokens += cache_read_tokens;
+    if usage["speed"].as_str() == Some("fast") {
+        model_stats.fast_usage.add(&crate::types::TokenUsage {
+            input_tokens,
+            output_tokens,
+            cache_creation_tokens,
+            cache_read_tokens,
+        });
+    }
+    if is_new_msg {
+        model_stats.assistant_message_count += 1;
+        model_stats.iterations += usage["iterations"].as_u64().unwrap_or(0);
+        if let Some(speed) = usage["speed"].as_f64() {
+            model_stats.speed_sum += speed;
+            model_stats.speed_samples += 1;
+        }
+    }
+    if let Some(geo) = usage["inference_geo"].as_str()
+        && !geo.is_empty()
+    {
+        model_stats.inference_geos.insert(geo.to_string());
+    }
+    if let Some(tier) = usage["service_tier"].as_str()
+        && !tier.is_empty()
+    {
+        model_stats.service_tiers.insert(tier.to_string());
+    }
+
+    if let Some(stop) = msg["stop_reason"].as_str() {
+        *entry
+            .stop_reason_counts
+            .entry(stop.to_string())
+            .or_insert(0) += 1;
+    }
+
+    apply_assistant_content(entry, &msg["content"], timestamp_ms);
+}
+
+fn apply_assistant_content(
+    entry: &mut ProviderRecord,
+    content_val: &serde_json::Value,
+    timestamp_ms: Option<i64>,
+) {
+    let mut text_parts: Vec<String> = Vec::new();
+    if let Some(content) = content_val.as_array() {
+        for block in content {
+            match block["type"].as_str() {
+                Some("tool_use") => {
+                    if let Some(name) = block["name"].as_str() {
+                        entry.tool_names.push(name.to_string());
+                    }
+                }
+                Some("text") => {
+                    if let Some(t) = block["text"].as_str()
+                        && !t.is_empty()
+                    {
+                        text_parts.push(t.to_string());
+                    }
+                }
+                Some("thinking") => {
+                    entry.thinking_block_count += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !text_parts.is_empty() {
+        entry.messages.push(MessageForFts {
+            msg_type: "assistant".to_string(),
+            content: text_parts.join(" "),
+            timestamp_ms,
+        });
+    }
+}
+
+fn apply_user_record(
+    entry: &mut ProviderRecord,
+    record: &serde_json::Value,
+    timestamp_ms: Option<i64>,
+) {
+    entry.message_count += 1;
+    let content_val = &record["message"]["content"];
+    let content = if let Some(s) = content_val.as_str() {
+        s.to_string()
+    } else if let Some(arr) = content_val.as_array() {
+        arr.iter()
+            .filter(|b| b["type"].as_str() == Some("text"))
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        String::new()
+    };
+    if !content.is_empty() {
+        entry.messages.push(MessageForFts {
+            msg_type: "user".to_string(),
+            content,
+            timestamp_ms,
+        });
+    }
+}
+
+fn apply_other_claude_record(
+    entry: &mut ProviderRecord,
+    record_type: &str,
+    record: &serde_json::Value,
+    timestamp_str: Option<&str>,
+    seen_files: &mut std::collections::HashSet<String>,
+) {
+    match record_type {
+        "system" => {
+            if let Some(dur) = record["durationMs"].as_u64() {
+                entry.duration_ms += dur;
+                if record["subtype"].as_str() == Some("turn_duration") {
+                    let ts = timestamp_str.unwrap_or("").to_string();
+                    entry.turn_durations.push((dur, ts));
+                }
+            }
+        }
+        "pr-link" => {
+            let number = record["prNumber"].as_i64().unwrap_or(0);
+            let url = record["prUrl"].as_str().unwrap_or("").to_string();
+            let repo = record["prRepository"].as_str().unwrap_or("").to_string();
+            let ts = timestamp_str.unwrap_or("").to_string();
+            if entry.repo_remote.is_none() && !repo.is_empty() {
+                entry.repo_remote = Some(repo.clone());
+            }
+            entry.pr_links.push((number, url, repo, ts));
+        }
+        "file-history-snapshot" => {
+            if let Some(backups) = record["snapshot"]["trackedFileBackups"].as_object() {
+                for key in backups.keys() {
+                    if seen_files.insert(key.clone()) {
+                        entry.file_paths_modified.push(key.clone());
+                    }
+                }
+            }
+        }
+        "attachment" => {
+            let filename = record["filename"].as_str().unwrap_or("").to_string();
+            let mime = record["mimeType"].as_str().unwrap_or("").to_string();
+            if !filename.is_empty() {
+                entry.attachments.push((filename, mime));
+            }
+        }
+        "permission-mode" => {
+            let mode = record["mode"].as_str().unwrap_or("").to_string();
+            let ts = timestamp_str.unwrap_or("").to_string();
+            if !mode.is_empty() {
+                entry.permission_modes.push((mode, ts));
+            }
+        }
+        _ => {}
+    }
 }

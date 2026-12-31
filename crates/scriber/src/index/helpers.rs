@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use rusqlite::params;
@@ -311,12 +310,7 @@ pub(super) fn codex_forked_from_id_from_file(path: &Path) -> Result<Option<Strin
     Ok(None)
 }
 
-pub(super) fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+pub(super) use crate::time_utils::now_unix_secs;
 
 /// Repair only unknown rows on an unchanged source. Matching the other
 /// counters prevents a partial parse from replacing richer retained data.

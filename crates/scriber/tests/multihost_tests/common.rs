@@ -1,18 +1,7 @@
-#![allow(dead_code, unused_imports)]
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-
-use rusqlite::{Connection, params};
-use scriber::api::{Filter, Scriber, ScriberConfig};
-use scriber::filter::ResolvedFilter;
-use scriber::index::IndexStore;
-use scriber::providers::{ClaudeProvider, CodexProvider, OmpProvider, Provider};
-use scriber::remote::{RemoteOs, RemotesConfig, build_mirror_providers};
-use scriber::store::SessionStore;
-use tempfile::TempDir;
 
 pub(super) fn env_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();

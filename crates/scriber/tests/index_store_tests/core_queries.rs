@@ -1,26 +1,14 @@
-#![allow(unused_imports)]
 //! Integration tests for `IndexStore` query methods.
 //!
 //! Each test builds a tiny project tree in a TempDir, syncs the index, then
 //! asserts against one or more query methods. Uses `SessionStore::at` and
 //! `IndexStore::open_at` so tests don't race on `$HOME`.
 
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-
-use chrono::{Datelike, Duration, Local};
-use rusqlite::{Connection, params};
-use scriber::filter::ResolvedFilter;
 use scriber::index::{IndexStore, SearchFtsOptions};
-use scriber::providers::{
-    ClaudeProvider, CodexProvider, CopilotProvider, CopilotVscodeProvider, OpenClawProvider,
-    PiProvider, Provider,
-};
+use scriber::providers::{ClaudeProvider, Provider};
 use scriber::store::SessionStore;
 use tempfile::TempDir;
 
-/// The unfiltered (all-providers, no date/model) filter used by query tests.
 use super::common::*;
 
 #[test]

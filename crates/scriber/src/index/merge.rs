@@ -9,10 +9,38 @@ use super::helpers::{
     compute_logical_session_key, delete_session_derived, now_unix_secs, reconcile_codex_copies,
 };
 use super::merge_copy::{
-    MergeTableFlags, copy_legacy_fts_messages, copy_session_derived, reprice_merged_sessions,
+    CopySessionCtx, SrcSession, copy_legacy_fts_messages, copy_session_derived,
+    inspect_merge_source, load_source_sessions, reprice_merged_sessions, table_exists,
 };
 use super::types::MergeReport;
 use crate::project::ProjectResolver;
+
+#[derive(Clone, Copy)]
+struct ExistingSession {
+    id: i64,
+    message_count: i64,
+    timestamp: i64,
+    tokens: i64,
+}
+
+struct DestinationState {
+    existing: HashMap<(String, String), ExistingSession>,
+    used_paths: HashSet<String>,
+    known_roots: Vec<(String, Option<String>)>,
+}
+
+struct MergeState {
+    existing: HashMap<(String, String), ExistingSession>,
+    used_paths: HashSet<String>,
+    resolver: ProjectResolver,
+}
+
+struct MergeEnv<'a> {
+    local_host: &'a str,
+    default_src_local_host: &'a str,
+    src_tag: &'a str,
+    now: i64,
+}
 
 impl IndexStore {
     /// Merge sessions, derived analytics, compressed messages, and FTS5 postings
@@ -59,16 +87,103 @@ impl IndexStore {
         replace_host: Option<&str>,
     ) -> Result<MergeReport> {
         let _lock = self.acquire_write_lock()?;
-        let normalized_override = match host_override {
+        let normalized_override = self.normalize_host_override(host_override)?;
+        let src = self.open_merge_source(source_db)?;
+        let meta = inspect_merge_source(
+            &src,
+            source_db,
+            &self.local_host,
+            normalized_override.as_deref(),
+        )?;
+        let (src_sessions, src_token_totals) = load_source_sessions(&src, &meta)?;
+        let dst_state = self.load_destination_state(replace_host)?;
+
+        let project_overrides = crate::config::source_config()
+            .map(|c| c.projects)
+            .unwrap_or_default();
+        let mut resolver = ProjectResolver::new_remote(&project_overrides);
+        for (root, remote) in &dst_state.known_roots {
+            resolver.register_known_root(root, remote.as_deref());
+        }
+
+        let local_host = self.local_host.clone();
+        let env = MergeEnv {
+            local_host: &local_host,
+            default_src_local_host: &meta.default_src_local_host,
+            src_tag: &meta.src_tag,
+            now: now_unix_secs() as i64,
+        };
+        let mut state = MergeState {
+            existing: dst_state.existing,
+            used_paths: dst_state.used_paths,
+            resolver,
+        };
+        let mut report = MergeReport::default();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(rh) = replace_host {
+            delete_host_in_tx(&tx, rh)?;
+        }
+
+        let copy_ctx = CopySessionCtx {
+            src: &src,
+            tx: &tx,
+            src_tu_sql: &meta.src_tu_sql,
+            flags: &meta.flags,
+        };
+        let mut merged_dst_rowids: Vec<i64> = Vec::new();
+        let mut legacy_src_to_dst: HashMap<i64, i64> = HashMap::new();
+
+        for s in &src_sessions {
+            let src_tokens = *src_token_totals.get(&s.id).unwrap_or(&0);
+            let Some((dst_rowid, is_update)) =
+                upsert_merged_session(&tx, s, src_tokens, &env, &mut state)?
+            else {
+                report.skipped += 1;
+                continue;
+            };
+            copy_session_derived(
+                &copy_ctx,
+                s.id,
+                dst_rowid,
+                &s.provider,
+                &mut legacy_src_to_dst,
+                &mut report,
+            )?;
+            merged_dst_rowids.push(dst_rowid);
+            if is_update {
+                report.updated += 1;
+            } else {
+                report.inserted += 1;
+            }
+        }
+
+        if meta.flags.src_has_legacy_fts && !legacy_src_to_dst.is_empty() {
+            copy_legacy_fts_messages(&src, &tx, &legacy_src_to_dst, &mut report)?;
+        }
+        if report.inserted > 0 || report.updated > 0 {
+            reconcile_codex_copies(&tx)?;
+            reprice_merged_sessions(&tx, &merged_dst_rowids)?;
+        }
+        tx.commit()?;
+        Ok(report)
+    }
+
+    fn normalize_host_override(&self, host_override: Option<&str>) -> Result<Option<String>> {
+        match host_override {
             Some(h) if !h.trim().is_empty() => {
                 if h.eq_ignore_ascii_case("local") || h.eq_ignore_ascii_case(&self.local_host) {
-                    Some(String::new())
+                    Ok(Some(String::new()))
                 } else {
-                    Some(crate::remote::normalize_remote_host_label(h)?)
+                    Ok(Some(crate::remote::normalize_remote_host_label(h)?))
                 }
             }
-            _ => None,
-        };
+            _ => Ok(None),
+        }
+    }
+
+    fn open_merge_source(&self, source_db: &Path) -> Result<Connection> {
         if !source_db.is_file() {
             anyhow::bail!("merge source database not found: {}", source_db.display());
         }
@@ -79,208 +194,52 @@ impl IndexStore {
         {
             anyhow::bail!("cannot merge an index database into itself");
         }
-
         let src = Connection::open_with_flags(
             source_db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        let src_has_sessions: bool = src
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !src_has_sessions {
+        if !table_exists(&src, "sessions") {
             anyhow::bail!(
                 "source database {} does not contain a scriber/claudex sessions table",
                 source_db.display()
             );
         }
+        Ok(src)
+    }
 
-        let src_sess_cols = table_columns(&src, "sessions")?;
-        let src_tu_cols = table_columns(&src, "token_usage")?;
-        let src_fts_sql: Option<String> = src
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
-                [],
-                |r| r.get(0),
-            )
-            .ok();
-        let src_has_legacy_fts = src_fts_sql
-            .as_deref()
-            .is_some_and(|sql| sql.contains("session_id"));
-        let src_has_messages = !src_has_legacy_fts && table_exists(&src, "messages");
-        let col_or_null = |name: &str| {
-            if src_sess_cols.contains(name) {
-                name.to_string()
-            } else {
-                "NULL".to_string()
-            }
-        };
-        let provider_expr = if src_sess_cols.contains("provider") {
-            "provider"
-        } else {
-            "'claude'"
-        };
-        let host_expr = if src_sess_cols.contains("host") {
-            "COALESCE(host, '')"
-        } else {
-            "''"
-        };
-        let superseded_where = if src_sess_cols.contains("superseded_by") {
-            "WHERE superseded_by IS NULL"
-        } else {
-            ""
-        };
-        let src_tag = source_db
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("merged");
-        let src_meta_local_host: Option<String> = src
-            .query_row("SELECT value FROM meta WHERE key = 'local_host'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .ok()
-            .and_then(|s| crate::normalize_host_name(&s).ok());
-        let default_src_local_host = if let Some(ref ov) = normalized_override {
-            ov.clone()
-        } else if let Some(ref lh) = src_meta_local_host {
-            if lh == &self.local_host {
-                String::new()
-            } else {
-                lh.clone()
-            }
-        } else {
-            crate::normalize_host_name(src_tag).unwrap_or_else(|_| "merged".to_string())
-        };
-        let now = now_unix_secs() as i64;
-
-        let present_expr = if src_sess_cols.contains("present_on_disk") {
-            "COALESCE(present_on_disk, 1)"
-        } else {
-            "1"
-        };
-        let src_select = format!(
-            "SELECT id, project_name, file_path, file_size, file_mtime,
-                    session_id, {}, first_timestamp, last_timestamp,
-                    duration_ms, message_count, model, indexed_at,
-                    {provider_expr}, {}, {}, {}, {}, {}, {}, {host_expr}, {present_expr}
-             FROM sessions {superseded_where}
-             ORDER BY id ASC",
-            col_or_null("parent_session_id"),
-            col_or_null("archived_at"),
-            col_or_null("last_seen"),
-            col_or_null("extras"),
-            col_or_null("source_key"),
-            col_or_null("raw_cwd"),
-            col_or_null("worktree_name"),
-        );
-        let src_has_remote = src_sess_cols.contains("repo_remote");
-        let src_remotes: HashMap<i64, Option<String>> = if src_has_remote {
-            let mut st = src.prepare("SELECT id, repo_remote FROM sessions")?;
-            let mapped = st.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
-            })?;
-            mapped.collect::<rusqlite::Result<HashMap<_, _>>>()?
-        } else {
-            HashMap::new()
-        };
-
-        let src_has_token_usage = table_exists(&src, "token_usage");
-        let src_token_totals: HashMap<i64, i64> = if src_has_token_usage {
-            let mut st = src.prepare(
-                "SELECT session_id, COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0)
-                 FROM token_usage GROUP BY session_id",
-            )?;
-            let mapped = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
-            mapped.collect::<rusqlite::Result<HashMap<_, _>>>()?
-        } else {
-            HashMap::new()
-        };
-
-        #[allow(clippy::type_complexity)]
-        struct SrcSession {
-            id: i64,
-            project_name: String,
-            file_path: String,
-            file_size: i64,
-            file_mtime: i64,
-            session_id: Option<String>,
-            parent_session_id: Option<String>,
-            first_timestamp: Option<i64>,
-            last_timestamp: Option<i64>,
-            duration_ms: i64,
-            message_count: i64,
-            model: Option<String>,
-            indexed_at: i64,
-            provider: String,
-            archived_at: Option<i64>,
-            last_seen: Option<i64>,
-            extras: Option<String>,
-            source_key: Option<String>,
-            raw_cwd: Option<String>,
-            worktree_name: Option<String>,
-            repo_remote: Option<String>,
-            host: String,
-            present_on_disk: bool,
-        }
-
-        let src_sessions: Vec<SrcSession> = {
-            let mut st = src.prepare(&src_select)?;
-            let mapped = st.query_map([], |r| {
-                let id: i64 = r.get(0)?;
-                Ok(SrcSession {
-                    id,
-                    project_name: r.get(1)?,
-                    file_path: r.get(2)?,
-                    file_size: r.get(3)?,
-                    file_mtime: r.get(4)?,
-                    session_id: r.get(5)?,
-                    parent_session_id: r.get(6)?,
-                    first_timestamp: r.get(7)?,
-                    last_timestamp: r.get(8)?,
-                    duration_ms: r.get(9)?,
-                    message_count: r.get(10)?,
-                    model: r.get(11)?,
-                    indexed_at: r.get(12)?,
-                    provider: r.get(13)?,
-                    archived_at: r.get(14)?,
-                    last_seen: r.get(15)?,
-                    extras: r.get(16)?,
-                    source_key: r.get(17)?,
-                    raw_cwd: r.get(18)?,
-                    worktree_name: r.get(19)?,
-                    repo_remote: src_remotes.get(&id).cloned().flatten(),
-                    host: r.get::<_, String>(20)?,
-                    present_on_disk: r.get::<_, i64>(21)? != 0,
-                })
-            })?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        let mut existing: HashMap<(String, String), (i64, i64, i64, i64)> = HashMap::new();
+    fn load_destination_state(&self, replace_host: Option<&str>) -> Result<DestinationState> {
         // Load ALL file_paths (including superseded rows) except rows about to
         // be replaced in `replace_host`, so UNIQUE(file_path) collision detection
         // never misses a superseded destination copy.
-        let mut used_paths: HashSet<String> = {
-            let mut st = match replace_host {
-                Some(_) => self
+        let used_paths: HashSet<String> = match replace_host {
+            Some(rh) => {
+                let mut st = self
                     .conn
-                    .prepare("SELECT file_path FROM sessions WHERE host != ?")?,
-                None => self.conn.prepare("SELECT file_path FROM sessions")?,
-            };
-            match replace_host {
-                Some(rh) => st
-                    .query_map(params![rh], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<HashSet<_>>>()?,
-                None => st
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<HashSet<_>>>()?,
+                    .prepare("SELECT file_path FROM sessions WHERE host != ?")?;
+                st.query_map(params![rh], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?
+            }
+            None => {
+                let mut st = self.conn.prepare("SELECT file_path FROM sessions")?;
+                st.query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?
             }
         };
+
+        let mut existing: HashMap<(String, String), ExistingSession> = HashMap::new();
         {
+            struct DstRow {
+                id: i64,
+                prov: String,
+                sid: Option<String>,
+                parent_sid: Option<String>,
+                source_key: Option<String>,
+                fpath: String,
+                msgs: i64,
+                ts: i64,
+                toks: i64,
+                row_host: String,
+            }
             let mut st = self.conn.prepare(
                 "SELECT s.id, s.provider, s.session_id, s.parent_session_id, s.source_key,
                         s.file_path, s.message_count,
@@ -292,76 +251,50 @@ impl IndexStore {
                  WHERE s.superseded_by IS NULL",
             )?;
             let rows = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, String>(9)?,
-                ))
+                Ok(DstRow {
+                    id: r.get(0)?,
+                    prov: r.get(1)?,
+                    sid: r.get(2)?,
+                    parent_sid: r.get(3)?,
+                    source_key: r.get(4)?,
+                    fpath: r.get(5)?,
+                    msgs: r.get(6)?,
+                    ts: r.get(7)?,
+                    toks: r.get(8)?,
+                    row_host: r.get(9)?,
+                })
             })?;
             for row in rows {
-                let (id, prov, sid, parent_sid, source_key, fpath, msgs, ts, toks, row_host) = row?;
-                if replace_host.is_some_and(|rh| row_host == rh) {
+                let row = row?;
+                if replace_host.is_some_and(|rh| row.row_host == rh) {
                     continue;
                 }
                 let key = merge_dedup_key(
-                    &prov,
-                    sid.as_deref(),
-                    parent_sid.as_deref(),
-                    source_key.as_deref(),
-                    &fpath,
-                    &row_host,
+                    &row.prov,
+                    row.sid.as_deref(),
+                    row.parent_sid.as_deref(),
+                    row.source_key.as_deref(),
+                    &row.fpath,
+                    &row.row_host,
                 );
+                let cand = ExistingSession {
+                    id: row.id,
+                    message_count: row.msgs,
+                    timestamp: row.ts,
+                    tokens: row.toks,
+                };
                 existing
                     .entry(key)
                     .and_modify(|e| {
-                        if (toks, msgs, ts) > (e.3, e.1, e.2) {
-                            *e = (id, msgs, ts, toks);
+                        if (cand.tokens, cand.message_count, cand.timestamp)
+                            > (e.tokens, e.message_count, e.timestamp)
+                        {
+                            *e = cand;
                         }
                     })
-                    .or_insert((id, msgs, ts, toks));
+                    .or_insert(cand);
             }
         }
-
-        let src_has_cost_source = src_tu_cols.contains("cost_source");
-        let tu_cost_source_expr = if src_has_cost_source {
-            "cost_source"
-        } else {
-            "'computed'"
-        };
-        let tu_fast_expr = if src_tu_cols.contains("fast_usage") {
-            "fast_usage"
-        } else {
-            "NULL"
-        };
-        let coverage_expr = if src_tu_cols.contains("cache_write_reported")
-            && src_tu_cols.contains("cache_write_unreported")
-        {
-            "cache_write_reported, cache_write_unreported"
-        } else {
-            "NULL, NULL"
-        };
-        let src_tu_sql = format!(
-            "SELECT model, assistant_message_count, input_tokens, output_tokens,
-                    cache_creation_tokens, cache_read_tokens, cost_usd,
-                    inference_geo, speed, service_tier, iterations,
-                    {tu_cost_source_expr}, {tu_fast_expr}, {coverage_expr}
-             FROM token_usage WHERE session_id = ?"
-        );
-        let has_tool_calls = table_exists(&src, "tool_calls");
-        let has_turn_durations = table_exists(&src, "turn_durations");
-        let has_pr_links = table_exists(&src, "pr_links");
-        let has_file_mods = table_exists(&src, "file_modifications");
-        let has_thinking = table_exists(&src, "thinking_usage");
-        let has_stop_reasons = table_exists(&src, "stop_reasons");
-        let has_attachments = table_exists(&src, "attachments");
-        let has_perms = table_exists(&src, "permission_changes");
 
         let known_roots: Vec<(String, Option<String>)> = {
             let mut st = self.conn.prepare(
@@ -376,248 +309,229 @@ impl IndexStore {
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
-        let mut report = MergeReport::default();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // C1 transactional replacement for `--remote <H> --remote-mode index --rebuild`:
-        // delete inside the same IMMEDIATE transaction so any merge error rolls back.
-        if let Some(rh) = replace_host {
-            let del_ids: Vec<i64> = {
-                let mut st = tx.prepare("SELECT id FROM sessions WHERE host = ?")?;
-                st.query_map(params![rh], |r| r.get::<_, i64>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for id in del_ids {
-                delete_session_derived(&tx, id)?;
-                tx.execute("DELETE FROM sessions WHERE id = ?", params![id])?;
-            }
-            tx.execute(
-                "UPDATE sessions SET superseded_by = NULL
-                 WHERE superseded_by IS NOT NULL
-                   AND superseded_by NOT IN (SELECT id FROM sessions)",
-                [],
-            )?;
-        }
-        let project_overrides = crate::config::source_config()
-            .map(|c| c.projects)
-            .unwrap_or_default();
-        let mut resolver = ProjectResolver::new_remote(&project_overrides);
-        for (root, remote) in &known_roots {
-            resolver.register_known_root(root, remote.as_deref());
-        }
-
-        let mut merged_dst_rowids: Vec<i64> = Vec::new();
-        let mut legacy_src_to_dst: HashMap<i64, i64> = HashMap::new();
-
-        for s in &src_sessions {
-            // Resolve target host for this source row (M4): preserve non-empty
-            // source remote host labels; apply `default_src_local_host` only to
-            // rows that were local (`host = ''`) on the source.
-            let inserted_host = if s.host.is_empty() {
-                default_src_local_host.clone()
-            } else if s.host == self.local_host {
-                String::new()
-            } else {
-                s.host.clone()
-            };
-            let dedup_key = merge_dedup_key(
-                &s.provider,
-                s.session_id.as_deref(),
-                s.parent_session_id.as_deref(),
-                s.source_key.as_deref(),
-                &s.file_path,
-                &inserted_host,
-            );
-            let src_tokens = *src_token_totals.get(&s.id).unwrap_or(&0);
-            let src_ts = s.last_timestamp.or(s.first_timestamp).unwrap_or(0);
-
-            let (dst_rowid, is_update) = if let Some(&(dst_id, dst_msgs, dst_ts, dst_tokens)) =
-                existing.get(&dedup_key)
-            {
-                // Lexicographic richness ordering prevents a partial/truncated
-                // copy with minor clock skew from wiping a complete session.
-                let richer = (src_tokens, s.message_count, src_ts) > (dst_tokens, dst_msgs, dst_ts);
-                if !richer {
-                    report.skipped += 1;
-                    continue;
-                }
-                delete_session_derived(&tx, dst_id)?;
-                tx.execute(
-                    "UPDATE sessions
-                     SET first_timestamp = CASE
-                             WHEN first_timestamp IS NULL THEN ?1
-                             WHEN ?1 IS NULL THEN first_timestamp
-                             ELSE MIN(first_timestamp, ?1)
-                         END,
-                         last_timestamp  = CASE
-                             WHEN last_timestamp IS NULL THEN ?2
-                             WHEN ?2 IS NULL THEN last_timestamp
-                             ELSE MAX(last_timestamp, ?2)
-                         END,
-                         duration_ms     = MAX(duration_ms, ?3),
-                         message_count   = ?4,
-                         model           = COALESCE(?5, model),
-                         extras          = COALESCE(?6, extras),
-                         raw_cwd         = COALESCE(?7, raw_cwd),
-                         worktree_name   = COALESCE(?8, worktree_name),
-                         repo_remote     = COALESCE(?9, repo_remote)
-                     WHERE id = ?10",
-                    params![
-                        s.first_timestamp,
-                        s.last_timestamp,
-                        s.duration_ms,
-                        s.message_count,
-                        s.model,
-                        s.extras,
-                        s.raw_cwd,
-                        s.worktree_name,
-                        s.repo_remote,
-                        dst_id,
-                    ],
-                )?;
-                existing.insert(dedup_key, (dst_id, s.message_count, src_ts, src_tokens));
-                (dst_id, true)
-            } else {
-                let mut fpath = s.file_path.clone();
-                let mut collision = false;
-                if used_paths.contains(&fpath) {
-                    collision = true;
-                    fpath = format!("merged::{src_tag}::{}::{}", s.id, s.file_path);
-                    let mut suffix = 1usize;
-                    while used_paths.contains(&fpath) {
-                        fpath = format!("merged::{src_tag}::{}::{suffix}::{}", s.id, s.file_path);
-                        suffix += 1;
-                    }
-                }
-                used_paths.insert(fpath.clone());
-
-                // M2: For remote rows (`!inserted_host.is_empty()`), preserve the
-                // source's `present_on_disk` / `archived_at` instead of probing
-                // the remote path on the local disk (which falsely marked every
-                // index-mode remote session as archived/retained).
-                let (on_disk, archived_at) = if !inserted_host.is_empty() {
-                    let live = s.present_on_disk;
-                    let arch = if live {
-                        s.archived_at
-                    } else {
-                        Some(s.archived_at.unwrap_or(now))
-                    };
-                    (live, arch)
-                } else {
-                    let live = !collision && Path::new(&fpath).exists();
-                    let arch = if live {
-                        None
-                    } else {
-                        Some(s.archived_at.unwrap_or(now))
-                    };
-                    (live, arch)
-                };
-
-                let (project_name, worktree_name, repo_remote) =
-                    if s.repo_remote.is_some() || s.worktree_name.is_some() {
-                        (
-                            s.project_name.clone(),
-                            s.worktree_name.clone(),
-                            s.repo_remote.clone(),
-                        )
-                    } else {
-                        let raw = s.raw_cwd.as_deref().unwrap_or(&s.project_name);
-                        let norm = resolver.resolve(raw, s.repo_remote.as_deref());
-                        (norm.project_root, norm.worktree_name, norm.repo_remote)
-                    };
-
-                let logical_key = compute_logical_session_key(
-                    &s.provider,
-                    s.parent_session_id.as_deref(),
-                    s.session_id.as_deref(),
-                    &fpath,
-                );
-                tx.execute(
-                    "INSERT INTO sessions (
-                        project_name, file_path, file_size, file_mtime,
-                        session_id, parent_session_id, first_timestamp, last_timestamp,
-                        duration_ms, message_count, model, indexed_at,
-                        provider, present_on_disk, archived_at, last_seen,
-                        extras, superseded_by, source_key, raw_cwd, worktree_name, repo_remote, host,
-                        logical_session_key
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
-                    params![
-                        project_name,
-                        fpath,
-                        s.file_size,
-                        s.file_mtime,
-                        s.session_id,
-                        s.parent_session_id,
-                        s.first_timestamp,
-                        s.last_timestamp,
-                        s.duration_ms,
-                        s.message_count,
-                        s.model,
-                        s.indexed_at,
-                        s.provider,
-                        i64::from(on_disk),
-                        archived_at,
-                        s.last_seen.unwrap_or(now),
-                        s.extras,
-                        s.source_key,
-                        s.raw_cwd.as_deref().unwrap_or(&s.project_name),
-                        worktree_name,
-                        repo_remote,
-                        inserted_host,
-                        logical_key,
-                    ],
-                )?;
-                let new_id = tx.last_insert_rowid();
-                existing.insert(dedup_key, (new_id, s.message_count, src_ts, src_tokens));
-                (new_id, false)
-            };
-
-            let flags = MergeTableFlags {
-                src_has_token_usage,
-                src_has_cost_source,
-                has_tool_calls,
-                has_turn_durations,
-                has_pr_links,
-                has_file_mods,
-                has_thinking,
-                has_stop_reasons,
-                has_attachments,
-                has_perms,
-                src_has_messages,
-                src_has_legacy_fts,
-            };
-            copy_session_derived(
-                &src,
-                &tx,
-                s.id,
-                dst_rowid,
-                &s.provider,
-                &src_tu_sql,
-                &flags,
-                &mut legacy_src_to_dst,
-                &mut report,
-            )?;
-
-            merged_dst_rowids.push(dst_rowid);
-            if is_update {
-                report.updated += 1;
-            } else {
-                report.inserted += 1;
-            }
-        }
-
-        if src_has_legacy_fts && !legacy_src_to_dst.is_empty() {
-            copy_legacy_fts_messages(&src, &tx, &legacy_src_to_dst, &mut report)?;
-        }
-
-        if report.inserted > 0 || report.updated > 0 {
-            reconcile_codex_copies(&tx)?;
-            reprice_merged_sessions(&tx, &merged_dst_rowids)?;
-        }
-        tx.commit()?;
-        Ok(report)
+        Ok(DestinationState {
+            existing,
+            used_paths,
+            known_roots,
+        })
     }
+}
+
+/// C1 transactional replacement for `--remote <H> --remote-mode index --rebuild`:
+/// delete inside the same IMMEDIATE transaction so any merge error rolls back.
+fn delete_host_in_tx(tx: &rusqlite::Transaction<'_>, replace_host: &str) -> Result<()> {
+    let del_ids: Vec<i64> = {
+        let mut st = tx.prepare("SELECT id FROM sessions WHERE host = ?")?;
+        st.query_map(params![replace_host], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in del_ids {
+        delete_session_derived(tx, id)?;
+        tx.execute("DELETE FROM sessions WHERE id = ?", params![id])?;
+    }
+    tx.execute(
+        "UPDATE sessions SET superseded_by = NULL
+         WHERE superseded_by IS NOT NULL
+           AND superseded_by NOT IN (SELECT id FROM sessions)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn upsert_merged_session(
+    tx: &rusqlite::Transaction<'_>,
+    s: &SrcSession,
+    src_tokens: i64,
+    env: &MergeEnv<'_>,
+    state: &mut MergeState,
+) -> Result<Option<(i64, bool)>> {
+    // Resolve target host for this source row (M4): preserve non-empty
+    // source remote host labels; apply `default_src_local_host` only to
+    // rows that were local (`host = ''`) on the source.
+    let inserted_host = if s.host.is_empty() {
+        env.default_src_local_host.to_string()
+    } else if s.host == env.local_host {
+        String::new()
+    } else {
+        s.host.clone()
+    };
+    let dedup_key = merge_dedup_key(
+        &s.provider,
+        s.session_id.as_deref(),
+        s.parent_session_id.as_deref(),
+        s.source_key.as_deref(),
+        &s.file_path,
+        &inserted_host,
+    );
+    let src_ts = s.last_timestamp.or(s.first_timestamp).unwrap_or(0);
+
+    if let Some(&dst) = state.existing.get(&dedup_key) {
+        // Lexicographic richness ordering prevents a partial/truncated
+        // copy with minor clock skew from wiping a complete session.
+        let richer =
+            (src_tokens, s.message_count, src_ts) > (dst.tokens, dst.message_count, dst.timestamp);
+        if !richer {
+            return Ok(None);
+        }
+        delete_session_derived(tx, dst.id)?;
+        tx.execute(
+            "UPDATE sessions
+             SET first_timestamp = CASE
+                     WHEN first_timestamp IS NULL THEN ?1
+                     WHEN ?1 IS NULL THEN first_timestamp
+                     ELSE MIN(first_timestamp, ?1)
+                 END,
+                 last_timestamp  = CASE
+                     WHEN last_timestamp IS NULL THEN ?2
+                     WHEN ?2 IS NULL THEN last_timestamp
+                     ELSE MAX(last_timestamp, ?2)
+                 END,
+                 duration_ms     = MAX(duration_ms, ?3),
+                 message_count   = ?4,
+                 model           = COALESCE(?5, model),
+                 extras          = COALESCE(?6, extras),
+                 raw_cwd         = COALESCE(?7, raw_cwd),
+                 worktree_name   = COALESCE(?8, worktree_name),
+                 repo_remote     = COALESCE(?9, repo_remote)
+             WHERE id = ?10",
+            params![
+                s.first_timestamp,
+                s.last_timestamp,
+                s.duration_ms,
+                s.message_count,
+                s.model,
+                s.extras,
+                s.raw_cwd,
+                s.worktree_name,
+                s.repo_remote,
+                dst.id,
+            ],
+        )?;
+        state.existing.insert(
+            dedup_key,
+            ExistingSession {
+                id: dst.id,
+                message_count: s.message_count,
+                timestamp: src_ts,
+                tokens: src_tokens,
+            },
+        );
+        return Ok(Some((dst.id, true)));
+    }
+
+    let new_id = insert_new_merged_session(tx, s, &inserted_host, env, state)?;
+    state.existing.insert(
+        dedup_key,
+        ExistingSession {
+            id: new_id,
+            message_count: s.message_count,
+            timestamp: src_ts,
+            tokens: src_tokens,
+        },
+    );
+    Ok(Some((new_id, false)))
+}
+
+fn insert_new_merged_session(
+    tx: &rusqlite::Transaction<'_>,
+    s: &SrcSession,
+    inserted_host: &str,
+    env: &MergeEnv<'_>,
+    state: &mut MergeState,
+) -> Result<i64> {
+    let mut fpath = s.file_path.clone();
+    let mut collision = false;
+    if state.used_paths.contains(&fpath) {
+        collision = true;
+        fpath = format!("merged::{}::{}::{}", env.src_tag, s.id, s.file_path);
+        let mut suffix = 1usize;
+        while state.used_paths.contains(&fpath) {
+            fpath = format!(
+                "merged::{}::{}::{suffix}::{}",
+                env.src_tag, s.id, s.file_path
+            );
+            suffix += 1;
+        }
+    }
+    state.used_paths.insert(fpath.clone());
+
+    // M2: For remote rows (`!inserted_host.is_empty()`), preserve the
+    // source's `present_on_disk` / `archived_at` instead of probing
+    // the remote path on the local disk (which falsely marked every
+    // index-mode remote session as archived/retained).
+    let (on_disk, archived_at) = if !inserted_host.is_empty() {
+        let live = s.present_on_disk;
+        let arch = if live {
+            s.archived_at
+        } else {
+            Some(s.archived_at.unwrap_or(env.now))
+        };
+        (live, arch)
+    } else {
+        let live = !collision && Path::new(&fpath).exists();
+        let arch = if live {
+            None
+        } else {
+            Some(s.archived_at.unwrap_or(env.now))
+        };
+        (live, arch)
+    };
+
+    let (project_name, worktree_name, repo_remote) =
+        if s.repo_remote.is_some() || s.worktree_name.is_some() {
+            (
+                s.project_name.clone(),
+                s.worktree_name.clone(),
+                s.repo_remote.clone(),
+            )
+        } else {
+            let raw = s.raw_cwd.as_deref().unwrap_or(&s.project_name);
+            let norm = state.resolver.resolve(raw, s.repo_remote.as_deref());
+            (norm.project_root, norm.worktree_name, norm.repo_remote)
+        };
+
+    let logical_key = compute_logical_session_key(
+        &s.provider,
+        s.parent_session_id.as_deref(),
+        s.session_id.as_deref(),
+        &fpath,
+    );
+    tx.execute(
+        "INSERT INTO sessions (
+            project_name, file_path, file_size, file_mtime,
+            session_id, parent_session_id, first_timestamp, last_timestamp,
+            duration_ms, message_count, model, indexed_at,
+            provider, present_on_disk, archived_at, last_seen,
+            extras, superseded_by, source_key, raw_cwd, worktree_name, repo_remote, host,
+            logical_session_key
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+        params![
+            project_name,
+            fpath,
+            s.file_size,
+            s.file_mtime,
+            s.session_id,
+            s.parent_session_id,
+            s.first_timestamp,
+            s.last_timestamp,
+            s.duration_ms,
+            s.message_count,
+            s.model,
+            s.indexed_at,
+            s.provider,
+            i64::from(on_disk),
+            archived_at,
+            s.last_seen.unwrap_or(env.now),
+            s.extras,
+            s.source_key,
+            s.raw_cwd.as_deref().unwrap_or(&s.project_name),
+            worktree_name,
+            repo_remote,
+            inserted_host,
+            logical_key,
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
 }
 
 /// Build a deduplication key for [`IndexStore::merge_from`] that:
@@ -722,21 +636,4 @@ fn is_generic_filename_stem(stem: &str) -> bool {
             | "ui_messages"
             | "api_conversation_history"
     )
-}
-
-fn table_exists(conn: &Connection, table: &str) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
-        params![table],
-        |r| r.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
-}
-
-fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let cols = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
-    Ok(cols)
 }

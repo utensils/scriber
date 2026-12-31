@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 //! End-to-end tests: invoke the compiled `scriber` binary as a subprocess
 //! against a fixture `$HOME` so every `commands::*::run` path is exercised.
 //!
@@ -8,10 +7,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use rusqlite::Connection;
 use serde_json::Value;
 use tempfile::TempDir;
 

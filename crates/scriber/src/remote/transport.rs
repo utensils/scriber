@@ -6,10 +6,9 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 
-use super::config::{RemoteOs, RemoteTarget};
-use super::probe::sh_single_quote;
-use super::specs::{REMOTE_PROVIDER_SPECS, validate_remote_rel_path};
-use super::sync::{build_rsync_ssh_rsh, build_ssh_command};
+use super::config::RemoteTarget;
+use super::specs::{REMOTE_PROVIDER_SPECS, RemoteOs, validate_remote_rel_path};
+use super::ssh::{build_rsync_ssh_rsh, build_ssh_command, sh_single_quote};
 use crate::filter::ProviderKind;
 
 pub(super) struct TransferResult {

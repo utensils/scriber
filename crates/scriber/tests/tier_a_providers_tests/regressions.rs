@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 //! Integration tests for all 10 Tier-A providers added in Phase 3:
 //! Antigravity, Cursor, Goose, Zed, Kilo Code, Factory Droid, Kiro,
 //! Mistral Vibe, Crush, and OpenHands.
@@ -9,13 +8,10 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 
 use scriber::filter::ResolvedFilter;
-use scriber::index::{IndexStore, SearchFtsOptions};
+use scriber::index::IndexStore;
 use scriber::providers::{
-    AntigravityProvider, CrushProvider, CursorProvider, DroidProvider, GooseProvider, KiloProvider,
-    KiroProvider, OpenHandsProvider, Provider, SessionProvider, VibeProvider, ZedProvider,
+    CursorProvider, KiroProvider, Provider, SessionProvider, VibeProvider, ZedProvider,
 };
-
-use super::common::*;
 
 #[test]
 fn kiro_sqlite_multi_conversation_same_directory_is_distinct() {

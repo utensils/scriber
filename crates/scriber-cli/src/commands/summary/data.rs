@@ -166,6 +166,138 @@ pub(super) fn run_indexed(
     Ok(())
 }
 
+struct RecentSession {
+    date: DateTime<Utc>,
+    project: String,
+    session_id: String,
+    model: Option<String>,
+    message_count: usize,
+}
+
+#[derive(Default)]
+struct FileSummaryAcc {
+    total_sessions: usize,
+    sessions_today: usize,
+    sessions_this_week: usize,
+    total_cost: f64,
+    week_cost: f64,
+    total_usage: TokenUsage,
+    cache_write_coverage: scriber::types::CacheWriteCoverage,
+    project_counts: HashMap<String, usize>,
+    tool_counts: HashMap<String, u64>,
+    stop_reason_counts: HashMap<String, u64>,
+    thinking_block_count: u64,
+    total_turn_duration_ms: u64,
+    total_turn_count: u64,
+    all_turn_durations: Vec<i64>,
+    pr_urls: std::collections::BTreeSet<String>,
+    files_modified: std::collections::BTreeSet<String>,
+    model_distribution: HashMap<String, (u64, f64)>,
+    most_recent: Option<RecentSession>,
+}
+
+impl FileSummaryAcc {
+    fn ingest(
+        &mut self,
+        project_raw: &str,
+        stats: scriber::parser::SessionStats,
+        canonical: bool,
+        today_start_ms: i64,
+        week_start_ms: i64,
+    ) {
+        self.total_sessions += 1;
+        let session_cost = stats.cost_usd();
+        self.total_cost += session_cost;
+        self.total_usage.add(&stats.usage);
+        self.cache_write_coverage.add(stats.cache_write_coverage);
+        self.thinking_block_count += stats.thinking_block_count;
+        self.total_turn_duration_ms += stats
+            .turn_durations
+            .iter()
+            .map(|(dur, _)| *dur)
+            .sum::<u64>();
+        self.total_turn_count += stats.turn_durations.len() as u64;
+        self.all_turn_durations
+            .extend(stats.turn_durations.iter().map(|(dur, _)| *dur as i64));
+
+        if let Some(dt) = stats.first_timestamp {
+            let active_dt = stats.last_timestamp.unwrap_or(dt);
+            let active_ms = active_dt.timestamp_millis();
+            if active_ms >= today_start_ms {
+                self.sessions_today += 1;
+            }
+            if active_ms >= week_start_ms {
+                self.sessions_this_week += 1;
+                self.week_cost += session_cost;
+            }
+
+            let is_newer = self
+                .most_recent
+                .as_ref()
+                .map(|r| active_dt > r.date)
+                .unwrap_or(true);
+            if is_newer {
+                self.most_recent = Some(RecentSession {
+                    date: active_dt,
+                    project: display_project_name(&decode_project_name(project_raw)),
+                    session_id: stats.session_id.unwrap_or_default(),
+                    model: stats.model.clone(),
+                    message_count: stats.message_count,
+                });
+            }
+        }
+
+        let proj = display_project_name(&decode_project_name(project_raw));
+        *self.project_counts.entry(proj).or_insert(0) += 1;
+
+        for name in &stats.tool_names {
+            let key = if canonical {
+                canonical_tool_name(name).to_string()
+            } else {
+                name.clone()
+            };
+            *self.tool_counts.entry(key).or_insert(0) += 1;
+        }
+        for (reason, count) in &stats.stop_reason_counts {
+            let key = if canonical {
+                canonical_stop_reason(reason).to_string()
+            } else {
+                reason.clone()
+            };
+            *self.stop_reason_counts.entry(key).or_insert(0) += *count;
+        }
+        for (_, url, _, _) in &stats.pr_links {
+            if !url.is_empty() {
+                self.pr_urls.insert(url.clone());
+            }
+        }
+        for file in &stats.file_paths_modified {
+            self.files_modified.insert(file.clone());
+        }
+        let mut session_families = std::collections::BTreeSet::new();
+        for (model, usage) in &stats.model_usage {
+            let family = ModelPricing::name(Some(model)).to_string();
+            session_families.insert(family.clone());
+            let entry = self.model_distribution.entry(family).or_insert((0, 0.0));
+            entry.1 += usage
+                .usage
+                .cost_with_fast_usage(Some(model), &usage.fast_usage);
+        }
+        if session_families.is_empty()
+            && let Some(model) = &stats.model
+        {
+            let family = ModelPricing::name(Some(model)).to_string();
+            session_families.insert(family.clone());
+            let entry = self.model_distribution.entry(family).or_insert((0, 0.0));
+            entry.1 += session_cost;
+        }
+        for family in session_families {
+            let entry = self.model_distribution.entry(family).or_insert((0, 0.0));
+            entry.0 += 1;
+        }
+    }
+}
+
 pub(super) fn run_from_files(
     json: bool,
     canonical: bool,
@@ -183,33 +315,7 @@ pub(super) fn run_from_files(
     let today_start_ms = local_day_start_ms(today);
     let week_start_ms = local_day_start_ms(week_start);
 
-    let mut total_sessions = 0usize;
-    let mut sessions_today = 0usize;
-    let mut sessions_this_week = 0usize;
-    let mut total_cost = 0.0f64;
-    let mut week_cost = 0.0f64;
-    let mut total_usage = TokenUsage::default();
-    let mut cache_write_coverage = scriber::types::CacheWriteCoverage::default();
-    let mut project_counts: HashMap<String, usize> = HashMap::new();
-    let mut tool_counts: HashMap<String, u64> = HashMap::new();
-    let mut stop_reason_counts: HashMap<String, u64> = HashMap::new();
-    let mut thinking_block_count = 0u64;
-    let mut total_turn_duration_ms = 0u64;
-    let mut total_turn_count = 0u64;
-    let mut all_turn_durations: Vec<i64> = Vec::new();
-    let mut pr_urls = std::collections::BTreeSet::new();
-    let mut files_modified = std::collections::BTreeSet::new();
-    let mut model_distribution: HashMap<String, (u64, f64)> = HashMap::new();
-
-    struct RecentSession {
-        date: DateTime<Utc>,
-        project: String,
-        session_id: String,
-        model: Option<String>,
-        message_count: usize,
-    }
-    let mut most_recent: Option<RecentSession> = None;
-
+    let mut acc = FileSummaryAcc::default();
     for (project_raw, path) in &files {
         let stats = match parse_session(path) {
             Ok(s) => s,
@@ -218,153 +324,56 @@ pub(super) fn run_from_files(
         if !filter.matches("claude", &stats, false) {
             continue;
         }
-
-        total_sessions += 1;
-        let session_cost = stats.cost_usd();
-        total_cost += session_cost;
-        total_usage.add(&stats.usage);
-        cache_write_coverage.add(stats.cache_write_coverage);
-        thinking_block_count += stats.thinking_block_count;
-        total_turn_duration_ms += stats
-            .turn_durations
-            .iter()
-            .map(|(dur, _)| *dur)
-            .sum::<u64>();
-        total_turn_count += stats.turn_durations.len() as u64;
-        all_turn_durations.extend(stats.turn_durations.iter().map(|(dur, _)| *dur as i64));
-
-        if let Some(dt) = stats.first_timestamp {
-            let active_dt = stats.last_timestamp.unwrap_or(dt);
-            let active_ms = active_dt.timestamp_millis();
-            if active_ms >= today_start_ms {
-                sessions_today += 1;
-            }
-            if active_ms >= week_start_ms {
-                sessions_this_week += 1;
-                week_cost += session_cost;
-            }
-
-            let is_newer = most_recent
-                .as_ref()
-                .map(|r| active_dt > r.date)
-                .unwrap_or(true);
-            if is_newer {
-                most_recent = Some(RecentSession {
-                    date: active_dt,
-                    project: display_project_name(&decode_project_name(project_raw)),
-                    session_id: stats.session_id.unwrap_or_default(),
-                    model: stats.model.clone(),
-                    message_count: stats.message_count,
-                });
-            }
-        }
-
-        let proj = display_project_name(&decode_project_name(project_raw));
-        *project_counts.entry(proj).or_insert(0) += 1;
-
-        for name in &stats.tool_names {
-            let key = if canonical {
-                canonical_tool_name(name).to_string()
-            } else {
-                name.clone()
-            };
-            *tool_counts.entry(key).or_insert(0) += 1;
-        }
-        for (reason, count) in &stats.stop_reason_counts {
-            let key = if canonical {
-                canonical_stop_reason(reason).to_string()
-            } else {
-                reason.clone()
-            };
-            *stop_reason_counts.entry(key).or_insert(0) += *count;
-        }
-        for (_, url, _, _) in &stats.pr_links {
-            if !url.is_empty() {
-                pr_urls.insert(url.clone());
-            }
-        }
-        for file in &stats.file_paths_modified {
-            files_modified.insert(file.clone());
-        }
-        let mut session_families = std::collections::BTreeSet::new();
-        for (model, usage) in &stats.model_usage {
-            let family = ModelPricing::name(Some(model)).to_string();
-            session_families.insert(family.clone());
-            let entry = model_distribution.entry(family).or_insert((0, 0.0));
-            entry.1 += usage
-                .usage
-                .cost_with_fast_usage(Some(model), &usage.fast_usage);
-        }
-        if session_families.is_empty()
-            && let Some(model) = &stats.model
-        {
-            let family = ModelPricing::name(Some(model)).to_string();
-            session_families.insert(family.clone());
-            let entry = model_distribution.entry(family).or_insert((0, 0.0));
-            entry.1 += session_cost;
-        }
-        for family in session_families {
-            let entry = model_distribution.entry(family).or_insert((0, 0.0));
-            entry.0 += 1;
-        }
+        acc.ingest(project_raw, stats, canonical, today_start_ms, week_start_ms);
     }
 
-    let mut top_projects: Vec<(String, usize)> = project_counts.into_iter().collect();
+    let mut top_projects: Vec<(String, usize)> = acc.project_counts.into_iter().collect();
     top_projects.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
     top_projects.truncate(5);
 
-    let mut top_tools: Vec<(String, u64)> = tool_counts.into_iter().collect();
+    let mut top_tools: Vec<(String, u64)> = acc.tool_counts.into_iter().collect();
     top_tools.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
     top_tools.truncate(5);
 
-    let mut top_stop_reasons: Vec<(String, u64)> = stop_reason_counts.into_iter().collect();
+    let mut top_stop_reasons: Vec<(String, u64)> = acc.stop_reason_counts.into_iter().collect();
     top_stop_reasons.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
     top_stop_reasons.truncate(5);
 
-    let mut model_distribution: Vec<(String, u64, f64)> = model_distribution
+    let mut model_distribution: Vec<(String, u64, f64)> = acc
+        .model_distribution
         .into_iter()
         .map(|(model, (sessions, cost))| (model, sessions, cost))
         .collect();
     model_distribution.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
     model_distribution.truncate(5);
-    let avg_turn_duration_ms = if total_turn_count == 0 {
+    let avg_turn_duration_ms = if acc.total_turn_count == 0 {
         None
     } else {
-        Some(total_turn_duration_ms as f64 / total_turn_count as f64)
+        Some(acc.total_turn_duration_ms as f64 / acc.total_turn_count as f64)
     };
-    let median_turn_duration_ms = if all_turn_durations.is_empty() {
-        None
-    } else {
-        all_turn_durations.sort_unstable();
-        let n = all_turn_durations.len();
-        if n.is_multiple_of(2) {
-            Some((all_turn_durations[n / 2 - 1] as f64 + all_turn_durations[n / 2] as f64) / 2.0)
-        } else {
-            Some(all_turn_durations[n / 2] as f64)
-        }
-    };
+    let median_turn_duration_ms = median_ms(&mut acc.all_turn_durations);
 
     if json {
         let mut out = serde_json::json!({
-            "total_sessions": total_sessions,
-            "sessions_today": sessions_today,
-            "sessions_this_week": sessions_this_week,
-            "total_input_tokens": total_usage.input_tokens,
-            "total_output_tokens": total_usage.output_tokens,
-            "total_cache_creation_tokens": total_usage.cache_creation_tokens,
-            "cache_write_coverage": cache_write_coverage,
-            "total_cache_read_tokens": total_usage.cache_read_tokens,
-            "total_tokens": total_usage.total_tokens(),
-            "thinking_block_count": thinking_block_count,
+            "total_sessions": acc.total_sessions,
+            "sessions_today": acc.sessions_today,
+            "sessions_this_week": acc.sessions_this_week,
+            "total_input_tokens": acc.total_usage.input_tokens,
+            "total_output_tokens": acc.total_usage.output_tokens,
+            "total_cache_creation_tokens": acc.total_usage.cache_creation_tokens,
+            "cache_write_coverage": acc.cache_write_coverage,
+            "total_cache_read_tokens": acc.total_usage.cache_read_tokens,
+            "total_tokens": acc.total_usage.total_tokens(),
+            "thinking_block_count": acc.thinking_block_count,
             "avg_turn_duration_ms": avg_turn_duration_ms,
             "median_turn_duration_ms": median_turn_duration_ms,
-            "pr_count": pr_urls.len(),
-            "files_modified_count": files_modified.len(),
+            "pr_count": acc.pr_urls.len(),
+            "files_modified_count": acc.files_modified.len(),
             "top_projects": top_projects.iter().map(|(p, c)| serde_json::json!({"project": p, "sessions": c})).collect::<Vec<_>>(),
             "top_tools": top_tools.iter().map(|(t, c)| serde_json::json!({"tool": t, "calls": c})).collect::<Vec<_>>(),
             "top_stop_reasons": top_stop_reasons.iter().map(|(reason, count)| serde_json::json!({"stop_reason": reason, "count": count})).collect::<Vec<_>>(),
             "model_distribution": model_distribution.iter().map(|(m, s, c)| serde_json::json!({"model": m, "sessions": s, "cost_usd": c})).collect::<Vec<_>>(),
-            "most_recent": most_recent.as_ref().map(|r| serde_json::json!({
+            "most_recent": acc.most_recent.as_ref().map(|r| serde_json::json!({
                 "project": r.project,
                 "session_id": r.session_id,
                 "date": r.date.to_rfc3339(),
@@ -374,21 +383,21 @@ pub(super) fn run_from_files(
         });
         out.as_object_mut()
             .expect("json! macro produces a JSON object")
-            .extend(plan.cost_fields(total_cost, week_cost));
+            .extend(plan.cost_fields(acc.total_cost, acc.week_cost));
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
     let render = SummaryRenderData {
-        total_sessions: total_sessions as u64,
-        sessions_today: sessions_today as u64,
-        sessions_this_week: sessions_this_week as u64,
-        total_cost,
-        week_cost,
-        input_tokens: total_usage.input_tokens,
-        output_tokens: total_usage.output_tokens,
-        cache_write_tokens: total_usage.cache_creation_tokens,
-        cache_read_tokens: total_usage.cache_read_tokens,
+        total_sessions: acc.total_sessions as u64,
+        sessions_today: acc.sessions_today as u64,
+        sessions_this_week: acc.sessions_this_week as u64,
+        total_cost: acc.total_cost,
+        week_cost: acc.week_cost,
+        input_tokens: acc.total_usage.input_tokens,
+        output_tokens: acc.total_usage.output_tokens,
+        cache_write_tokens: acc.total_usage.cache_creation_tokens,
+        cache_read_tokens: acc.total_usage.cache_read_tokens,
         top_projects: top_projects
             .into_iter()
             .map(|(p, c)| (p, c as u64))
@@ -396,11 +405,11 @@ pub(super) fn run_from_files(
         top_tools,
         top_stop_reasons,
         model_distribution,
-        thinking_block_count,
+        thinking_block_count: acc.thinking_block_count,
         turn_p50_ms: median_turn_duration_ms.or(avg_turn_duration_ms),
-        pr_count: pr_urls.len() as u64,
-        files_modified_count: files_modified.len() as u64,
-        most_recent: most_recent.map(|r| MostRecentRender {
+        pr_count: acc.pr_urls.len() as u64,
+        files_modified_count: acc.files_modified.len() as u64,
+        most_recent: acc.most_recent.map(|r| MostRecentRender {
             project: r.project,
             timestamp_ms: Some(r.date.timestamp_millis()),
             session_id: ui::fmt_short_id(Some(&r.session_id)),
@@ -410,4 +419,17 @@ pub(super) fn run_from_files(
     };
     render_summary(&render, plan, canonical, filter);
     Ok(())
+}
+
+fn median_ms(durations: &mut [i64]) -> Option<f64> {
+    if durations.is_empty() {
+        return None;
+    }
+    durations.sort_unstable();
+    let n = durations.len();
+    if n.is_multiple_of(2) {
+        Some((durations[n / 2 - 1] as f64 + durations[n / 2] as f64) / 2.0)
+    } else {
+        Some(durations[n / 2] as f64)
+    }
 }

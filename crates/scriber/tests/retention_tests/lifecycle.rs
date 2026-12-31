@@ -1,20 +1,14 @@
-#![allow(unused_imports)]
 //! Tests for the additive/retentive index: non-destructive schema migration,
 //! soft-delete retention of vanished files, in-place re-index with a stable
 //! rowid, and un-archival of restored files.
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use scriber::index::IndexStore;
-use scriber::providers::{ClaudeProvider, Provider};
-use scriber::store::SessionStore;
 use tempfile::TempDir;
 
-/// Wrap a `projects` directory in the single-Claude-provider set the sync
-/// methods expect.
 use super::common::*;
 
 #[test]

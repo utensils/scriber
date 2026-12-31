@@ -467,73 +467,57 @@ fn legacy_model(metadata: &Value, history: &Value, timestamp: i64) -> String {
         )
     }
 }
-fn parse_legacy(file: &DiscoveredFile) -> Result<ProviderRecord> {
-    let dir = file
-        .path
-        .parent()
-        .context("Cline task has no parent directory")?;
-    let id = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .context("Cline task has no id")?;
-    let api = optional(&dir.join("api_conversation_history.json"))?;
-    let ui = optional(&dir.join("ui_messages.json"))?;
-    let metadata = optional(&dir.join("task_metadata.json"))?;
-    let history = history_path(&file.path)
+fn load_legacy_history(dir: &Path, file_path: &Path, id: &str) -> Result<Value> {
+    let local_history = optional(&dir.join("history_item.json"))?;
+    if local_history.is_object() {
+        return Ok(local_history);
+    }
+    let history = history_path(file_path)
         .map(|p| optional(&p))
         .transpose()?
         .unwrap_or(Value::Null);
-    let history = history
+    Ok(history
         .as_array()
         .and_then(|rows| rows.iter().find(|r| r["id"].as_str() == Some(id)))
         .cloned()
-        .unwrap_or(Value::Null);
-    let local_history = optional(&dir.join("history_item.json"))?;
-    let history = if local_history.is_object() {
-        local_history
-    } else {
-        history
-    };
-    let mut record = ProviderRecord {
-        session_id: Some(id.to_string()),
-        parent_session_id: history["parentTaskId"].as_str().map(str::to_string),
-        project_display: history["cwdOnTaskInitialization"]
-            .as_str()
-            .or_else(|| history["workspace"].as_str())
-            .unwrap_or("")
-            .to_string(),
-        ..Default::default()
-    };
-    let ui = ui.as_array().cloned().unwrap_or_default();
-    for row in &ui {
-        observe(&mut record, &row["ts"]);
-    }
+        .unwrap_or(Value::Null))
+}
+
+fn populate_legacy_messages(record: &mut ProviderRecord, api: &Value, ui: &[Value]) {
     if let Some(messages) = api.as_array() {
         for msg in messages {
-            message(&mut record, msg, None);
+            message(record, msg, None);
         }
-    } else {
-        // UI-only tasks still retain useful text without treating status rows as messages.
-        for row in &ui {
-            let role = match (
-                row["type"].as_str(),
-                row["say"].as_str(),
-                row["ask"].as_str(),
-            ) {
-                (_, Some("task" | "user_feedback"), _) => Some("user"),
-                (_, Some("text" | "completion_result"), _) => Some("assistant"),
-                (_, _, Some("followup" | "completion_result")) => Some("assistant"),
-                _ => None,
-            };
-            if let Some(role) = role {
-                message(
-                    &mut record,
-                    &serde_json::json!({"role":role,"content":row["text"],"ts":row["ts"]}),
-                    None,
-                );
-            }
+        return;
+    }
+    // UI-only tasks still retain useful text without treating status rows as messages.
+    for row in ui {
+        let role = match (
+            row["type"].as_str(),
+            row["say"].as_str(),
+            row["ask"].as_str(),
+        ) {
+            (_, Some("task" | "user_feedback"), _) => Some("user"),
+            (_, Some("text" | "completion_result"), _) => Some("assistant"),
+            (_, _, Some("followup" | "completion_result")) => Some("assistant"),
+            _ => None,
+        };
+        if let Some(role) = role {
+            message(
+                record,
+                &serde_json::json!({"role":role,"content":row["text"],"ts":row["ts"]}),
+                None,
+            );
         }
     }
+}
+
+fn populate_legacy_usage(
+    record: &mut ProviderRecord,
+    ui: &[Value],
+    metadata: &Value,
+    history: &Value,
+) {
     let mut saw_usage = false;
     for (i, row) in ui.iter().enumerate() {
         if row["type"].as_str() != Some("say") {
@@ -561,7 +545,7 @@ fn parse_legacy(file: &DiscoveredFile) -> Result<ProviderRecord> {
         {
             target.extend(fields.clone());
         }
-        let model = legacy_model(&metadata, &history, row["ts"].as_i64().unwrap_or(i64::MAX));
+        let model = legacy_model(metadata, history, row["ts"].as_i64().unwrap_or(i64::MAX));
         record.model = Some(model.clone());
         if kind == "api_req_started" {
             record
@@ -570,7 +554,7 @@ fn parse_legacy(file: &DiscoveredFile) -> Result<ProviderRecord> {
                 .or_default()
                 .assistant_message_count += 1;
         }
-        usage(&mut record, &model, &value, false);
+        usage(record, &model, &value, false);
         let tokens = &record.model_usage[&model].usage;
         saw_usage |=
             tokens.input_tokens > 0 || tokens.output_tokens > 0 || record.embedded_cost.is_some();
@@ -599,16 +583,16 @@ fn parse_legacy(file: &DiscoveredFile) -> Result<ProviderRecord> {
             stats.usage = Default::default();
             stats.cache_write_coverage = Default::default();
         }
-        let model = legacy_model(&metadata, &history, i64::MAX);
+        let model = legacy_model(metadata, history, i64::MAX);
         record.model = Some(model.clone());
         let mut totals = history.clone();
         if let Some(fields) = totals.as_object_mut() {
             fields.insert("cost".to_string(), history["totalCost"].clone());
         }
-        usage(&mut record, &model, &totals, false);
+        usage(record, &model, &totals, false);
     }
     if record.model_usage.is_empty() {
-        let model = legacy_model(&metadata, &history, i64::MAX);
+        let model = legacy_model(metadata, history, i64::MAX);
         record.model = Some(model.clone());
         record
             .model_usage
@@ -620,6 +604,37 @@ fn parse_legacy(file: &DiscoveredFile) -> Result<ProviderRecord> {
             .filter(|m| m.msg_type == "assistant")
             .count() as u64;
     }
+}
+
+fn parse_legacy(file: &DiscoveredFile) -> Result<ProviderRecord> {
+    let dir = file
+        .path
+        .parent()
+        .context("Cline task has no parent directory")?;
+    let id = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("Cline task has no id")?;
+    let api = optional(&dir.join("api_conversation_history.json"))?;
+    let ui = optional(&dir.join("ui_messages.json"))?;
+    let metadata = optional(&dir.join("task_metadata.json"))?;
+    let history = load_legacy_history(dir, &file.path, id)?;
+    let mut record = ProviderRecord {
+        session_id: Some(id.to_string()),
+        parent_session_id: history["parentTaskId"].as_str().map(str::to_string),
+        project_display: history["cwdOnTaskInitialization"]
+            .as_str()
+            .or_else(|| history["workspace"].as_str())
+            .unwrap_or("")
+            .to_string(),
+        ..Default::default()
+    };
+    let ui = ui.as_array().cloned().unwrap_or_default();
+    for row in &ui {
+        observe(&mut record, &row["ts"]);
+    }
+    populate_legacy_messages(&mut record, &api, &ui);
+    populate_legacy_usage(&mut record, &ui, &metadata, &history);
     if let Some(files) = metadata["files_in_context"].as_array() {
         record.file_paths_modified.extend(
             files

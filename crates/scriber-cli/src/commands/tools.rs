@@ -39,78 +39,99 @@ fn run_indexed(
     let idx = open_fresh_index(&providers)?;
 
     if per_session {
-        let mut rows = idx.query_tools_per_session(project, filter, limit)?;
-        if canonical {
-            for r in &mut rows {
-                let mut grouped: HashMap<String, i64> = HashMap::new();
-                for (name, count) in &r.tools {
-                    *grouped
-                        .entry(canonical_tool_name(name).to_string())
-                        .or_insert(0) += *count;
-                }
-                r.tools = grouped;
+        return run_indexed_per_session(&idx, project, canonical, limit, json, filter);
+    }
+    run_indexed_aggregate(&idx, project, canonical, limit, json, filter)
+}
+
+fn run_indexed_per_session(
+    idx: &scriber::index::IndexStore,
+    project: Option<&str>,
+    canonical: bool,
+    limit: usize,
+    json: bool,
+    filter: &ResolvedFilter,
+) -> Result<()> {
+    let mut rows = idx.query_tools_per_session(project, filter, limit)?;
+    if canonical {
+        for r in &mut rows {
+            let mut grouped: HashMap<String, i64> = HashMap::new();
+            for (name, count) in &r.tools {
+                *grouped
+                    .entry(canonical_tool_name(name).to_string())
+                    .or_insert(0) += *count;
             }
+            r.tools = grouped;
         }
+    }
 
-        if json {
-            let output: Vec<_> = rows
-                .iter()
-                .map(|r| {
-                    let date = r
-                        .first_timestamp_ms
-                        .and_then(DateTime::from_timestamp_millis)
-                        .map(|d| d.to_rfc3339());
-                    serde_json::json!({
-                        "project": r.project,
-                        "session_id": r.session_id,
-                        "date": date,
-                        "tools": r.tools,
-                    })
+    if json {
+        let output: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                let date = r
+                    .first_timestamp_ms
+                    .and_then(DateTime::from_timestamp_millis)
+                    .map(|d| d.to_rfc3339());
+                serde_json::json!({
+                    "project": r.project,
+                    "session_id": r.session_id,
+                    "date": date,
+                    "tools": r.tools,
                 })
-                .collect();
-            println!("{}", serde_json::to_string_pretty(&output)?);
-            return Ok(());
-        }
-
-        if rows.is_empty() {
-            ui::print_empty_filtered("tool usage data", project, None, filter);
-            return Ok(());
-        }
-
-        let mut table = SmartTable::new(vec![
-            Col::flex_project("Project", 14),
-            Col::fixed("Session"),
-            Col::fixed("Date").priority(1),
-            Col::flex_end("Top Tools", 16).priority(1),
-            Col::fixed_right("Calls"),
-        ]);
-
-        for r in &rows {
-            let sid = idx.unique_short_session_id(r.session_id.as_deref());
-            let total: i64 = r.tools.values().sum();
-            let mut sorted: Vec<_> = r.tools.iter().collect();
-            sorted.sort_by(|a, b| b.1.cmp(a.1));
-            let date = r
-                .first_timestamp_ms
-                .map(ui::fmt_date_local)
-                .unwrap_or_else(|| "-".to_string());
-            let top: Vec<_> = sorted
-                .iter()
-                .take(3)
-                .map(|(k, v)| format!("{} ({})", k, ui::fmt_count(**v as u64)))
-                .collect();
-            table.add_row(vec![
-                SmartCell::project(ui::display_project(&r.project)),
-                SmartCell::session_id(sid),
-                SmartCell::dim(date),
-                SmartCell::plain(top.join(", ")),
-                SmartCell::count(total as u64),
-            ]);
-        }
-        println!("{table}");
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
 
+    if rows.is_empty() {
+        ui::print_empty_filtered("tool usage data", project, None, filter);
+        return Ok(());
+    }
+
+    let mut table = SmartTable::new(vec![
+        Col::flex_project("Project", 14),
+        Col::fixed("Session"),
+        Col::fixed("Date").priority(1),
+        Col::flex_end("Top Tools", 16).priority(1),
+        Col::fixed_right("Calls"),
+    ]);
+
+    for r in &rows {
+        let sid = idx.unique_short_session_id(r.session_id.as_deref());
+        let total: i64 = r.tools.values().sum();
+        let mut sorted: Vec<_> = r.tools.iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(a.1));
+        let date = r
+            .first_timestamp_ms
+            .map(ui::fmt_date_local)
+            .unwrap_or_else(|| "-".to_string());
+        let top: Vec<_> = sorted
+            .iter()
+            .take(3)
+            .map(|(k, v)| format!("{} ({})", k, ui::fmt_count(**v as u64)))
+            .collect();
+        table.add_row(vec![
+            SmartCell::project(ui::display_project(&r.project)),
+            SmartCell::session_id(sid),
+            SmartCell::dim(date),
+            SmartCell::plain(top.join(", ")),
+            SmartCell::count(total as u64),
+        ]);
+    }
+    println!("{table}");
+    Ok(())
+}
+
+fn run_indexed_aggregate(
+    idx: &scriber::index::IndexStore,
+    project: Option<&str>,
+    canonical: bool,
+    limit: usize,
+    json: bool,
+    filter: &ResolvedFilter,
+) -> Result<()> {
     let all_rows = if canonical {
         let raw_rows = idx.query_all_tools_aggregate(project, filter)?;
         let mut grouped: HashMap<&'static str, i64> = HashMap::new();

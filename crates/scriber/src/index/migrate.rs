@@ -302,97 +302,98 @@ impl IndexStore {
         let needs_v14_upgrade =
             from_ver < 14 || !self.column_exists("sessions", "logical_session_key")?;
         if needs_v14_upgrade {
-            self.add_column_if_missing(
-                "sessions",
-                "is_usage_primary",
-                "INTEGER NOT NULL DEFAULT 1",
-            )?;
-            self.add_column_if_missing("sessions", "total_cost_usd", "REAL NOT NULL DEFAULT 0.0")?;
-            self.add_column_if_missing(
-                "sessions",
-                "total_input_tokens",
-                "INTEGER NOT NULL DEFAULT 0",
-            )?;
-            self.add_column_if_missing(
-                "sessions",
-                "total_output_tokens",
-                "INTEGER NOT NULL DEFAULT 0",
-            )?;
-            self.add_column_if_missing(
-                "sessions",
-                "total_cache_creation_tokens",
-                "INTEGER NOT NULL DEFAULT 0",
-            )?;
-            self.add_column_if_missing(
-                "sessions",
-                "total_cache_read_tokens",
-                "INTEGER NOT NULL DEFAULT 0",
-            )?;
-            self.add_column_if_missing("sessions", "cw_reported", "INTEGER NOT NULL DEFAULT 0")?;
-            self.add_column_if_missing("sessions", "cw_unreported", "INTEGER NOT NULL DEFAULT 0")?;
-            self.add_column_if_missing("sessions", "cw_unknown", "INTEGER NOT NULL DEFAULT 0")?;
-            self.add_column_if_missing("sessions", "models_summary", "TEXT")?;
-            self.add_column_if_missing(
-                "sessions",
-                "logical_session_key",
-                "TEXT NOT NULL DEFAULT ''",
-            )?;
-            self.conn.execute_batch(
-                "DROP INDEX IF EXISTS idx_token_usage_session;
-                 DROP INDEX IF EXISTS idx_token_usage_session_model;
-                 DROP INDEX IF EXISTS idx_tool_calls_session;
-                 DROP INDEX IF EXISTS idx_tool_calls_session_name;
-                 DROP INDEX IF EXISTS idx_stop_reasons_session;
-                 DROP INDEX IF EXISTS idx_file_mods_session;
-                 DROP INDEX IF EXISTS idx_pr_links_session;
-                 DROP INDEX IF EXISTS idx_thinking_session;
-                 DROP INDEX IF EXISTS idx_turn_durations_session;
-                 DROP INDEX IF EXISTS idx_token_usage_covering;
-                 DROP INDEX IF EXISTS idx_pr_links_session_covering;
-                 CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
-                     ON sessions(superseded_by, is_usage_primary, provider, host);
-                 CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
-                     ON sessions(superseded_by, first_timestamp DESC);
-                 CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
-                     ON sessions(superseded_by, session_id);
-                 CREATE INDEX IF NOT EXISTS idx_token_usage_covering
-                     ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported, service_tier, inference_geo, speed, iterations);
-                 CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
-                     ON tool_calls(session_id, tool_name, count);
-                 CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
-                     ON stop_reasons(session_rowid, stop_reason, count);
-                 CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
-                     ON file_modifications(session_rowid, file_path);
-                 CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
-                     ON pr_links(session_rowid, pr_number, pr_url, pr_repository, timestamp);
-                 CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
-                     ON thinking_usage(session_rowid, thinking_blocks);
-                 CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
-                     ON turn_durations(session_rowid, duration_ms);
-                 UPDATE sessions
-                 SET logical_session_key = provider || char(31)
-                     || COALESCE(CASE WHEN provider <> 'codex' THEN parent_session_id END,
-                                 session_id, file_path),
-                     (total_cost_usd, total_input_tokens, total_output_tokens,
-                      total_cache_creation_tokens, total_cache_read_tokens,
-                      cw_reported, cw_unreported, cw_unknown, models_summary) = (
-                     SELECT COALESCE(SUM(cost_usd), 0.0),
-                            COALESCE(SUM(input_tokens), 0),
-                            COALESCE(SUM(output_tokens), 0),
-                            COALESCE(SUM(cache_creation_tokens), 0),
-                            COALESCE(SUM(cache_read_tokens), 0),
-                            COALESCE(SUM(cache_write_reported), 0),
-                            COALESCE(SUM(cache_write_unreported), 0),
-                            COUNT(*) - COUNT(cache_write_reported),
-                            GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
-                     FROM token_usage
-                     WHERE session_id = sessions.id
-                 );",
-            )?;
-            refresh_usage_primary(&self.conn)?;
-            let _ = self.conn.execute_batch("ANALYZE;");
+            self.migrate_to_v14()?;
         }
         Ok(migrated_fts)
+    }
+
+    fn migrate_to_v14(&self) -> Result<()> {
+        self.add_column_if_missing("sessions", "is_usage_primary", "INTEGER NOT NULL DEFAULT 1")?;
+        self.add_column_if_missing("sessions", "total_cost_usd", "REAL NOT NULL DEFAULT 0.0")?;
+        self.add_column_if_missing(
+            "sessions",
+            "total_input_tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing(
+            "sessions",
+            "total_output_tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing(
+            "sessions",
+            "total_cache_creation_tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing(
+            "sessions",
+            "total_cache_read_tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_missing("sessions", "cw_reported", "INTEGER NOT NULL DEFAULT 0")?;
+        self.add_column_if_missing("sessions", "cw_unreported", "INTEGER NOT NULL DEFAULT 0")?;
+        self.add_column_if_missing("sessions", "cw_unknown", "INTEGER NOT NULL DEFAULT 0")?;
+        self.add_column_if_missing("sessions", "models_summary", "TEXT")?;
+        self.add_column_if_missing(
+            "sessions",
+            "logical_session_key",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_token_usage_session;
+             DROP INDEX IF EXISTS idx_token_usage_session_model;
+             DROP INDEX IF EXISTS idx_tool_calls_session;
+             DROP INDEX IF EXISTS idx_tool_calls_session_name;
+             DROP INDEX IF EXISTS idx_stop_reasons_session;
+             DROP INDEX IF EXISTS idx_file_mods_session;
+             DROP INDEX IF EXISTS idx_pr_links_session;
+             DROP INDEX IF EXISTS idx_thinking_session;
+             DROP INDEX IF EXISTS idx_turn_durations_session;
+             DROP INDEX IF EXISTS idx_token_usage_covering;
+             DROP INDEX IF EXISTS idx_pr_links_session_covering;
+             CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
+                 ON sessions(superseded_by, is_usage_primary, provider, host);
+             CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
+                 ON sessions(superseded_by, first_timestamp DESC);
+             CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
+                 ON sessions(superseded_by, session_id);
+             CREATE INDEX IF NOT EXISTS idx_token_usage_covering
+                 ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported, service_tier, inference_geo, speed, iterations);
+             CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
+                 ON tool_calls(session_id, tool_name, count);
+             CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
+                 ON stop_reasons(session_rowid, stop_reason, count);
+             CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
+                 ON file_modifications(session_rowid, file_path);
+             CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
+                 ON pr_links(session_rowid, pr_number, pr_url, pr_repository, timestamp);
+             CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
+                 ON thinking_usage(session_rowid, thinking_blocks);
+             CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
+                 ON turn_durations(session_rowid, duration_ms);
+             UPDATE sessions
+             SET logical_session_key = provider || char(31)
+                 || COALESCE(CASE WHEN provider <> 'codex' THEN parent_session_id END,
+                             session_id, file_path),
+                 (total_cost_usd, total_input_tokens, total_output_tokens,
+                  total_cache_creation_tokens, total_cache_read_tokens,
+                  cw_reported, cw_unreported, cw_unknown, models_summary) = (
+                 SELECT COALESCE(SUM(cost_usd), 0.0),
+                        COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(cache_creation_tokens), 0),
+                        COALESCE(SUM(cache_read_tokens), 0),
+                        COALESCE(SUM(cache_write_reported), 0),
+                        COALESCE(SUM(cache_write_unreported), 0),
+                        COUNT(*) - COUNT(cache_write_reported),
+                        GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
+                 FROM token_usage
+                 WHERE session_id = sessions.id
+             );",
+        )?;
+        refresh_usage_primary(&self.conn)?;
+        let _ = self.conn.execute_batch("ANALYZE;");
+        Ok(())
     }
 
     /// Migrate legacy v1–v8 `messages_fts(session_id, message_type, content, timestamp)`

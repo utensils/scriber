@@ -1,24 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 
-use super::SSH_BASE_OPTIONS;
 use super::config::{RemoteProbe, RemoteSyncMode, RemoteSyncReport, RemoteTarget};
 use super::mirror::build_mirror_providers;
-use super::now_unix_secs;
 use super::probe::probe_remote;
 use super::specs::{
     derive_host_label_from_ssh_target, is_sqlite_file, is_sqlite_sidecar,
     normalize_remote_host_label, validate_remote_binary_path, validate_ssh_options,
     validate_ssh_target,
 };
+use super::ssh::build_ssh_command;
 use super::transport::{
     acquire_mirror_lock, managed_relative_roots, prune_stale_mirror_files, remove_symlinks_under,
     sqlite_quick_check_ok, transfer_files, transfer_sqlite_snapshots,
 };
 use crate::index::IndexStore;
+use crate::time_utils::now_unix_secs;
 
 /// Sync a remote host into `idx` (handles probe, machine-id collision guard,
 /// transport outside the DB write lock, mirror locking, and per-host indexing).
@@ -163,19 +163,23 @@ fn ensure_safe_mirror_override_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sync_remote_transcripts(
-    idx: &mut IndexStore,
-    target: &RemoteTarget,
+struct ClassifiedRemoteFiles {
+    regular_files: Vec<String>,
+    sqlite_files: Vec<(String, String)>, // (provider_id, rel_path)
+    sqlite_wal_files: Vec<(String, String)>, // (provider_id, rel_path)
+    active_manifest: HashSet<String>,
+    case_colliding_providers: HashSet<String>,
+}
+
+fn classify_remote_files(
     probe: &RemoteProbe,
-    host: &str,
-    mirror_dir: &Path,
-    rebuild_host: bool,
-) -> Result<RemoteSyncReport> {
-    let mut warnings = Vec::new();
-    let mut regular_files: Vec<String> = Vec::new();
-    let mut sqlite_files: Vec<(String, String)> = Vec::new(); // (provider_id, rel_path)
-    let mut sqlite_wal_files: Vec<(String, String)> = Vec::new(); // (provider_id, rel_path)
-    let mut active_manifest: HashSet<String> = HashSet::new();
+    ssh_target: &str,
+    warnings: &mut Vec<String>,
+) -> ClassifiedRemoteFiles {
+    let mut regular_files = Vec::new();
+    let mut sqlite_files = Vec::new();
+    let mut sqlite_wal_files = Vec::new();
+    let mut active_manifest = HashSet::new();
 
     for err_prov in &probe.errored_providers {
         warnings.push(format!(
@@ -210,35 +214,208 @@ fn sync_remote_transcripts(
     // M11: Detect case-only path collisions (e.g. Linux `App/` vs `app/` on
     // case-insensitive macOS APFS) and skip pruning affected providers so
     // neither file deletes the other.
-    let mut case_colliding_providers: HashSet<String> = HashSet::new();
-    {
-        let mut seen_folded: HashMap<String, String> = HashMap::new();
-        for (prov_id, files) in &probe.files_by_provider {
-            for rel in files {
-                let folded = rel.to_ascii_lowercase();
-                if let Some(prev) = seen_folded.insert(folded, rel.clone())
-                    && prev != *rel
-                {
-                    case_colliding_providers.insert(prov_id.clone());
+    let mut case_colliding_providers = HashSet::new();
+    let mut seen_folded: HashMap<String, String> = HashMap::new();
+    for (prov_id, files) in &probe.files_by_provider {
+        for rel in files {
+            let folded = rel.to_ascii_lowercase();
+            if let Some(prev) = seen_folded.insert(folded, rel.clone())
+                && prev != *rel
+            {
+                case_colliding_providers.insert(prov_id.clone());
+            }
+        }
+    }
+    for prov in &case_colliding_providers {
+        warnings.push(format!(
+            "case-only path collision detected in provider {prov:?} from {ssh_target}; skipping mirror pruning for it"
+        ));
+    }
+
+    ClassifiedRemoteFiles {
+        regular_files,
+        sqlite_files,
+        sqlite_wal_files,
+        active_manifest,
+        case_colliding_providers,
+    }
+}
+
+fn transfer_remote_sqlite_files(
+    target: &RemoteTarget,
+    probe: &RemoteProbe,
+    classified: &ClassifiedRemoteFiles,
+    mirror_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> (HashSet<String>, bool) {
+    let mut unhealthy: HashSet<String> = HashSet::new();
+    let mut sqlite_partial = false;
+    if classified.sqlite_files.is_empty() {
+        return (unhealthy, false);
+    }
+
+    let db_paths: Vec<String> = classified
+        .sqlite_files
+        .iter()
+        .map(|(_, p)| p.clone())
+        .collect();
+    if probe.has_sqlite3 {
+        transfer_sqlite_via_backup(
+            target,
+            &probe.home,
+            &classified.sqlite_files,
+            &db_paths,
+            mirror_dir,
+            &mut unhealthy,
+            warnings,
+        );
+    } else {
+        sqlite_partial = transfer_sqlite_raw(
+            target,
+            probe,
+            classified,
+            &db_paths,
+            mirror_dir,
+            &mut unhealthy,
+            warnings,
+        );
+    }
+
+    // M3: Remove any stale local `-wal`/`-shm` sidecars NOT in
+    // `active_manifest` BEFORE running `PRAGMA quick_check` so an old WAL
+    // from a prior sync is never replayed against a newer DB.
+    for (_, rel) in &classified.sqlite_files {
+        let local_db = mirror_dir.join(rel);
+        let wal_rel = format!("{rel}-wal");
+        if !classified.active_manifest.contains(&wal_rel) {
+            let _ = std::fs::remove_file(format!("{}-wal", local_db.display()));
+        }
+        let _ = std::fs::remove_file(format!("{}-shm", local_db.display()));
+    }
+
+    // Verify local mirror integrity for every transferred SQLite DB.
+    for (prov, rel) in &classified.sqlite_files {
+        if unhealthy.contains(prov) {
+            continue;
+        }
+        let local_db = mirror_dir.join(rel);
+        if local_db.is_file() && !sqlite_quick_check_ok(&local_db) {
+            warnings.push(format!(
+                "mirrored SQLite database {rel} failed PRAGMA quick_check; skipping provider {prov:?} this run"
+            ));
+            unhealthy.insert(prov.clone());
+        }
+    }
+    if sqlite_partial {
+        warnings.push(format!(
+            "partial SQLite transfer from {}; skipping soft-deletes this run",
+            target.ssh_target
+        ));
+    }
+    (unhealthy, sqlite_partial)
+}
+
+fn transfer_sqlite_via_backup(
+    target: &RemoteTarget,
+    remote_home: &str,
+    sqlite_files: &[(String, String)],
+    db_paths: &[String],
+    mirror_dir: &Path,
+    unhealthy: &mut HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    match transfer_sqlite_snapshots(target, remote_home, db_paths, mirror_dir) {
+        Ok(failed_paths) => {
+            for failed in failed_paths {
+                for (prov, rel) in sqlite_files {
+                    if *rel == failed {
+                        warnings.push(format!(
+                            "remote sqlite3 .backup failed for {failed}; skipping provider {prov:?} this run"
+                        ));
+                        unhealthy.insert(prov.clone());
+                    }
                 }
             }
         }
-        for prov in &case_colliding_providers {
+        Err(err) => {
             warnings.push(format!(
-                "case-only path collision detected in provider {prov:?} from {}; skipping mirror pruning for it",
+                "SQLite snapshot transfer failed from {}: {err:#}; skipping SQLite providers this run",
                 target.ssh_target
             ));
+            for (prov, _) in sqlite_files {
+                unhealthy.insert(prov.clone());
+            }
         }
     }
+}
+
+fn transfer_sqlite_raw(
+    target: &RemoteTarget,
+    probe: &RemoteProbe,
+    classified: &ClassifiedRemoteFiles,
+    db_paths: &[String],
+    mirror_dir: &Path,
+    unhealthy: &mut HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let mut sqlite_partial = false;
+    // Remote lacks sqlite3 CLI: copy .db files first, THEN -wal files,
+    // and capture `partial` (M4).
+    match transfer_files(target, &probe.home, probe.has_rsync, db_paths, mirror_dir) {
+        Ok(res) if res.partial => sqlite_partial = true,
+        Ok(_) => {}
+        Err(err) => {
+            warnings.push(format!(
+                "SQLite DB transfer failed from {}: {err:#}; skipping SQLite providers this run",
+                target.ssh_target
+            ));
+            for (prov, _) in &classified.sqlite_files {
+                unhealthy.insert(prov.clone());
+            }
+        }
+    }
+    if !classified.sqlite_wal_files.is_empty() {
+        let wal_paths: Vec<String> = classified
+            .sqlite_wal_files
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect();
+        match transfer_files(target, &probe.home, probe.has_rsync, &wal_paths, mirror_dir) {
+            Ok(res) if res.partial => sqlite_partial = true,
+            Ok(_) => {}
+            Err(err) => {
+                warnings.push(format!(
+                    "SQLite WAL transfer failed from {}: {err:#}; skipping SQLite providers this run",
+                    target.ssh_target
+                ));
+                for (prov, _) in &classified.sqlite_wal_files {
+                    unhealthy.insert(prov.clone());
+                }
+            }
+        }
+    }
+    sqlite_partial
+}
+
+fn sync_remote_transcripts(
+    idx: &mut IndexStore,
+    target: &RemoteTarget,
+    probe: &RemoteProbe,
+    host: &str,
+    mirror_dir: &Path,
+    rebuild_host: bool,
+) -> Result<RemoteSyncReport> {
+    let mut warnings = Vec::new();
+    let classified = classify_remote_files(probe, &target.ssh_target, &mut warnings);
 
     // 1. Transfer regular transcript files.
     let mut allow_soft_delete = true;
-    if !regular_files.is_empty() {
+    if !classified.regular_files.is_empty() {
         let transfer = transfer_files(
             target,
             &probe.home,
             probe.has_rsync,
-            &regular_files,
+            &classified.regular_files,
             mirror_dir,
         )?;
         if transfer.partial {
@@ -252,109 +429,10 @@ fn sync_remote_transcripts(
     }
 
     // 2. Transfer SQLite databases safely (H6, M3, M4, M5).
-    let mut unhealthy_sqlite_providers: HashSet<String> = HashSet::new();
-    let mut sqlite_partial = false;
-    if !sqlite_files.is_empty() {
-        let db_paths: Vec<String> = sqlite_files.iter().map(|(_, p)| p.clone()).collect();
-        if probe.has_sqlite3 {
-            match transfer_sqlite_snapshots(target, &probe.home, &db_paths, mirror_dir) {
-                Ok(failed_paths) => {
-                    for failed in failed_paths {
-                        for (prov, rel) in &sqlite_files {
-                            if *rel == failed {
-                                warnings.push(format!(
-                                    "remote sqlite3 .backup failed for {failed}; skipping provider {prov:?} this run"
-                                ));
-                                unhealthy_sqlite_providers.insert(prov.clone());
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    warnings.push(format!(
-                        "SQLite snapshot transfer failed from {}: {err:#}; skipping SQLite providers this run",
-                        target.ssh_target
-                    ));
-                    for (prov, _) in &sqlite_files {
-                        unhealthy_sqlite_providers.insert(prov.clone());
-                    }
-                }
-            }
-        } else {
-            // Remote lacks sqlite3 CLI: copy .db files first, THEN -wal files,
-            // and capture `partial` (M4).
-            match transfer_files(target, &probe.home, probe.has_rsync, &db_paths, mirror_dir) {
-                Ok(res) => {
-                    if res.partial {
-                        sqlite_partial = true;
-                        allow_soft_delete = false;
-                    }
-                }
-                Err(err) => {
-                    warnings.push(format!(
-                        "SQLite DB transfer failed from {}: {err:#}; skipping SQLite providers this run",
-                        target.ssh_target
-                    ));
-                    for (prov, _) in &sqlite_files {
-                        unhealthy_sqlite_providers.insert(prov.clone());
-                    }
-                }
-            }
-            if !sqlite_wal_files.is_empty() {
-                let wal_paths: Vec<String> =
-                    sqlite_wal_files.iter().map(|(_, p)| p.clone()).collect();
-                match transfer_files(target, &probe.home, probe.has_rsync, &wal_paths, mirror_dir) {
-                    Ok(res) => {
-                        if res.partial {
-                            sqlite_partial = true;
-                            allow_soft_delete = false;
-                        }
-                    }
-                    Err(err) => {
-                        warnings.push(format!(
-                            "SQLite WAL transfer failed from {}: {err:#}; skipping SQLite providers this run",
-                            target.ssh_target
-                        ));
-                        for (prov, _) in &sqlite_wal_files {
-                            unhealthy_sqlite_providers.insert(prov.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        // M3: Remove any stale local `-wal`/`-shm` sidecars NOT in
-        // `active_manifest` BEFORE running `PRAGMA quick_check` so an old WAL
-        // from a prior sync is never replayed against a newer DB.
-        for (_, rel) in &sqlite_files {
-            let local_db = mirror_dir.join(rel);
-            let wal_rel = format!("{rel}-wal");
-            if !active_manifest.contains(&wal_rel) {
-                let _ = std::fs::remove_file(format!("{}-wal", local_db.display()));
-            }
-            let _ = std::fs::remove_file(format!("{}-shm", local_db.display()));
-        }
-
-        // Verify local mirror integrity for every transferred SQLite DB.
-        for (prov, rel) in &sqlite_files {
-            if unhealthy_sqlite_providers.contains(prov) {
-                continue;
-            }
-            let local_db = mirror_dir.join(rel);
-            if local_db.is_file() && !sqlite_quick_check_ok(&local_db) {
-                warnings.push(format!(
-                    "mirrored SQLite database {} failed PRAGMA quick_check; skipping provider {prov:?} this run",
-                    rel
-                ));
-                unhealthy_sqlite_providers.insert(prov.clone());
-            }
-        }
-        if sqlite_partial {
-            warnings.push(format!(
-                "partial SQLite transfer from {}; skipping soft-deletes this run",
-                target.ssh_target
-            ));
-        }
+    let (unhealthy_sqlite_providers, sqlite_partial) =
+        transfer_remote_sqlite_files(target, probe, &classified, mirror_dir, &mut warnings);
+    if sqlite_partial {
+        allow_soft_delete = false;
     }
 
     // Post-transfer security invariant: strip any symlink that might somehow exist
@@ -365,13 +443,13 @@ fn sync_remote_transcripts(
     //    deleted remote sessions cleanly transition to retained (`present_on_disk=0`).
     let mut skip_prune: HashSet<String> = unhealthy_sqlite_providers.clone();
     skip_prune.extend(probe.errored_providers.iter().cloned());
-    skip_prune.extend(case_colliding_providers.iter().cloned());
+    skip_prune.extend(classified.case_colliding_providers.iter().cloned());
     if allow_soft_delete {
         let managed_roots = managed_relative_roots(probe.os, &target.providers, &target.extra_dirs);
         prune_stale_mirror_files(
             mirror_dir,
             &managed_roots,
-            &active_manifest,
+            &classified.active_manifest,
             &skip_prune,
             probe.os,
         )?;
@@ -565,23 +643,4 @@ fn sync_remote_index(
         mirror_dir: None,
         warnings,
     })
-}
-
-pub(super) fn build_ssh_command(target: &RemoteTarget) -> Command {
-    let mut cmd = Command::new("ssh");
-    cmd.args(SSH_BASE_OPTIONS);
-    cmd.args(&target.ssh_options);
-    cmd
-}
-
-/// Build the `-e` shell command string passed to `rsync`. All elements are
-/// strictly validated (no whitespace/quotes/shell metacharacters) so rsync's
-/// word-splitting is safe and unambiguous.
-pub(super) fn build_rsync_ssh_rsh(target: &RemoteTarget) -> String {
-    let mut parts: Vec<&str> = vec!["ssh"];
-    parts.extend(SSH_BASE_OPTIONS.iter().copied());
-    for opt in &target.ssh_options {
-        parts.push(opt.as_str());
-    }
-    parts.join(" ")
 }

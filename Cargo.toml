@@ -32,6 +32,10 @@ tempfile = "3"
 terminal_size = "0.4"
 zstd = { version = "0.13", default-features = false }
 
+[workspace.lints.clippy]
+too_many_lines = "deny"
+cognitive_complexity = "deny"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

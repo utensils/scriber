@@ -84,14 +84,8 @@ impl SmartTable {
         }
     }
 
-    fn compute_layout(&self, max_width: usize) -> (Vec<usize>, Vec<usize>) {
-        let max_width = max_width.max(40);
-        let unlimited = max_width >= 10_000;
-        let mut active: Vec<usize> = (0..self.cols.len()).collect();
-        let mut dropped: Vec<usize> = Vec::new();
-
-        // Compute natural widths for all columns.
-        let natural: Vec<usize> = (0..self.cols.len())
+    fn natural_column_widths(&self, unlimited: bool) -> Vec<usize> {
+        (0..self.cols.len())
             .map(|c| {
                 let mut w = char_width(self.cols[c].header);
                 for row in &self.rows {
@@ -107,67 +101,177 @@ impl SmartTable {
                 }
                 w
             })
-            .collect();
+            .collect()
+    }
 
-        // Helper to test whether a candidate `active` set fits within `max_width`
-        // (shrinking flexible columns down to their minimums if needed).
-        let fit_active = |cols_idx: &[usize]| -> Option<Vec<usize>> {
-            let mut widths: Vec<usize> = cols_idx.iter().map(|&c| natural[c]).collect();
-            let gaps = self.gap * cols_idx.len().saturating_sub(1);
-            let total: usize = widths.iter().sum::<usize>() + gaps;
-            if total <= max_width {
-                return Some(widths);
-            }
-            let mins: Vec<usize> = cols_idx.iter().map(|&c| self.cols[c].min_width()).collect();
-            let min_total: usize = cols_idx
+    /// Test whether a candidate `cols_idx` set fits within `max_width`
+    /// (shrinking flexible columns down to their minimums if needed).
+    fn fit_columns(
+        &self,
+        cols_idx: &[usize],
+        natural: &[usize],
+        max_width: usize,
+    ) -> Option<Vec<usize>> {
+        let mut widths: Vec<usize> = cols_idx.iter().map(|&c| natural[c]).collect();
+        let gaps = self.gap * cols_idx.len().saturating_sub(1);
+        let total: usize = widths.iter().sum::<usize>() + gaps;
+        if total <= max_width {
+            return Some(widths);
+        }
+        let mins: Vec<usize> = cols_idx.iter().map(|&c| self.cols[c].min_width()).collect();
+        let min_total: usize = cols_idx
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                if self.cols[c].is_flex() {
+                    mins[i].min(widths[i])
+                } else {
+                    widths[i]
+                }
+            })
+            .sum::<usize>()
+            + gaps;
+        if min_total > max_width {
+            return None;
+        }
+        let mut excess = total - max_width;
+        while excess > 0 {
+            // Shrink secondary `List` columns (Models, Providers) before
+            // shrinking primary `Project` names so repo names stay readable.
+            let best = cols_idx
                 .iter()
                 .enumerate()
-                .map(|(i, &c)| {
-                    if self.cols[c].is_flex() {
-                        mins[i].min(widths[i])
-                    } else {
-                        widths[i]
-                    }
+                .filter(|&(i, &c)| {
+                    matches!(self.cols[c].flex, FlexKind::List { .. }) && widths[i] > mins[i]
                 })
-                .sum::<usize>()
-                + gaps;
-            if min_total <= max_width {
-                let mut excess = total - max_width;
-                while excess > 0 {
-                    // Shrink secondary `List` columns (Models, Providers) before
-                    // shrinking primary `Project` names so repo names stay readable.
-                    let best = cols_idx
+                .max_by_key(|&(i, _)| widths[i] - mins[i])
+                .or_else(|| {
+                    cols_idx
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, &c)| self.cols[c].is_flex() && widths[i] > mins[i])
+                        .max_by_key(|&(i, _)| widths[i] - mins[i])
+                })
+                .map(|(i, _)| i);
+            match best {
+                Some(idx) => {
+                    widths[idx] -= 1;
+                    excess -= 1;
+                }
+                None => break,
+            }
+        }
+        Some(widths)
+    }
+
+    fn shrink_priority_zero(
+        &self,
+        active: &[usize],
+        natural: &[usize],
+        max_width: usize,
+    ) -> Vec<usize> {
+        let mut widths: Vec<usize> = active.iter().map(|&c| natural[c]).collect();
+        let gaps = self.gap * active.len().saturating_sub(1);
+        let total: usize = widths.iter().sum::<usize>() + gaps;
+        let mut excess = total.saturating_sub(max_width);
+        while excess > 0 {
+            let best = active
+                .iter()
+                .enumerate()
+                .filter(|&(i, &c)| {
+                    self.cols[c].is_flex() && widths[i] > char_width(self.cols[c].header).max(6)
+                })
+                .max_by_key(|&(i, _)| widths[i])
+                .map(|(i, _)| i);
+            match best {
+                Some(idx) => {
+                    widths[idx] -= 1;
+                    excess -= 1;
+                }
+                None => break,
+            }
+        }
+        widths
+    }
+
+    /// Reclaim unused padding in `List` columns (since discrete item fitting
+    /// often uses fewer columns than its allocated slot) and donate the spare
+    /// columns to truncated flexible columns (preferring `Project` first).
+    fn reclaim_list_spare_width(
+        &self,
+        active: &[usize],
+        widths: &mut [usize],
+        natural: &[usize],
+        max_width: usize,
+    ) {
+        let mut spare = 0usize;
+        for (i, &c) in active.iter().enumerate() {
+            if !matches!(self.cols[c].flex, FlexKind::List { .. }) {
+                continue;
+            }
+            let mut actual = char_width(self.cols[c].header);
+            for row in &self.rows {
+                if let TableRow::Cells(cells) = row {
+                    if let Some(ref list) = cells[c].list_items {
+                        let (_, w) = render_list_fit(list, widths[i], false);
+                        actual = actual.max(w);
+                    } else {
+                        actual = actual.max(cells[c].natural_width(false).min(widths[i]));
+                    }
+                }
+            }
+            if let Some(ref tot) = self.total_row {
+                actual = actual.max(tot[c].natural_width(false).min(widths[i]));
+            }
+            if actual < widths[i] {
+                spare += widths[i] - actual;
+                widths[i] = actual;
+            }
+        }
+        let used: usize = widths.iter().sum::<usize>() + self.gap * active.len().saturating_sub(1);
+        if used < max_width {
+            spare = max_width - used;
+        }
+        while spare > 0 {
+            let target = active
+                .iter()
+                .enumerate()
+                .filter(|&(i, &c)| {
+                    matches!(self.cols[c].flex, FlexKind::Project { .. }) && widths[i] < natural[c]
+                })
+                .max_by_key(|&(i, &c)| natural[c] - widths[i])
+                .or_else(|| {
+                    active
                         .iter()
                         .enumerate()
                         .filter(|&(i, &c)| {
-                            matches!(self.cols[c].flex, FlexKind::List { .. })
-                                && widths[i] > mins[i]
+                            self.cols[c].is_flex()
+                                && !matches!(self.cols[c].flex, FlexKind::List { .. })
+                                && widths[i] < natural[c]
                         })
-                        .max_by_key(|&(i, _)| widths[i] - mins[i])
-                        .or_else(|| {
-                            cols_idx
-                                .iter()
-                                .enumerate()
-                                .filter(|&(i, &c)| self.cols[c].is_flex() && widths[i] > mins[i])
-                                .max_by_key(|&(i, _)| widths[i] - mins[i])
-                        })
-                        .map(|(i, _)| i);
-                    match best {
-                        Some(idx) => {
-                            widths[idx] -= 1;
-                            excess -= 1;
-                        }
-                        None => break,
-                    }
+                        .max_by_key(|&(i, &c)| natural[c] - widths[i])
+                })
+                .map(|(i, _)| i);
+            match target {
+                Some(idx) => {
+                    widths[idx] += 1;
+                    spare -= 1;
                 }
-                return Some(widths);
+                None => break,
             }
-            None
-        };
+        }
+    }
+
+    fn compute_layout(&self, max_width: usize) -> (Vec<usize>, Vec<usize>) {
+        let max_width = max_width.max(40);
+        let unlimited = max_width >= 10_000;
+        let mut active: Vec<usize> = (0..self.cols.len()).collect();
+        let mut dropped: Vec<usize> = Vec::new();
+        let natural = self.natural_column_widths(unlimited);
 
         // Determine visible columns + final widths fitting within `max_width`.
         let mut widths = loop {
-            if let Some(w) = fit_active(&active) {
+            if let Some(w) = self.fit_columns(&active, &natural, max_width) {
                 break w;
             }
 
@@ -185,28 +289,7 @@ impl SmartTable {
             }
 
             // Phase 3: only priority-0 columns remain and terminal is very tight.
-            let mut widths: Vec<usize> = active.iter().map(|&c| natural[c]).collect();
-            let gaps = self.gap * active.len().saturating_sub(1);
-            let total: usize = widths.iter().sum::<usize>() + gaps;
-            let mut excess = total.saturating_sub(max_width);
-            while excess > 0 {
-                let best = active
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, &c)| {
-                        self.cols[c].is_flex() && widths[i] > char_width(self.cols[c].header).max(6)
-                    })
-                    .max_by_key(|&(i, _)| widths[i])
-                    .map(|(i, _)| i);
-                match best {
-                    Some(idx) => {
-                        widths[idx] -= 1;
-                        excess -= 1;
-                    }
-                    None => break,
-                }
-            }
-            break widths;
+            break self.shrink_priority_zero(&active, &natural, max_width);
         };
 
         // Re-admission pass: if dropping a wider column freed space, restore
@@ -220,75 +303,15 @@ impl SmartTable {
                     .position(|&x| x > c)
                     .unwrap_or(candidate.len());
                 candidate.insert(insert_pos, c);
-                if let Some(new_w) = fit_active(&candidate) {
+                if let Some(new_w) = self.fit_columns(&candidate, &natural, max_width) {
                     active = candidate;
                     widths = new_w;
                 }
             }
         }
 
-        // Reclaim unused padding in `List` columns (since discrete item fitting
-        // often uses fewer columns than its allocated slot) and donate the spare
-        // columns to truncated flexible columns (preferring `Project` first).
         if !unlimited {
-            let mut spare = 0usize;
-            for (i, &c) in active.iter().enumerate() {
-                if !matches!(self.cols[c].flex, FlexKind::List { .. }) {
-                    continue;
-                }
-                let mut actual = char_width(self.cols[c].header);
-                for row in &self.rows {
-                    if let TableRow::Cells(cells) = row {
-                        if let Some(ref list) = cells[c].list_items {
-                            let (_, w) = render_list_fit(list, widths[i], false);
-                            actual = actual.max(w);
-                        } else {
-                            actual = actual.max(cells[c].natural_width(false).min(widths[i]));
-                        }
-                    }
-                }
-                if let Some(ref tot) = self.total_row {
-                    actual = actual.max(tot[c].natural_width(false).min(widths[i]));
-                }
-                if actual < widths[i] {
-                    spare += widths[i] - actual;
-                    widths[i] = actual;
-                }
-            }
-            let used: usize =
-                widths.iter().sum::<usize>() + self.gap * active.len().saturating_sub(1);
-            if used < max_width {
-                spare = max_width - used;
-            }
-            while spare > 0 {
-                let target = active
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, &c)| {
-                        matches!(self.cols[c].flex, FlexKind::Project { .. })
-                            && widths[i] < natural[c]
-                    })
-                    .max_by_key(|&(i, &c)| natural[c] - widths[i])
-                    .or_else(|| {
-                        active
-                            .iter()
-                            .enumerate()
-                            .filter(|&(i, &c)| {
-                                self.cols[c].is_flex()
-                                    && !matches!(self.cols[c].flex, FlexKind::List { .. })
-                                    && widths[i] < natural[c]
-                            })
-                            .max_by_key(|&(i, &c)| natural[c] - widths[i])
-                    })
-                    .map(|(i, _)| i);
-                match target {
-                    Some(idx) => {
-                        widths[idx] += 1;
-                        spare -= 1;
-                    }
-                    None => break,
-                }
-            }
+            self.reclaim_list_spare_width(&active, &mut widths, &natural, max_width);
         }
         (active, widths)
     }

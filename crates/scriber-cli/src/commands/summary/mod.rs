@@ -178,6 +178,19 @@ pub(super) fn render_summary(
     }
 
     let width = ui::term_width();
+    render_overview_and_tokens(data, plan, width);
+
+    let show_bars = !ui::is_piped();
+    render_top_projects_section(data, show_bars);
+    render_model_distribution_section(data, show_bars);
+    render_tools_and_stops_sections(data, show_bars, width, canonical);
+
+    if let Some(r) = &data.most_recent {
+        render_most_recent_section(r, width);
+    }
+}
+
+fn render_overview_and_tokens(data: &SummaryRenderData, plan: Plan, width: usize) {
     let overview_block = build_overview_block(data, plan);
     let tokens_block = build_tokens_block(data);
 
@@ -204,150 +217,174 @@ pub(super) fn render_summary(
     if let Some(act) = build_activity_line(data) {
         println!("  {} {}", ui::note("Activity:"), ui::note(&act));
     }
+}
 
-    let show_bars = !ui::is_piped();
-
-    if !data.top_projects.is_empty() {
-        ui::print_section_header("Top Projects", false);
-        let max_c = data.top_projects.iter().map(|(_, c)| *c).max().unwrap_or(1) as f64;
-        let denom = data.total_sessions.max(1) as f64;
-        let mut cols = vec![
-            Col::flex_project("Project", 18),
-            Col::fixed_right("Sessions"),
-            Col::fixed_right("Sess %").priority(1),
-        ];
-        if show_bars {
-            cols.push(Col::fixed("").priority(2));
-        }
-        let mut table = SmartTable::new(cols);
-        for (proj, count) in &data.top_projects {
-            let pct = *count as f64 / denom * 100.0;
-            let mut cells = vec![
-                SmartCell::project(proj),
-                SmartCell::count(*count),
-                SmartCell::dim(format!("{pct:.1}%")),
-            ];
-            if show_bars {
-                cells.push(SmartCell::pre_styled(
-                    ui::proportion_bar(*count as f64, max_c, 12),
-                    12,
-                ));
-            }
-            table.add_row(cells);
-        }
-        println!("{table}");
+fn render_top_projects_section(data: &SummaryRenderData, show_bars: bool) {
+    if data.top_projects.is_empty() {
+        return;
     }
-
-    if !data.model_distribution.is_empty() {
-        ui::print_section_header("Model Distribution", false);
-        let max_cost = data
-            .model_distribution
-            .iter()
-            .map(|(_, _, c)| *c)
-            .fold(0.0f64, f64::max);
-        let denom_cost = data.total_cost.max(1e-9);
-        let mut cols = vec![
-            Col::flex_end("Model", 12).max_width(22),
-            Col::fixed_right("Sessions"),
-            Col::fixed_right("Cost"),
-            Col::fixed_right("Cost %").priority(1),
-        ];
-        if show_bars {
-            cols.push(Col::fixed("").priority(2));
-        }
-        let mut table = SmartTable::new(cols);
-        for (model, sessions, c) in &data.model_distribution {
-            let pct = *c / denom_cost * 100.0;
-            let mut cells = vec![
-                SmartCell::model(model),
-                SmartCell::count(*sessions),
-                SmartCell::cost(*c),
-                SmartCell::dim(format!("{pct:.1}%")),
-            ];
-            if show_bars {
-                cells.push(SmartCell::pre_styled(
-                    ui::proportion_bar(*c, max_cost, 12),
-                    12,
-                ));
-            }
-            table.add_row(cells);
-        }
-        println!("{table}");
+    ui::print_section_header("Top Projects", false);
+    let max_c = data.top_projects.iter().map(|(_, c)| *c).max().unwrap_or(1) as f64;
+    let denom = data.total_sessions.max(1) as f64;
+    let mut cols = vec![
+        Col::flex_project("Project", 18),
+        Col::fixed_right("Sessions"),
+        Col::fixed_right("Sess %").priority(1),
+    ];
+    if show_bars {
+        cols.push(Col::fixed("").priority(2));
     }
-
-    let tools_block = if !data.top_tools.is_empty() {
-        let max_c = data.top_tools.iter().map(|(_, c)| *c).max().unwrap_or(1) as f64;
-        let mut cols = vec![
-            Col::flex_end("Tool", 12).max_width(24),
-            Col::fixed_right("Calls"),
+    let mut table = SmartTable::new(cols);
+    for (proj, count) in &data.top_projects {
+        let pct = *count as f64 / denom * 100.0;
+        let mut cells = vec![
+            SmartCell::project(proj),
+            SmartCell::count(*count),
+            SmartCell::dim(format!("{pct:.1}%")),
         ];
         if show_bars {
-            cols.push(Col::fixed("").priority(1));
+            cells.push(SmartCell::pre_styled(
+                ui::proportion_bar(*count as f64, max_c, 12),
+                12,
+            ));
         }
-        let mut table = SmartTable::new(cols);
-        for (tool, count) in &data.top_tools {
-            let mut cells = vec![SmartCell::tool(tool), SmartCell::count(*count)];
-            if show_bars {
-                cells.push(SmartCell::pre_styled(
-                    ui::proportion_bar(*count as f64, max_c, 10),
-                    10,
-                ));
-            }
-            table.add_row(cells);
-        }
-        Some(format!(
-            "{}\n{}",
-            ui::section_title("Top Tools"),
-            table.render_width(if ui::is_piped() {
-                usize::MAX
-            } else {
-                width.min(44)
-            })
-        ))
-    } else {
-        None
-    };
+        table.add_row(cells);
+    }
+    println!("{table}");
+}
 
-    let stops_block = if !data.top_stop_reasons.is_empty() {
-        let max_c = data
-            .top_stop_reasons
-            .iter()
-            .map(|(_, c)| *c)
-            .max()
-            .unwrap_or(1) as f64;
-        let mut cols = vec![
-            Col::flex_end("Reason", 12).max_width(22),
-            Col::fixed_right("Count"),
+fn render_model_distribution_section(data: &SummaryRenderData, show_bars: bool) {
+    if data.model_distribution.is_empty() {
+        return;
+    }
+    ui::print_section_header("Model Distribution", false);
+    let max_cost = data
+        .model_distribution
+        .iter()
+        .map(|(_, _, c)| *c)
+        .fold(0.0f64, f64::max);
+    let denom_cost = data.total_cost.max(1e-9);
+    let mut cols = vec![
+        Col::flex_end("Model", 12).max_width(22),
+        Col::fixed_right("Sessions"),
+        Col::fixed_right("Cost"),
+        Col::fixed_right("Cost %").priority(1),
+    ];
+    if show_bars {
+        cols.push(Col::fixed("").priority(2));
+    }
+    let mut table = SmartTable::new(cols);
+    for (model, sessions, c) in &data.model_distribution {
+        let pct = *c / denom_cost * 100.0;
+        let mut cells = vec![
+            SmartCell::model(model),
+            SmartCell::count(*sessions),
+            SmartCell::cost(*c),
+            SmartCell::dim(format!("{pct:.1}%")),
         ];
         if show_bars {
-            cols.push(Col::fixed("").priority(1));
+            cells.push(SmartCell::pre_styled(
+                ui::proportion_bar(*c, max_cost, 12),
+                12,
+            ));
         }
-        let mut table = SmartTable::new(cols);
-        for (reason, count) in &data.top_stop_reasons {
-            let mut cells = vec![
-                SmartCell::styled(reason.clone(), ui::Style::Role),
-                SmartCell::count(*count),
-            ];
-            if show_bars {
-                cells.push(SmartCell::pre_styled(
-                    ui::proportion_bar(*count as f64, max_c, 10),
-                    10,
-                ));
-            }
-            table.add_row(cells);
+        table.add_row(cells);
+    }
+    println!("{table}");
+}
+
+fn build_top_tools_block(
+    data: &SummaryRenderData,
+    show_bars: bool,
+    width: usize,
+) -> Option<String> {
+    if data.top_tools.is_empty() {
+        return None;
+    }
+    let max_c = data.top_tools.iter().map(|(_, c)| *c).max().unwrap_or(1) as f64;
+    let mut cols = vec![
+        Col::flex_end("Tool", 12).max_width(24),
+        Col::fixed_right("Calls"),
+    ];
+    if show_bars {
+        cols.push(Col::fixed("").priority(1));
+    }
+    let mut table = SmartTable::new(cols);
+    for (tool, count) in &data.top_tools {
+        let mut cells = vec![SmartCell::tool(tool), SmartCell::count(*count)];
+        if show_bars {
+            cells.push(SmartCell::pre_styled(
+                ui::proportion_bar(*count as f64, max_c, 10),
+                10,
+            ));
         }
-        Some(format!(
-            "{}\n{}",
-            ui::section_title("Top Stop Reasons"),
-            table.render_width(if ui::is_piped() {
-                usize::MAX
-            } else {
-                width.min(44)
-            })
-        ))
-    } else {
-        None
-    };
+        table.add_row(cells);
+    }
+    Some(format!(
+        "{}\n{}",
+        ui::section_title("Top Tools"),
+        table.render_width(if ui::is_piped() {
+            usize::MAX
+        } else {
+            width.min(44)
+        })
+    ))
+}
+
+fn build_stop_reasons_block(
+    data: &SummaryRenderData,
+    show_bars: bool,
+    width: usize,
+) -> Option<String> {
+    if data.top_stop_reasons.is_empty() {
+        return None;
+    }
+    let max_c = data
+        .top_stop_reasons
+        .iter()
+        .map(|(_, c)| *c)
+        .max()
+        .unwrap_or(1) as f64;
+    let mut cols = vec![
+        Col::flex_end("Reason", 12).max_width(22),
+        Col::fixed_right("Count"),
+    ];
+    if show_bars {
+        cols.push(Col::fixed("").priority(1));
+    }
+    let mut table = SmartTable::new(cols);
+    for (reason, count) in &data.top_stop_reasons {
+        let mut cells = vec![
+            SmartCell::styled(reason.clone(), ui::Style::Role),
+            SmartCell::count(*count),
+        ];
+        if show_bars {
+            cells.push(SmartCell::pre_styled(
+                ui::proportion_bar(*count as f64, max_c, 10),
+                10,
+            ));
+        }
+        table.add_row(cells);
+    }
+    Some(format!(
+        "{}\n{}",
+        ui::section_title("Top Stop Reasons"),
+        table.render_width(if ui::is_piped() {
+            usize::MAX
+        } else {
+            width.min(44)
+        })
+    ))
+}
+
+fn render_tools_and_stops_sections(
+    data: &SummaryRenderData,
+    show_bars: bool,
+    width: usize,
+    canonical: bool,
+) {
+    let tools_block = build_top_tools_block(data, show_bars, width);
+    let stops_block = build_stop_reasons_block(data, show_bars, width);
 
     match (tools_block, stops_block) {
         (Some(tb), Some(sb)) => {
@@ -376,37 +413,37 @@ pub(super) fn render_summary(
         (None, Some(sb)) => println!("\n{sb}"),
         (None, None) => {}
     }
+}
 
-    if let Some(r) = &data.most_recent {
-        let model = r
-            .model
-            .as_deref()
-            .map(ui::fmt_model_short)
-            .unwrap_or_else(|| "-".to_string());
-        let when = r
-            .timestamp_ms
-            .map(|ms| ui::fmt_timestamp_compact(ms, width))
-            .unwrap_or_else(|| "-".to_string());
-        let line = format!(
-            "{}  {}  {}  {}  {}  {}",
-            ui::section_title("Most Recent:"),
-            ui::project(&r.project),
-            ui::session_id(&r.session_id),
-            ui::model_name(&model),
-            ui::note(&format!("{} msgs", ui::fmt_count(r.message_count))),
-            ui::note(&when),
-        );
-        println!();
-        if ui::visible_width(&line) <= width {
-            println!("{line}");
-        } else {
-            ui::print_section_header("Most Recent Session", true);
-            ui::print_kv("Project:", 12, &ui::project(&r.project));
-            ui::print_kv("Started:", 12, &ui::note(&when));
-            ui::print_kv("Session:", 12, &ui::session_id(&r.session_id));
-            ui::print_kv("Model:", 12, &ui::model_name(&model));
-            ui::print_kv("Messages:", 12, &ui::fmt_count(r.message_count));
-        }
+fn render_most_recent_section(r: &MostRecentRender, width: usize) {
+    let model = r
+        .model
+        .as_deref()
+        .map(ui::fmt_model_short)
+        .unwrap_or_else(|| "-".to_string());
+    let when = r
+        .timestamp_ms
+        .map(|ms| ui::fmt_timestamp_compact(ms, width))
+        .unwrap_or_else(|| "-".to_string());
+    let line = format!(
+        "{}  {}  {}  {}  {}  {}",
+        ui::section_title("Most Recent:"),
+        ui::project(&r.project),
+        ui::session_id(&r.session_id),
+        ui::model_name(&model),
+        ui::note(&format!("{} msgs", ui::fmt_count(r.message_count))),
+        ui::note(&when),
+    );
+    println!();
+    if ui::visible_width(&line) <= width {
+        println!("{line}");
+    } else {
+        ui::print_section_header("Most Recent Session", true);
+        ui::print_kv("Project:", 12, &ui::project(&r.project));
+        ui::print_kv("Started:", 12, &ui::note(&when));
+        ui::print_kv("Session:", 12, &ui::session_id(&r.session_id));
+        ui::print_kv("Model:", 12, &ui::model_name(&model));
+        ui::print_kv("Messages:", 12, &ui::fmt_count(r.message_count));
     }
 }
 

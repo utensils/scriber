@@ -1,19 +1,9 @@
-#![allow(unused_imports)]
 //! End-to-end tests: invoke the compiled `scriber` binary as a subprocess
 //! against a fixture `$HOME` so every `commands::*::run` path is exercised.
 //!
 //! `cargo llvm-cov` instruments subprocesses, so these contribute to coverage
 //! on the command modules. Tests deliberately set `HOME`, `NO_COLOR`, and
 //! `SCRIBER_NO_INDEX_DEFAULT` to keep output stable and avoid drawing spinners.
-
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
-use rusqlite::Connection;
-use serde_json::Value;
-use tempfile::TempDir;
 
 use super::common::*;
 

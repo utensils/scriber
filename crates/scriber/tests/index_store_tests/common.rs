@@ -1,4 +1,3 @@
-#![allow(dead_code, unused_imports)]
 //! Integration tests for `IndexStore` query methods.
 //!
 //! Each test builds a tiny project tree in a TempDir, syncs the index, then
@@ -9,10 +8,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{Datelike, Duration, Local};
-use rusqlite::{Connection, params};
 use scriber::filter::ResolvedFilter;
-use scriber::index::{IndexStore, SearchFtsOptions};
+use scriber::index::IndexStore;
 use scriber::providers::{
     ClaudeProvider, CodexProvider, CopilotProvider, CopilotVscodeProvider, OpenClawProvider,
     PiProvider, Provider,

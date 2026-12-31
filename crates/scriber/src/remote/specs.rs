@@ -2,8 +2,25 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
-use super::config::RemoteOs;
 use crate::filter::ProviderKind;
+
+/// Remote operating system detected by the SSH probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteOs {
+    Linux,
+    MacOs,
+    Other,
+}
+
+impl RemoteOs {
+    pub(super) fn from_uname(raw: &str) -> Self {
+        match raw.trim() {
+            "Linux" => Self::Linux,
+            "Darwin" => Self::MacOs,
+            _ => Self::Other,
+        }
+    }
+}
 
 /// Descriptor for discovering one provider's transcript files on a remote host.
 #[derive(Debug, Clone)]

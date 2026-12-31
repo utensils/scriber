@@ -6,8 +6,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::specs::{
-    derive_host_label_from_ssh_target, normalize_remote_host_label, validate_remote_binary_path,
-    validate_remote_rel_path, validate_ssh_options, validate_ssh_target,
+    RemoteOs, derive_host_label_from_ssh_target, normalize_remote_host_label,
+    validate_remote_binary_path, validate_remote_rel_path, validate_ssh_options,
+    validate_ssh_target,
 };
 use crate::filter::ProviderKind;
 use crate::index::MergeReport;
@@ -311,24 +312,6 @@ pub struct RemoteSyncOutcome {
 pub struct SyncAllReport {
     pub local_updated_sessions: usize,
     pub remotes: Vec<RemoteSyncOutcome>,
-}
-
-/// Remote operating system detected by the SSH probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemoteOs {
-    Linux,
-    MacOs,
-    Other,
-}
-
-impl RemoteOs {
-    pub(super) fn from_uname(raw: &str) -> Self {
-        match raw.trim() {
-            "Linux" => Self::Linux,
-            "Darwin" => Self::MacOs,
-            _ => Self::Other,
-        }
-    }
 }
 
 /// Parsed result of the single-RTT SSH probe.

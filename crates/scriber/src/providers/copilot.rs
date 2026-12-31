@@ -104,139 +104,156 @@ fn parse_ts(ts: &str) -> Option<DateTime<Utc>> {
         .ok()
 }
 
-fn parse_copilot_session(path: &Path) -> Result<ProviderRecord> {
-    let mut entry = ProviderRecord::default();
-    let mut cwd: Option<String> = None;
-    let mut copilot_version: Option<String> = None;
-    let mut repository: Option<String> = None;
-    let mut branch: Option<String> = None;
-    let mut current_model: Option<String> = None;
+#[derive(Default)]
+struct CopilotEventState {
+    cwd: Option<String>,
+    copilot_version: Option<String>,
+    repository: Option<String>,
+    branch: Option<String>,
+    current_model: Option<String>,
     // Shutdown metrics are cumulative, so only the last event counts (a
     // resumed session appends a fresh shutdown to the same log).
-    let mut shutdown: Option<Value> = None;
-    let mut turn_starts: HashMap<String, i64> = HashMap::new();
-    let mut pr_links_seen = BTreeSet::new();
+    shutdown: Option<Value>,
+    turn_starts: HashMap<String, i64>,
+    pr_links_seen: BTreeSet<String>,
+}
+
+fn parse_copilot_session(path: &Path) -> Result<ProviderRecord> {
+    let mut entry = ProviderRecord::default();
+    let mut state = CopilotEventState::default();
 
     stream_records(path, |record| {
-        let timestamp = record["timestamp"].as_str();
-        let parsed_ts = timestamp.and_then(parse_ts);
-        let timestamp_ms = parsed_ts.map(|dt| dt.timestamp_millis());
-        if let Some(ts) = parsed_ts {
-            if entry.first_timestamp.is_none_or(|p| ts < p) {
-                entry.first_timestamp = Some(ts);
-            }
-            if entry.last_timestamp.is_none_or(|p| ts > p) {
-                entry.last_timestamp = Some(ts);
-            }
-        }
-        let data = &record["data"];
-
-        match record["type"].as_str() {
-            Some("session.start") => {
-                if let Some(id) = data["sessionId"].as_str() {
-                    entry.session_id = Some(id.to_string());
-                }
-                set_if_present(&mut cwd, data["context"]["cwd"].as_str());
-                set_if_present(&mut copilot_version, data["copilotVersion"].as_str());
-                set_if_present(&mut repository, data["context"]["repository"].as_str());
-                set_if_present(&mut branch, data["context"]["branch"].as_str());
-                set_if_present(&mut current_model, data["selectedModel"].as_str());
-            }
-            Some("session.model_change") => {
-                set_if_present(&mut current_model, data["newModel"].as_str());
-            }
-            Some("user.message") => {
-                entry.message_count += 1;
-                // `content` is what the user typed; `transformedContent` has
-                // injected reminders/context and would pollute search.
-                if let Some(text) = data["content"].as_str()
-                    && !text.is_empty()
-                {
-                    entry.messages.push(MessageForFts {
-                        msg_type: "user".to_string(),
-                        content: text.to_string(),
-                        timestamp_ms,
-                    });
-                }
-            }
-            Some("assistant.message") => {
-                entry.message_count += 1;
-                set_if_present(&mut current_model, data["model"].as_str());
-                if let Some(text) = data["content"].as_str()
-                    && !text.is_empty()
-                {
-                    entry.messages.push(MessageForFts {
-                        msg_type: "assistant".to_string(),
-                        content: text.to_string(),
-                        timestamp_ms,
-                    });
-                    if looks_like_final_pr_text(text) {
-                        append_github_pr_links(&mut entry, &mut pr_links_seen, text, timestamp);
-                    }
-                }
-                if data["reasoningText"]
-                    .as_str()
-                    .is_some_and(|t| !t.is_empty())
-                {
-                    entry.thinking_block_count += 1;
-                }
-                if let Some(requests) = data["toolRequests"].as_array() {
-                    for request in requests {
-                        if let Some(name) = request["name"].as_str()
-                            && !name.is_empty()
-                        {
-                            entry.tool_names.push(name.to_string());
-                        }
-                    }
-                }
-            }
-            Some("assistant.turn_start") => {
-                if let (Some(turn_id), Some(ms)) = (data["turnId"].as_str(), timestamp_ms) {
-                    turn_starts.insert(turn_id.to_string(), ms);
-                }
-            }
-            Some("assistant.turn_end") => {
-                if let (Some(start_ms), Some(end_ms), Some(ts)) = (
-                    data["turnId"]
-                        .as_str()
-                        .and_then(|id| turn_starts.remove(id)),
-                    timestamp_ms,
-                    timestamp,
-                ) {
-                    entry.turn_durations.push((
-                        end_ms.saturating_sub(start_ms).max(0) as u64,
-                        ts.to_string(),
-                    ));
-                }
-            }
-            Some("abort") => {
-                *entry
-                    .stop_reason_counts
-                    .entry("abort".to_string())
-                    .or_insert(0) += 1;
-            }
-            Some("session.compaction_complete") => {
-                *entry
-                    .stop_reason_counts
-                    .entry("context_compacted".to_string())
-                    .or_insert(0) += 1;
-            }
-            Some("session.shutdown") if data.is_object() => {
-                shutdown = Some(data.clone());
-            }
-            _ => {}
-        }
+        apply_copilot_event(&mut entry, &mut state, record);
         true
     })?;
 
-    entry.model = current_model;
+    finalize_copilot_session(&mut entry, path, state);
+    Ok(entry)
+}
+
+fn apply_copilot_event(entry: &mut ProviderRecord, state: &mut CopilotEventState, record: &Value) {
+    let timestamp = record["timestamp"].as_str();
+    let parsed_ts = timestamp.and_then(parse_ts);
+    let timestamp_ms = parsed_ts.map(|dt| dt.timestamp_millis());
+    if let Some(ts) = parsed_ts {
+        if entry.first_timestamp.is_none_or(|p| ts < p) {
+            entry.first_timestamp = Some(ts);
+        }
+        if entry.last_timestamp.is_none_or(|p| ts > p) {
+            entry.last_timestamp = Some(ts);
+        }
+    }
+    let data = &record["data"];
+
+    match record["type"].as_str() {
+        Some("session.start") => {
+            if let Some(id) = data["sessionId"].as_str() {
+                entry.session_id = Some(id.to_string());
+            }
+            set_if_present(&mut state.cwd, data["context"]["cwd"].as_str());
+            set_if_present(&mut state.copilot_version, data["copilotVersion"].as_str());
+            set_if_present(
+                &mut state.repository,
+                data["context"]["repository"].as_str(),
+            );
+            set_if_present(&mut state.branch, data["context"]["branch"].as_str());
+            set_if_present(&mut state.current_model, data["selectedModel"].as_str());
+        }
+        Some("session.model_change") => {
+            set_if_present(&mut state.current_model, data["newModel"].as_str());
+        }
+        Some("user.message") => {
+            entry.message_count += 1;
+            // `content` is what the user typed; `transformedContent` has
+            // injected reminders/context and would pollute search.
+            if let Some(text) = data["content"].as_str()
+                && !text.is_empty()
+            {
+                entry.messages.push(MessageForFts {
+                    msg_type: "user".to_string(),
+                    content: text.to_string(),
+                    timestamp_ms,
+                });
+            }
+        }
+        Some("assistant.message") => {
+            entry.message_count += 1;
+            set_if_present(&mut state.current_model, data["model"].as_str());
+            if let Some(text) = data["content"].as_str()
+                && !text.is_empty()
+            {
+                entry.messages.push(MessageForFts {
+                    msg_type: "assistant".to_string(),
+                    content: text.to_string(),
+                    timestamp_ms,
+                });
+                if looks_like_final_pr_text(text) {
+                    append_github_pr_links(entry, &mut state.pr_links_seen, text, timestamp);
+                }
+            }
+            if data["reasoningText"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+            {
+                entry.thinking_block_count += 1;
+            }
+            if let Some(requests) = data["toolRequests"].as_array() {
+                for request in requests {
+                    if let Some(name) = request["name"].as_str()
+                        && !name.is_empty()
+                    {
+                        entry.tool_names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        Some("assistant.turn_start") => {
+            if let (Some(turn_id), Some(ms)) = (data["turnId"].as_str(), timestamp_ms) {
+                state.turn_starts.insert(turn_id.to_string(), ms);
+            }
+        }
+        Some("assistant.turn_end") => {
+            if let (Some(start_ms), Some(end_ms), Some(ts)) = (
+                data["turnId"]
+                    .as_str()
+                    .and_then(|id| state.turn_starts.remove(id)),
+                timestamp_ms,
+                timestamp,
+            ) {
+                entry.turn_durations.push((
+                    end_ms.saturating_sub(start_ms).max(0) as u64,
+                    ts.to_string(),
+                ));
+            }
+        }
+        Some("abort") => {
+            *entry
+                .stop_reason_counts
+                .entry("abort".to_string())
+                .or_insert(0) += 1;
+        }
+        Some("session.compaction_complete") => {
+            *entry
+                .stop_reason_counts
+                .entry("context_compacted".to_string())
+                .or_insert(0) += 1;
+        }
+        Some("session.shutdown") if data.is_object() => {
+            state.shutdown = Some(data.clone());
+        }
+        _ => {}
+    }
+}
+
+fn finalize_copilot_session(entry: &mut ProviderRecord, path: &Path, mut state: CopilotEventState) {
+    entry.model = state.current_model;
 
     let mut premium_requests: Option<u64> = None;
     let mut api_duration_ms: Option<u64> = None;
     let mut lines_added: Option<u64> = None;
     let mut lines_removed: Option<u64> = None;
-    if let Some(shutdown) = shutdown {
-        apply_shutdown_metrics(&mut entry, &shutdown);
+    if let Some(shutdown) = state.shutdown {
+        apply_shutdown_metrics(entry, &shutdown);
         premium_requests = shutdown["totalPremiumRequests"].as_u64();
         api_duration_ms = shutdown["totalApiDurationMs"].as_u64();
         lines_added = shutdown["codeChanges"]["linesAdded"].as_u64();
@@ -258,14 +275,14 @@ fn parse_copilot_session(path: &Path) -> Result<ProviderRecord> {
         .parent()
         .map(|dir| read_workspace_sidecar(&dir.join("workspace.yaml")))
         .unwrap_or_default();
-    if cwd.is_none() {
-        cwd = sidecar.get("cwd").cloned();
+    if state.cwd.is_none() {
+        state.cwd = sidecar.get("cwd").cloned();
     }
-    if repository.is_none() {
-        repository = sidecar.get("repository").cloned();
+    if state.repository.is_none() {
+        state.repository = sidecar.get("repository").cloned();
     }
-    if branch.is_none() {
-        branch = sidecar.get("branch").cloned();
+    if state.branch.is_none() {
+        state.branch = sidecar.get("branch").cloned();
     }
 
     if entry.session_id.is_none() {
@@ -275,13 +292,13 @@ fn parse_copilot_session(path: &Path) -> Result<ProviderRecord> {
             .and_then(|dir| dir.file_name())
             .map(|name| name.to_string_lossy().into_owned());
     }
-    entry.project_display = cwd.unwrap_or_else(|| "unknown".to_string());
+    entry.project_display = state.cwd.unwrap_or_else(|| "unknown".to_string());
 
     let mut extras = serde_json::Map::new();
     for (k, v) in [
-        ("copilot_version", copilot_version),
-        ("repository", repository),
-        ("branch", branch),
+        ("copilot_version", state.copilot_version),
+        ("repository", state.repository),
+        ("branch", state.branch),
         ("name", sidecar.get("name").cloned()),
         ("client_name", sidecar.get("client_name").cloned()),
     ] {
@@ -308,8 +325,6 @@ fn parse_copilot_session(path: &Path) -> Result<ProviderRecord> {
     {
         entry.duration_ms = last.signed_duration_since(first).num_milliseconds().max(0) as u64;
     }
-
-    Ok(entry)
 }
 
 /// Map the last `session.shutdown`'s cumulative per-model metrics onto the

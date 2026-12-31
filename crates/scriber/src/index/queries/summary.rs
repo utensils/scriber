@@ -34,89 +34,125 @@ impl IndexStore {
         let week_start_ms = local_day_start_ms(week_start);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
 
+        let totals =
+            self.query_summary_session_totals(today_start_ms, week_start_ms, &pred, &pred_params)?;
+        let top_projects = if include_raw_top_projects {
+            self.query_summary_top_projects(&pred, &pred_params)?
+        } else {
+            Vec::new()
+        };
+        let top_tools =
+            self.query_summary_top_tools(&pred, &pred_params, canonical_tools_and_stops)?;
+        let top_stop_reasons =
+            self.query_summary_top_stop_reasons(&pred, &pred_params, canonical_tools_and_stops)?;
+        let most_recent = self.query_summary_most_recent(&pred, &pred_params);
+        let ext = self.query_summary_extended_metrics(&pred, &pred_params)?;
+        let model_distribution = self.query_summary_model_distribution(&pred, pred_params)?;
+
+        Ok(SummaryData {
+            total_sessions: totals.total_sessions,
+            sessions_today: totals.sessions_today,
+            sessions_this_week: totals.sessions_this_week,
+            total_cost: totals.total_cost,
+            week_cost: totals.week_cost,
+            total_input_tokens: totals.total_in,
+            total_output_tokens: totals.total_out,
+            total_cache_creation: totals.total_cc,
+            cache_write_coverage: totals.cache_write_coverage,
+            total_cache_read: totals.total_cr,
+            top_projects,
+            top_tools,
+            top_stop_reasons,
+            most_recent,
+            thinking_block_count: ext.thinking_block_count,
+            avg_turn_duration_ms: ext.avg_turn_duration_ms,
+            median_turn_duration_ms: ext.median_turn_duration_ms,
+            pr_count: ext.pr_count,
+            files_modified_count: ext.files_modified_count,
+            model_distribution,
+        })
+    }
+
+    fn query_summary_session_totals(
+        &self,
+        today_start_ms: i64,
+        week_start_ms: i64,
+        pred: &str,
+        pred_params: &[SqlValue],
+    ) -> Result<SummarySessionTotals> {
         // Single-table scan over `sessions` for counts, spend, and tokens (zero `token_usage` join).
         let mut sess_binds = vec![
             SqlValue::Integer(today_start_ms),
             SqlValue::Integer(week_start_ms),
         ];
-        sess_binds.extend(pred_params.clone());
-        let (
-            total_sessions,
-            sessions_today,
-            sessions_this_week,
-            total_cost,
-            week_cost,
-            total_in,
-            total_out,
-            total_cc,
-            total_cr,
-            cache_write_coverage,
-        ): (
-            i64,
-            i64,
-            i64,
-            f64,
-            f64,
-            i64,
-            i64,
-            i64,
-            i64,
-            CacheWriteCoverage,
-        ) = self.conn.query_row(
-            &format!(
-                r#"SELECT
-                       COUNT(DISTINCT s.logical_session_key),
-                       COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?1 THEN s.logical_session_key END),
-                       COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.logical_session_key END),
-                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
-                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 AND COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
-                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_input_tokens ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_output_tokens ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_creation_tokens ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_read_tokens ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_reported ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unreported ELSE 0 END), 0),
-                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unknown ELSE 0 END), 0)
-                   FROM sessions s
-                   WHERE s.superseded_by IS NULL {pred}"#
-            ),
-            params_from_iter(sess_binds),
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    read_coverage(row, 9)?,
-                ))
-            },
-        )?;
+        sess_binds.extend(pred_params.iter().cloned());
+        self.conn
+            .query_row(
+                &format!(
+                    r#"SELECT
+                           COUNT(DISTINCT s.logical_session_key),
+                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?1 THEN s.logical_session_key END),
+                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.logical_session_key END),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 AND COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_input_tokens ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_output_tokens ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_creation_tokens ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_read_tokens ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_reported ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unreported ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unknown ELSE 0 END), 0)
+                       FROM sessions s
+                       WHERE s.superseded_by IS NULL {pred}"#
+                ),
+                params_from_iter(sess_binds),
+                |row| {
+                    Ok(SummarySessionTotals {
+                        total_sessions: row.get(0)?,
+                        sessions_today: row.get(1)?,
+                        sessions_this_week: row.get(2)?,
+                        total_cost: row.get(3)?,
+                        week_cost: row.get(4)?,
+                        total_in: row.get(5)?,
+                        total_out: row.get(6)?,
+                        total_cc: row.get(7)?,
+                        total_cr: row.get(8)?,
+                        cache_write_coverage: read_coverage(row, 9)?,
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
 
-        let top_projects: Vec<(String, i64)> = if include_raw_top_projects {
-            let mut top_stmt = self.conn.prepare(&format!(
-                r#"SELECT s.project_name, COUNT(DISTINCT s.logical_session_key) AS cnt
-                   FROM sessions s
-                   WHERE s.superseded_by IS NULL {pred}
-                   GROUP BY s.project_name
-                   ORDER BY cnt DESC
-                   LIMIT 5"#
-            ))?;
-            top_stmt
-                .query_map(params_from_iter(pred_params.clone()), |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
+    fn query_summary_top_projects(
+        &self,
+        pred: &str,
+        pred_params: &[SqlValue],
+    ) -> Result<Vec<(String, i64)>> {
+        let mut top_stmt = self.conn.prepare(&format!(
+            r#"SELECT s.project_name, COUNT(DISTINCT s.logical_session_key) AS cnt
+               FROM sessions s
+               WHERE s.superseded_by IS NULL {pred}
+               GROUP BY s.project_name
+               ORDER BY cnt DESC
+               LIMIT 5"#
+        ))?;
+        top_stmt
+            .query_map(params_from_iter(pred_params.iter().cloned()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
 
+    fn query_summary_top_tools(
+        &self,
+        pred: &str,
+        pred_params: &[SqlValue],
+        canonical: bool,
+    ) -> Result<Vec<(String, i64)>> {
         let unfiltered = pred.is_empty();
-        let top_tools: Vec<(String, i64)> = if canonical_tools_and_stops {
+        if canonical {
             let sql = if unfiltered {
                 "SELECT tool_name, SUM(count) AS total FROM tool_calls GROUP BY tool_name"
                     .to_string()
@@ -131,9 +167,11 @@ impl IndexStore {
             };
             let mut tools_stmt = self.conn.prepare(&sql)?;
             let mut grouped: HashMap<&'static str, i64> = HashMap::new();
-            for row in tools_stmt.query_map(params_from_iter(pred_params.clone()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })? {
+            for row in tools_stmt
+                .query_map(params_from_iter(pred_params.iter().cloned()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+            {
                 let (name, count) = row?;
                 *grouped
                     .entry(crate::stats::canonical_tool_name(&name))
@@ -145,31 +183,40 @@ impl IndexStore {
                 .collect();
             out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             out.truncate(5);
-            out
-        } else {
-            let sql = if unfiltered {
-                "SELECT tool_name, SUM(count) AS total FROM tool_calls GROUP BY tool_name ORDER BY total DESC LIMIT 5"
-                    .to_string()
-            } else {
-                format!(
-                    r#"SELECT tc.tool_name, SUM(tc.count) AS total
-                       FROM tool_calls tc
-                       JOIN sessions s ON s.id = tc.session_id
-                       WHERE 1 = 1 {pred}
-                       GROUP BY tc.tool_name
-                       ORDER BY total DESC
-                       LIMIT 5"#
-                )
-            };
-            let mut tools_stmt = self.conn.prepare(&sql)?;
-            tools_stmt
-                .query_map(params_from_iter(pred_params.clone()), |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+            return Ok(out);
+        }
 
-        let top_stop_reasons: Vec<(String, i64)> = if canonical_tools_and_stops {
+        let sql = if unfiltered {
+            "SELECT tool_name, SUM(count) AS total FROM tool_calls GROUP BY tool_name ORDER BY total DESC LIMIT 5"
+                .to_string()
+        } else {
+            format!(
+                r#"SELECT tc.tool_name, SUM(tc.count) AS total
+                   FROM tool_calls tc
+                   JOIN sessions s ON s.id = tc.session_id
+                   WHERE 1 = 1 {pred}
+                   GROUP BY tc.tool_name
+                   ORDER BY total DESC
+                   LIMIT 5"#
+            )
+        };
+        let mut tools_stmt = self.conn.prepare(&sql)?;
+        tools_stmt
+            .query_map(params_from_iter(pred_params.iter().cloned()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    fn query_summary_top_stop_reasons(
+        &self,
+        pred: &str,
+        pred_params: &[SqlValue],
+        canonical: bool,
+    ) -> Result<Vec<(String, i64)>> {
+        let unfiltered = pred.is_empty();
+        if canonical {
             let sql = if unfiltered {
                 "SELECT stop_reason, SUM(count) AS total FROM stop_reasons GROUP BY stop_reason"
                     .to_string()
@@ -184,9 +231,11 @@ impl IndexStore {
             };
             let mut stop_stmt = self.conn.prepare(&sql)?;
             let mut grouped: HashMap<&'static str, i64> = HashMap::new();
-            for row in stop_stmt.query_map(params_from_iter(pred_params.clone()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })? {
+            for row in stop_stmt
+                .query_map(params_from_iter(pred_params.iter().cloned()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+            {
                 let (reason, count) = row?;
                 *grouped
                     .entry(crate::stats::canonical_stop_reason(&reason))
@@ -198,32 +247,38 @@ impl IndexStore {
                 .collect();
             out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             out.truncate(5);
-            out
-        } else {
-            let sql = if unfiltered {
-                "SELECT stop_reason, SUM(count) AS total FROM stop_reasons GROUP BY stop_reason ORDER BY total DESC LIMIT 5"
-                    .to_string()
-            } else {
-                format!(
-                    r#"SELECT sr.stop_reason, SUM(sr.count) AS total
-                       FROM stop_reasons sr
-                       JOIN sessions s ON s.id = sr.session_rowid
-                       WHERE 1 = 1 {pred}
-                       GROUP BY sr.stop_reason
-                       ORDER BY total DESC
-                       LIMIT 5"#
-                )
-            };
-            let mut stop_stmt = self.conn.prepare(&sql)?;
-            stop_stmt
-                .query_map(params_from_iter(pred_params.clone()), |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
+            return Ok(out);
+        }
 
-        let most_recent: Option<MostRecentSession> = self
-            .conn
+        let sql = if unfiltered {
+            "SELECT stop_reason, SUM(count) AS total FROM stop_reasons GROUP BY stop_reason ORDER BY total DESC LIMIT 5"
+                .to_string()
+        } else {
+            format!(
+                r#"SELECT sr.stop_reason, SUM(sr.count) AS total
+                   FROM stop_reasons sr
+                   JOIN sessions s ON s.id = sr.session_rowid
+                   WHERE 1 = 1 {pred}
+                   GROUP BY sr.stop_reason
+                   ORDER BY total DESC
+                   LIMIT 5"#
+            )
+        };
+        let mut stop_stmt = self.conn.prepare(&sql)?;
+        stop_stmt
+            .query_map(params_from_iter(pred_params.iter().cloned()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    fn query_summary_most_recent(
+        &self,
+        pred: &str,
+        pred_params: &[SqlValue],
+    ) -> Option<MostRecentSession> {
+        self.conn
             .query_row(
                 &format!(
                     r#"SELECT s.project_name, s.session_id,
@@ -235,7 +290,7 @@ impl IndexStore {
                        ORDER BY COALESCE(s.last_timestamp, s.first_timestamp) DESC
                        LIMIT 1"#
                 ),
-                params_from_iter(pred_params.clone()),
+                params_from_iter(pred_params.iter().cloned()),
                 |row| {
                     Ok(MostRecentSession {
                         project: row.get(0)?,
@@ -246,8 +301,15 @@ impl IndexStore {
                     })
                 },
             )
-            .ok();
+            .ok()
+    }
 
+    fn query_summary_extended_metrics(
+        &self,
+        pred: &str,
+        pred_params: &[SqlValue],
+    ) -> Result<SummaryExtendedMetrics> {
+        let unfiltered = pred.is_empty();
         // Extended metrics (unfiltered reads use covering indexes directly with zero `JOIN sessions`).
         let thinking_sql = if unfiltered {
             "SELECT COALESCE(SUM(thinking_blocks), 0) FROM thinking_usage".to_string()
@@ -260,7 +322,7 @@ impl IndexStore {
             .conn
             .query_row(
                 &thinking_sql,
-                params_from_iter(pred_params.clone()),
+                params_from_iter(pred_params.iter().cloned()),
                 |row| row.get(0),
             )
             .unwrap_or(0);
@@ -274,15 +336,17 @@ impl IndexStore {
         };
         let (turn_count, avg_turn_duration_ms): (i64, Option<f64>) = self
             .conn
-            .query_row(&turn_sql, params_from_iter(pred_params.clone()), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .query_row(
+                &turn_sql,
+                params_from_iter(pred_params.iter().cloned()),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .unwrap_or((0, None));
 
         let median_turn_duration_ms: Option<f64> = if turn_count > 0 {
             let offset = (turn_count - 1) / 2;
             let take = if turn_count % 2 == 0 { 2 } else { 1 };
-            let mut med_binds = pred_params.clone();
+            let mut med_binds = pred_params.to_vec();
             med_binds.push(SqlValue::Integer(take));
             med_binds.push(SqlValue::Integer(offset));
             let med_sql = if unfiltered {
@@ -320,9 +384,11 @@ impl IndexStore {
         };
         let pr_count: i64 = self
             .conn
-            .query_row(&pr_sql, params_from_iter(pred_params.clone()), |row| {
-                row.get(0)
-            })
+            .query_row(
+                &pr_sql,
+                params_from_iter(pred_params.iter().cloned()),
+                |row| row.get(0),
+            )
             .unwrap_or(0);
 
         let files_sql = if unfiltered {
@@ -334,11 +400,27 @@ impl IndexStore {
         };
         let files_modified_count: i64 = self
             .conn
-            .query_row(&files_sql, params_from_iter(pred_params.clone()), |row| {
-                row.get(0)
-            })
+            .query_row(
+                &files_sql,
+                params_from_iter(pred_params.iter().cloned()),
+                |row| row.get(0),
+            )
             .unwrap_or(0);
 
+        Ok(SummaryExtendedMetrics {
+            thinking_block_count,
+            avg_turn_duration_ms,
+            median_turn_duration_ms,
+            pr_count,
+            files_modified_count,
+        })
+    }
+
+    fn query_summary_model_distribution(
+        &self,
+        pred: &str,
+        pred_params: Vec<SqlValue>,
+    ) -> Result<Vec<(String, i64, f64)>> {
         // Compute model distribution from materialized `sessions.models_summary`
         // (zero `token_usage` scan, consistent with `is_usage_primary = 1`).
         let mut mdist_stmt = self.conn.prepare(&format!(
@@ -390,29 +472,7 @@ impl IndexStore {
         model_distribution
             .sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
         model_distribution.truncate(5);
-
-        Ok(SummaryData {
-            total_sessions,
-            sessions_today,
-            sessions_this_week,
-            total_cost,
-            week_cost,
-            total_input_tokens: total_in,
-            total_output_tokens: total_out,
-            total_cache_creation: total_cc,
-            cache_write_coverage,
-            total_cache_read: total_cr,
-            top_projects,
-            top_tools,
-            top_stop_reasons,
-            most_recent,
-            thinking_block_count,
-            avg_turn_duration_ms,
-            median_turn_duration_ms,
-            pr_count,
-            files_modified_count,
-            model_distribution,
-        })
+        Ok(model_distribution)
     }
 
     pub fn query_timeline(
@@ -574,4 +634,25 @@ impl IndexStore {
             slow_projects: self.query_turn_stats(None, filter, limit)?,
         })
     }
+}
+
+struct SummarySessionTotals {
+    total_sessions: i64,
+    sessions_today: i64,
+    sessions_this_week: i64,
+    total_cost: f64,
+    week_cost: f64,
+    total_in: i64,
+    total_out: i64,
+    total_cc: i64,
+    total_cr: i64,
+    cache_write_coverage: CacheWriteCoverage,
+}
+
+struct SummaryExtendedMetrics {
+    thinking_block_count: i64,
+    avg_turn_duration_ms: Option<f64>,
+    median_turn_duration_ms: Option<f64>,
+    pr_count: i64,
+    files_modified_count: i64,
 }

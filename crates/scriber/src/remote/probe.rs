@@ -4,9 +4,9 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 
-use super::config::{RemoteOs, RemoteProbe, RemoteTarget};
-use super::specs::{REMOTE_PROVIDER_SPECS, validate_remote_rel_path};
-use super::sync::build_ssh_command;
+use super::config::{RemoteProbe, RemoteTarget};
+use super::specs::{REMOTE_PROVIDER_SPECS, RemoteOs, validate_remote_rel_path};
+use super::ssh::{build_ssh_command, sh_single_quote};
 use super::{MANIFEST_BEGIN, MANIFEST_END, PROBE_BEGIN, PROBE_END};
 use crate::filter::ProviderKind;
 
@@ -253,10 +253,6 @@ done
     s.push_str(&format!("printf '\\n%s\\n' '{MANIFEST_END}'\n"));
     s.push_str(&format!("printf '%s\\n' '{PROBE_END}'\n"));
     Ok(s)
-}
-
-pub(super) fn sh_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Parse the sentinel-delimited probe stdout into a validated [`RemoteProbe`].

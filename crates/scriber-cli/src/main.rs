@@ -62,25 +62,36 @@ fn main() {
         eprintln!("error: {error:#}");
         std::process::exit(1);
     }
-    let result = match cli.command {
-        None => commands::dashboard::run(),
-        Some(Commands::Projects {
+    if let Err(e) = dispatch_command(cli.command, migrated_exe) {
+        report_error(e);
+    }
+}
+
+fn dispatch_command(
+    command: Option<Commands>,
+    migrated_exe: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    let Some(command) = command else {
+        return commands::dashboard::run();
+    };
+    match command {
+        Commands::Projects {
             project,
             worktrees,
             limit,
             json,
             filter,
-        }) => filter
+        } => filter
             .resolve()
             .and_then(|f| commands::projects::run(project.as_deref(), worktrees, limit, json, &f)),
-        Some(Commands::Sessions {
+        Commands::Sessions {
             project,
             file,
             limit,
             json,
             no_index,
             filter,
-        }) => filter.resolve().and_then(|f| {
+        } => filter.resolve().and_then(|f| {
             commands::sessions::run(
                 project.as_deref(),
                 file.as_deref(),
@@ -90,7 +101,7 @@ fn main() {
                 &f,
             )
         }),
-        Some(Commands::Show {
+        Commands::Show {
             selector,
             project,
             provider,
@@ -98,7 +109,7 @@ fn main() {
             messages,
             json,
             no_index,
-        }) => commands::session::run_show(commands::session::ShowOptions {
+        } => commands::session::run_show(commands::session::ShowOptions {
             selector: &selector,
             project_filter: project.as_deref(),
             provider_filter: provider.map(|p| ProviderKind::from(p).id()),
@@ -107,7 +118,7 @@ fn main() {
             json,
             no_index,
         }),
-        Some(Commands::Search {
+        Commands::Search {
             query,
             project,
             limit,
@@ -120,7 +131,7 @@ fn main() {
             context,
             no_index,
             filter,
-        }) => filter.resolve().and_then(|f| {
+        } => filter.resolve().and_then(|f| {
             commands::search::run(commands::search::SearchCommand {
                 query: &query,
                 project: project.as_deref(),
@@ -136,7 +147,7 @@ fn main() {
                 filter: &f,
             })
         }),
-        Some(Commands::Cost {
+        Commands::Cost {
             project,
             by,
             budget,
@@ -145,7 +156,7 @@ fn main() {
             json,
             no_index,
             filter,
-        }) => parse_budget_arg(budget).and_then(|b| {
+        } => parse_budget_arg(budget).and_then(|b| {
             filter.resolve().and_then(|f| {
                 commands::cost::run_grouped(commands::cost::CostOptions {
                     project: project.as_deref(),
@@ -159,7 +170,16 @@ fn main() {
                 })
             })
         }),
-        Some(Commands::Stats {
+        other => dispatch_remaining_command(other, migrated_exe),
+    }
+}
+
+fn dispatch_remaining_command(
+    command: Commands,
+    migrated_exe: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    match command {
+        Commands::Stats {
             project,
             tools,
             files,
@@ -176,7 +196,7 @@ fn main() {
             json,
             no_index,
             filter,
-        }) => filter.resolve().and_then(|f| {
+        } => filter.resolve().and_then(|f| {
             commands::stats::run(commands::stats::StatsOptions {
                 project: project.as_deref(),
                 tools,
@@ -196,17 +216,17 @@ fn main() {
                 filter: &f,
             })
         }),
-        Some(Commands::Export {
+        Commands::Export {
             selector,
             format,
             json,
             output,
             project,
-        }) => {
+        } => {
             let fmt = if json { "json" } else { format.as_str() };
             commands::export::run(&selector, fmt, output.as_deref(), project.as_deref())
         }
-        Some(Commands::Sync {
+        Commands::Sync {
             remote,
             remote_mode,
             local_only,
@@ -222,7 +242,7 @@ fn main() {
             vacuum,
             json,
             filter,
-        }) => filter.resolve().and_then(|f| {
+        } => filter.resolve().and_then(|f| {
             commands::sync::run(commands::sync::SyncOptions {
                 remotes: &remote,
                 remote_mode: remote_mode.map(Into::into),
@@ -241,8 +261,8 @@ fn main() {
                 filter: &f,
             })
         }),
-        Some(Commands::Mcp) => commands::mcp::run(),
-        Some(Commands::Watch {
+        Commands::Mcp => commands::mcp::run(),
+        Commands::Watch {
             raw,
             follow,
             budget,
@@ -252,7 +272,7 @@ fn main() {
             check_alerts,
             alert_interval,
             json,
-        }) => commands::watch::run(commands::watch::WatchOptions {
+        } => commands::watch::run(commands::watch::WatchOptions {
             raw,
             follow: follow.as_deref(),
             budget,
@@ -263,39 +283,45 @@ fn main() {
             alert_interval_secs: alert_interval,
             json,
         }),
-        Some(Commands::Skills { command }) => skill::execute(command, &Cli::command()),
-        Some(Commands::Completions { shell }) => generate_completions(shell.as_str()),
-        Some(Commands::Update {
+        Commands::Skills { command } => skill::execute(command, &Cli::command()),
+        Commands::Completions { shell } => generate_completions(shell.as_str()),
+        Commands::Update {
             check,
             force,
             version,
             json,
-        }) => commands::update::run(check, force, version, json, migrated_exe),
+        } => commands::update::run(check, force, version, json, migrated_exe),
+        Commands::Projects { .. }
+        | Commands::Sessions { .. }
+        | Commands::Show { .. }
+        | Commands::Search { .. }
+        | Commands::Cost { .. } => unreachable!("handled in dispatch_command"),
+    }
+}
+
+fn report_error(e: anyhow::Error) -> ! {
+    let prefix = if ui::stderr_color_on() {
+        "\x1b[1;31merror:\x1b[0m"
+    } else {
+        "error:"
     };
-    if let Err(e) = result {
-        let prefix = if ui::stderr_color_on() {
-            "\x1b[1;31merror:\x1b[0m"
+    let msg = format!("{e:#}");
+    let width = ui::term_width();
+    for (idx, para) in msg.split("\n\n").enumerate() {
+        if idx == 0 {
+            eprintln!("{prefix} {para}");
         } else {
-            "error:"
-        };
-        let msg = format!("{e:#}");
-        let width = ui::term_width();
-        for (idx, para) in msg.split("\n\n").enumerate() {
-            if idx == 0 {
-                eprintln!("{prefix} {para}");
-            } else {
-                eprintln!();
-                for line in para.lines() {
-                    if line.contains('\n') || ui::char_width(line) <= width {
-                        eprintln!("{line}");
-                    } else {
-                        for wrapped in ui::wrap_text(line, width) {
-                            eprintln!("{wrapped}");
-                        }
+            eprintln!();
+            for line in para.lines() {
+                if line.contains('\n') || ui::char_width(line) <= width {
+                    eprintln!("{line}");
+                } else {
+                    for wrapped in ui::wrap_text(line, width) {
+                        eprintln!("{wrapped}");
                     }
                 }
             }
         }
-        std::process::exit(1);
     }
+    std::process::exit(1);
 }

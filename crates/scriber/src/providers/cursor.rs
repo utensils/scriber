@@ -266,185 +266,10 @@ impl SessionProvider for CursorProvider {
             }
         }
 
-        // Load all bubbles for this composer in one B-tree range scan.
-        let low = format!("bubbleId:{composer_id}:");
-        let high = format!("bubbleId:{composer_id};");
-        let mut bubbles: HashMap<String, Value> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV
-                 WHERE key >= ?1 AND key < ?2 AND value IS NOT NULL",
-            )?;
-            let rows = stmt.query_map(params![low, high], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            for row in rows.flatten() {
-                if let Some(bid) = row.0.rsplit(':').next()
-                    && let Ok(val) = serde_json::from_str::<Value>(&row.1)
-                {
-                    bubbles.insert(bid.to_string(), val);
-                }
-            }
-        }
-
-        // Order bubbles using `fullConversationHeadersOnly` when present.
-        let mut ordered_bubbles: Vec<Value> = Vec::with_capacity(bubbles.len());
-        if let Some(headers) = composer["fullConversationHeadersOnly"].as_array() {
-            for h in headers {
-                if let Some(bid) = h["bubbleId"].as_str()
-                    && let Some(b) = bubbles.remove(bid)
-                {
-                    ordered_bubbles.push(b);
-                }
-            }
-        }
-        ordered_bubbles.extend(bubbles.into_values());
-
+        let ordered_bubbles = load_ordered_bubbles(&conn, composer_id, &composer)?;
         let mut pr_links_seen = BTreeSet::new();
         for b in ordered_bubbles {
-            let btype = b["type"].as_i64().unwrap_or(0);
-            let role = match btype {
-                1 => "user",
-                2 => "assistant",
-                _ => continue,
-            };
-
-            let parsed_ts = b["createdAt"]
-                .as_i64()
-                .and_then(|v| {
-                    if v > 10_000_000_000 {
-                        DateTime::from_timestamp_millis(v)
-                    } else if v > 0 {
-                        DateTime::from_timestamp(v, 0)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    b["createdAt"].as_str().and_then(|s| {
-                        DateTime::parse_from_rfc3339(s)
-                            .ok()
-                            .map(|dt| dt.with_timezone(&Utc))
-                    })
-                });
-            let ts_owned = parsed_ts.map(|d| d.to_rfc3339());
-            let ts_str = b["createdAt"].as_str().or(ts_owned.as_deref());
-            let ts_ms = parsed_ts.map(|dt| dt.timestamp_millis());
-            if let Some(dt) = parsed_ts {
-                if entry.first_timestamp.is_none_or(|p| dt < p) {
-                    entry.first_timestamp = Some(dt);
-                }
-                if entry.last_timestamp.is_none_or(|p| dt > p) {
-                    entry.last_timestamp = Some(dt);
-                }
-            }
-
-            if entry.project_display.is_empty()
-                && let Some(folders) = b["context"]["folderSelections"].as_array()
-                && let Some(path) = folders.iter().find_map(|f| {
-                    f["relativePath"]
-                        .as_str()
-                        .or_else(|| f["uri"]["fsPath"].as_str())
-                        .or_else(|| f["uri"]["path"].as_str())
-                        .filter(|p| p.starts_with('/'))
-                })
-            {
-                entry.project_display = path.to_string();
-            }
-
-            let bubble_model = b["modelInfo"]["modelName"]
-                .as_str()
-                .filter(|s| !s.is_empty());
-            if entry.model.is_none()
-                && let Some(m) = bubble_model
-            {
-                entry.model = Some(m.to_string());
-            }
-            let effective_model = bubble_model.or(entry.model.as_deref());
-
-            if role == "assistant" {
-                let inp = b["tokenCount"]["inputTokens"].as_u64().unwrap_or(0);
-                let out = b["tokenCount"]["outputTokens"].as_u64().unwrap_or(0);
-                if inp > 0 || out > 0 {
-                    entry.usage.input_tokens += inp;
-                    entry.usage.output_tokens += out;
-                    let mkey = effective_model.unwrap_or("unknown").to_string();
-                    let st = entry.model_usage.entry(mkey).or_default();
-                    st.usage.input_tokens += inp;
-                    st.usage.output_tokens += out;
-                    st.assistant_message_count += 1;
-                }
-                if b["thinking"]["text"]
-                    .as_str()
-                    .is_some_and(|t| !t.trim().is_empty())
-                {
-                    entry.thinking_block_count += 1;
-                }
-                let mut is_write_tool = false;
-                if let Some(tool_name) = b["toolFormerData"]["name"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                {
-                    entry.tool_names.push(tool_name.to_string());
-                    is_write_tool = matches!(
-                        tool_name,
-                        "edit_file"
-                            | "write_file"
-                            | "search_replace"
-                            | "apply_patch"
-                            | "create_file"
-                            | "delete_file"
-                            | "reapply"
-                            | "edit_notebook"
-                            | "str_replace"
-                            | "write"
-                            | "edit"
-                    );
-                } else if let Some(tool_id) = b["toolFormerData"]["tool"].as_i64()
-                    && tool_id > 0
-                {
-                    entry.tool_names.push(format!("cursor_tool_{tool_id}"));
-                }
-                if is_write_tool && let Some(params_val) = b["toolFormerData"].get("params") {
-                    let parsed_owned;
-                    let params_obj = if let Some(s) = params_val.as_str() {
-                        parsed_owned = serde_json::from_str::<Value>(s).ok();
-                        parsed_owned.as_ref()
-                    } else if params_val.is_object() {
-                        Some(params_val)
-                    } else {
-                        None
-                    };
-                    if let Some(obj) = params_obj
-                        && let Some(fp) = obj["target_file"]
-                            .as_str()
-                            .or_else(|| obj["relative_workspace_path"].as_str())
-                            .or_else(|| obj["file_path"].as_str())
-                            .or_else(|| obj["path"].as_str())
-                            .filter(|s| !s.is_empty())
-                        && seen_files.insert(fp.to_string())
-                    {
-                        entry.file_paths_modified.push(fp.to_string());
-                    }
-                }
-                if let Some(dur_ms) = extract_turn_duration_ms(&b["timingInfo"]) {
-                    entry
-                        .turn_durations
-                        .push((dur_ms, ts_str.unwrap_or("").to_string()));
-                }
-            }
-
-            if let Some(text) = b["text"].as_str().filter(|t| !t.trim().is_empty()) {
-                entry.message_count += 1;
-                entry.messages.push(MessageForFts {
-                    msg_type: role.to_string(),
-                    content: text.to_string(),
-                    timestamp_ms: ts_ms,
-                });
-                if role == "assistant" && looks_like_final_pr_text(text) {
-                    append_github_pr_links(&mut entry, &mut pr_links_seen, text, ts_str);
-                }
-            }
+            apply_cursor_bubble(&mut entry, &b, &mut seen_files, &mut pr_links_seen);
         }
 
         // Preserve zero-token model row when Cursor didn't persist tokenCount
@@ -473,6 +298,217 @@ impl SessionProvider for CursorProvider {
         }
 
         Ok(entry)
+    }
+}
+
+fn load_ordered_bubbles(
+    conn: &Connection,
+    composer_id: &str,
+    composer: &Value,
+) -> Result<Vec<Value>> {
+    // Load all bubbles for this composer in one B-tree range scan.
+    let low = format!("bubbleId:{composer_id}:");
+    let high = format!("bubbleId:{composer_id};");
+    let mut bubbles: HashMap<String, Value> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV
+             WHERE key >= ?1 AND key < ?2 AND value IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![low, high], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows.flatten() {
+            if let Some(bid) = row.0.rsplit(':').next()
+                && let Ok(val) = serde_json::from_str::<Value>(&row.1)
+            {
+                bubbles.insert(bid.to_string(), val);
+            }
+        }
+    }
+
+    // Order bubbles using `fullConversationHeadersOnly` when present.
+    let mut ordered_bubbles: Vec<Value> = Vec::with_capacity(bubbles.len());
+    if let Some(headers) = composer["fullConversationHeadersOnly"].as_array() {
+        for h in headers {
+            if let Some(bid) = h["bubbleId"].as_str()
+                && let Some(b) = bubbles.remove(bid)
+            {
+                ordered_bubbles.push(b);
+            }
+        }
+    }
+    ordered_bubbles.extend(bubbles.into_values());
+    Ok(ordered_bubbles)
+}
+
+fn parse_bubble_timestamp(val: &Value) -> Option<DateTime<Utc>> {
+    val.as_i64()
+        .and_then(|v| {
+            if v > 10_000_000_000 {
+                DateTime::from_timestamp_millis(v)
+            } else if v > 0 {
+                DateTime::from_timestamp(v, 0)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            val.as_str().and_then(|s| {
+                DateTime::parse_from_rfc3339(s)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc))
+            })
+        })
+}
+
+fn apply_cursor_bubble(
+    entry: &mut ProviderRecord,
+    b: &Value,
+    seen_files: &mut BTreeSet<String>,
+    pr_links_seen: &mut BTreeSet<String>,
+) {
+    let role = match b["type"].as_i64().unwrap_or(0) {
+        1 => "user",
+        2 => "assistant",
+        _ => return,
+    };
+
+    let parsed_ts = parse_bubble_timestamp(&b["createdAt"]);
+    let ts_owned = parsed_ts.map(|d| d.to_rfc3339());
+    let ts_str = b["createdAt"].as_str().or(ts_owned.as_deref());
+    let ts_ms = parsed_ts.map(|dt| dt.timestamp_millis());
+    if let Some(dt) = parsed_ts {
+        if entry.first_timestamp.is_none_or(|p| dt < p) {
+            entry.first_timestamp = Some(dt);
+        }
+        if entry.last_timestamp.is_none_or(|p| dt > p) {
+            entry.last_timestamp = Some(dt);
+        }
+    }
+
+    if entry.project_display.is_empty()
+        && let Some(folders) = b["context"]["folderSelections"].as_array()
+        && let Some(path) = folders.iter().find_map(|f| {
+            f["relativePath"]
+                .as_str()
+                .or_else(|| f["uri"]["fsPath"].as_str())
+                .or_else(|| f["uri"]["path"].as_str())
+                .filter(|p| p.starts_with('/'))
+        })
+    {
+        entry.project_display = path.to_string();
+    }
+
+    let bubble_model = b["modelInfo"]["modelName"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    if entry.model.is_none()
+        && let Some(m) = bubble_model
+    {
+        entry.model = Some(m.to_string());
+    }
+
+    if role == "assistant" {
+        apply_assistant_bubble_metrics(entry, b, bubble_model, ts_str, seen_files);
+    }
+
+    if let Some(text) = b["text"].as_str().filter(|t| !t.trim().is_empty()) {
+        entry.message_count += 1;
+        entry.messages.push(MessageForFts {
+            msg_type: role.to_string(),
+            content: text.to_string(),
+            timestamp_ms: ts_ms,
+        });
+        if role == "assistant" && looks_like_final_pr_text(text) {
+            append_github_pr_links(entry, pr_links_seen, text, ts_str);
+        }
+    }
+}
+
+fn apply_assistant_bubble_metrics(
+    entry: &mut ProviderRecord,
+    b: &Value,
+    bubble_model: Option<&str>,
+    ts_str: Option<&str>,
+    seen_files: &mut BTreeSet<String>,
+) {
+    let inp = b["tokenCount"]["inputTokens"].as_u64().unwrap_or(0);
+    let out = b["tokenCount"]["outputTokens"].as_u64().unwrap_or(0);
+    if inp > 0 || out > 0 {
+        entry.usage.input_tokens += inp;
+        entry.usage.output_tokens += out;
+        let mkey = bubble_model
+            .or(entry.model.as_deref())
+            .unwrap_or("unknown")
+            .to_string();
+        let st = entry.model_usage.entry(mkey).or_default();
+        st.usage.input_tokens += inp;
+        st.usage.output_tokens += out;
+        st.assistant_message_count += 1;
+    }
+    if b["thinking"]["text"]
+        .as_str()
+        .is_some_and(|t| !t.trim().is_empty())
+    {
+        entry.thinking_block_count += 1;
+    }
+    apply_assistant_bubble_tool(entry, &b["toolFormerData"], seen_files);
+    if let Some(dur_ms) = extract_turn_duration_ms(&b["timingInfo"]) {
+        entry
+            .turn_durations
+            .push((dur_ms, ts_str.unwrap_or("").to_string()));
+    }
+}
+
+fn apply_assistant_bubble_tool(
+    entry: &mut ProviderRecord,
+    tool_data: &Value,
+    seen_files: &mut BTreeSet<String>,
+) {
+    let mut is_write_tool = false;
+    if let Some(tool_name) = tool_data["name"].as_str().filter(|s| !s.is_empty()) {
+        entry.tool_names.push(tool_name.to_string());
+        is_write_tool = matches!(
+            tool_name,
+            "edit_file"
+                | "write_file"
+                | "search_replace"
+                | "apply_patch"
+                | "create_file"
+                | "delete_file"
+                | "reapply"
+                | "edit_notebook"
+                | "str_replace"
+                | "write"
+                | "edit"
+        );
+    } else if let Some(tool_id) = tool_data["tool"].as_i64()
+        && tool_id > 0
+    {
+        entry.tool_names.push(format!("cursor_tool_{tool_id}"));
+    }
+    if is_write_tool && let Some(params_val) = tool_data.get("params") {
+        let parsed_owned;
+        let params_obj = if let Some(s) = params_val.as_str() {
+            parsed_owned = serde_json::from_str::<Value>(s).ok();
+            parsed_owned.as_ref()
+        } else if params_val.is_object() {
+            Some(params_val)
+        } else {
+            None
+        };
+        if let Some(obj) = params_obj
+            && let Some(fp) = obj["target_file"]
+                .as_str()
+                .or_else(|| obj["relative_workspace_path"].as_str())
+                .or_else(|| obj["file_path"].as_str())
+                .or_else(|| obj["path"].as_str())
+                .filter(|s| !s.is_empty())
+            && seen_files.insert(fp.to_string())
+        {
+            entry.file_paths_modified.push(fp.to_string());
+        }
     }
 }
 

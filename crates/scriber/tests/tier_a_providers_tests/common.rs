@@ -1,19 +1,12 @@
-#![allow(dead_code, unused_imports)]
 //! Integration tests for all 10 Tier-A providers added in Phase 3:
 //! Antigravity, Cursor, Goose, Zed, Kilo Code, Factory Droid, Kiro,
 //! Mistral Vibe, Crush, and OpenHands.
 
-use std::fs;
-
-use rusqlite::Connection;
 use tempfile::TempDir;
 
 use scriber::filter::ResolvedFilter;
 use scriber::index::{IndexStore, SearchFtsOptions};
-use scriber::providers::{
-    AntigravityProvider, CrushProvider, CursorProvider, DroidProvider, GooseProvider, KiloProvider,
-    KiroProvider, OpenHandsProvider, Provider, SessionProvider, VibeProvider, ZedProvider,
-};
+use scriber::providers::Provider;
 
 pub(super) fn sync_and_assert(
     provider: Provider,

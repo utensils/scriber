@@ -1,18 +1,11 @@
-#![allow(unused_imports)]
 //! Unit tests for the provider abstraction. These pin the Claude provider's
 //! `enumerate`/`parse` behavior so the move behind the `SessionProvider` trait
 //! stays faithful to the original indexing logic.
 
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
 
 use scriber::providers::claude::parse_claude_session;
-use scriber::providers::{
-    ClaudeProvider, CodexProvider, CopilotProvider, CopilotVscodeProvider, DiscoveredFile,
-    OpenClawProvider, PiProvider, SessionProvider,
-};
-use scriber::store::SessionStore;
+use scriber::providers::{CodexProvider, PiProvider, SessionProvider};
 use tempfile::TempDir;
 
 use super::common::*;

@@ -28,6 +28,7 @@ pub(super) fn run_from_files(
 }
 
 pub(super) struct ProjectCost {
+    raw_key: String,
     project: String,
     usage: TokenUsage,
     cache_write_coverage: scriber::types::CacheWriteCoverage,
@@ -56,6 +57,7 @@ pub(super) fn run_by_project(
         let entry = projects
             .entry(project_raw.clone())
             .or_insert_with(|| ProjectCost {
+                raw_key: project_raw.clone(),
                 project: display,
                 usage: TokenUsage::default(),
                 cache_write_coverage: Default::default(),
@@ -79,6 +81,7 @@ pub(super) fn run_by_project(
         b.total_cost
             .total_cmp(&a.total_cost)
             .then_with(|| a.project.cmp(&b.project))
+            .then_with(|| a.raw_key.cmp(&b.raw_key))
     });
 
     let project_count = rows.len();

@@ -292,7 +292,7 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   commands `mcp/` (`mod`, `tools`), `watch` (with `--check-alerts`/`--alert-cmd`/`--notify`),
   `skills`, `completions`, and `update/`.
 - `crates/scriber/tests/` — library, index, provider, retention, multi-host, and
-  `architecture_guardrails_tests.rs` integration suites (large suites use `tests/<suite>/main.rs`
+  `architecture_guardrails_tests/` integration suites (large suites use `tests/<suite>/main.rs`
   with domain submodules).
 - `crates/scriber-cli/tests/` — end-to-end subprocess (`cli_tests/main.rs` + domain submodules),
   completions, custom sources, migration, UI layout, and skill-template tests. `CARGO_BIN_EXE_scriber`
@@ -322,7 +322,7 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   supports read-only multi-machine merging from v9+ and legacy v5–v8 databases.
 - **Hard architecture & complexity guardrails (zero allowlist).**
   - Every `.rs` file under `crates/` must stay `<= 800` lines, enforced automatically by
-    `crates/scriber/tests/architecture_guardrails_tests.rs` alongside production-SQL
+    `crates/scriber/tests/architecture_guardrails_tests/` alongside production-SQL
     `EXPLAIN QUERY PLAN` assertions (pre- and post-`ANALYZE`) and trigger/rollup invariants.
   - `[workspace.lints.clippy]` denies `too_many_lines` (`<= 150` lines) and `cognitive_complexity`
     (`<= 30`) via `clippy.toml` across every library, binary, and test target in the workspace.

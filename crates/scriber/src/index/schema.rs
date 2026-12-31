@@ -530,15 +530,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 CREATE INDEX IF NOT EXISTS idx_sessions_present  ON sessions(present_on_disk);
 CREATE INDEX IF NOT EXISTS idx_sessions_source   ON sessions(provider, source_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);
-CREATE INDEX IF NOT EXISTS idx_sessions_active_provider_ts
-    ON sessions(superseded_by, provider, first_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_activity_ts
     ON sessions(COALESCE(last_timestamp, first_timestamp));
-CREATE INDEX IF NOT EXISTS idx_sessions_active_activity
-    ON sessions(superseded_by, COALESCE(last_timestamp, first_timestamp));
 CREATE INDEX IF NOT EXISTS idx_token_usage_cost_source ON token_usage(cost_source);
-CREATE INDEX IF NOT EXISTS idx_token_usage_model_session
-    ON token_usage(model, session_id);
-CREATE INDEX IF NOT EXISTS idx_turn_durations_duration
-    ON turn_durations(duration_ms, session_rowid);
 "#;

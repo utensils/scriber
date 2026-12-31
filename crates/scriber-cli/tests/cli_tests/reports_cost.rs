@@ -474,23 +474,33 @@ fn sync_repair_rollups_fixes_drift_non_destructively_via_cli() {
 fn tied_projects_and_cost_no_index_order_deterministically() {
     let home = tempfile::TempDir::new().unwrap();
     let projects = home.path().join(".claude").join("projects");
-    // Four projects with identical $0 cost and 1 session each.
-    for proj in ["zeta", "alpha", "mu", "beta"] {
+    // Four distinct projects + three worktrees sharing the same display label
+    // (`foo (worktree)`) with identical $0 cost so raw-key tie-breaking is exercised.
+    for dir in [
+        "-Users-test-Projects-zeta",
+        "-Users-test-Projects-alpha",
+        "-Users-test-Projects-mu",
+        "-Users-test-Projects-beta",
+        "-Users-test-Projects-foo-.claude-worktrees-wt-c",
+        "-Users-test-Projects-foo-.claude-worktrees-wt-a",
+        "-Users-test-Projects-foo-.claude-worktrees-wt-b",
+    ] {
+        let sid = format!("sess-{}", dir.trim_start_matches('-'));
         write_session(
             &projects,
-            &format!("-Users-test-Projects-{proj}"),
-            &format!("sess-{proj}"),
+            dir,
+            &sid,
             &[&format!(
-                r#"{{"type":"user","sessionId":"sess-{proj}","timestamp":"2026-04-13T00:00:00Z","message":{{"content":"hi"}}}}"#
+                r#"{{"type":"user","sessionId":"{sid}","timestamp":"2026-04-13T00:00:00Z","message":{{"content":"hi"}}}}"#
             )],
         );
     }
     let first_proj = stdout_of(&run(home.path(), &["projects", "-l", "3", "--json"]));
     let first_cost = stdout_of(&run(
         home.path(),
-        &["cost", "--no-index", "-l", "3", "--json"],
+        &["cost", "--no-index", "-l", "5", "--json"],
     ));
-    for _ in 0..5 {
+    for _ in 0..8 {
         assert_eq!(
             stdout_of(&run(home.path(), &["projects", "-l", "3", "--json"])),
             first_proj,
@@ -499,10 +509,10 @@ fn tied_projects_and_cost_no_index_order_deterministically() {
         assert_eq!(
             stdout_of(&run(
                 home.path(),
-                &["cost", "--no-index", "-l", "3", "--json"]
+                &["cost", "--no-index", "-l", "5", "--json"]
             )),
             first_cost,
-            "scriber cost --no-index --json must be deterministic across ties"
+            "scriber cost --no-index --json must be deterministic across tied worktree labels"
         );
     }
 }

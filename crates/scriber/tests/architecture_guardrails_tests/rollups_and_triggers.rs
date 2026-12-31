@@ -108,8 +108,28 @@ fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
             "missing Schema v14 trigger `{trg}`"
         );
     }
-    // Fingerprint `trg_tu_ai` body so any trigger rewrite is verified and
-    // cannot silently regress back to an O(M^2) correlated subquery on insert.
+    // Fingerprint ALL 6 trigger bodies with FNV-1a and pin against TRIGGER_REVISION=2
+    // so editing ANY trigger without bumping `TRIGGER_REVISION` and updating this
+    // pin fails CI loudly.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for (name, body) in &triggers_map {
+        for b in name
+            .bytes()
+            .chain([0u8])
+            .chain(body.bytes())
+            .chain([0xffu8])
+        {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    const EXPECTED_TRIGGER_REV_2_FNV1A: u64 = 0xb56c_d8a8_d064_e824;
+    assert_eq!(
+        (trig_rev.as_str(), hash),
+        ("2", EXPECTED_TRIGGER_REV_2_FNV1A),
+        "Trigger DDL changed without bumping TRIGGER_REVISION or updating fingerprint (got {hash:#018x})"
+    );
+
     let ai_sql = &triggers_map["trg_tu_ai"];
     assert!(
         ai_sql.contains("total_cost_usd = total_cost_usd + COALESCE(NEW.cost_usd, 0.0)")
@@ -506,8 +526,12 @@ fn missing_covering_index_heals_on_open_and_repair() {
     drop(store);
 
     let conn = Connection::open(&db_path).unwrap();
-    conn.execute_batch("DROP INDEX idx_token_usage_covering;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP INDEX idx_token_usage_covering;
+         DROP INDEX idx_sessions_active_activity;
+         DROP INDEX idx_token_usage_model_session;",
+    )
+    .unwrap();
     drop(conn);
 
     assert!(IndexStore::needs_upgrade_at(&db_path));
@@ -516,12 +540,17 @@ fn missing_covering_index_heals_on_open_and_repair() {
     let conn = Connection::open(&db_path).unwrap();
     let healed: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_token_usage_covering'",
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index'
+               AND name IN ('idx_token_usage_covering', 'idx_sessions_active_activity', 'idx_token_usage_model_session')",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(healed, 1, "open_at must heal dropped covering index");
+    assert_eq!(
+        healed, 3,
+        "open_at must heal all dropped performance indexes"
+    );
 
     conn.execute_batch("DROP INDEX idx_file_mods_session_covering;")
         .unwrap();

@@ -68,12 +68,15 @@ pub(super) fn session_rollup_update_sql(target_expr: &str, extra_where: &str) ->
     )
 }
 
-/// Names of all 10 Schema v14 covering indexes (used to detect and auto-heal
-/// missing indexes in `schema_is_current`, `needs_upgrade_at`, and `repair_rollups`).
+/// Names of all 14 performance-critical indexes checked and auto-healed by
+/// `schema_is_current`, `needs_upgrade_at`, `ensure_wal_and_schema`, and `repair_rollups`.
 pub(super) const V14_COVERING_INDEX_NAMES: &[&str] = &[
     "idx_sessions_active_primary",
     "idx_sessions_active_ts",
     "idx_sessions_active_sid",
+    "idx_sessions_active_provider_ts",
+    "idx_sessions_active_activity",
+    "idx_token_usage_model_session",
     "idx_token_usage_covering",
     "idx_tool_calls_session_covering",
     "idx_stop_reasons_session_covering",
@@ -81,34 +84,27 @@ pub(super) const V14_COVERING_INDEX_NAMES: &[&str] = &[
     "idx_pr_links_session_covering",
     "idx_thinking_session_covering",
     "idx_turn_durations_session_covering",
+    "idx_turn_durations_duration",
 ];
 
 pub(super) fn all_v14_covering_indexes_present(conn: &rusqlite::Connection) -> bool {
+    let placeholders = vec!["?"; V14_COVERING_INDEX_NAMES.len()].join(", ");
+    let sql = format!(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ({placeholders})"
+    );
     let count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master
-             WHERE type = 'index'
-               AND name IN (
-                   'idx_sessions_active_primary',
-                   'idx_sessions_active_ts',
-                   'idx_sessions_active_sid',
-                   'idx_token_usage_covering',
-                   'idx_tool_calls_session_covering',
-                   'idx_stop_reasons_session_covering',
-                   'idx_file_mods_session_covering',
-                   'idx_pr_links_session_covering',
-                   'idx_thinking_session_covering',
-                   'idx_turn_durations_session_covering'
-               )",
-            [],
+            &sql,
+            rusqlite::params_from_iter(V14_COVERING_INDEX_NAMES.iter().copied()),
             |r| r.get(0),
         )
         .unwrap_or(0);
     count == V14_COVERING_INDEX_NAMES.len() as i64
 }
 
-/// Single source of truth for Schema v14 covering indexes shared by fresh
-/// database creation (`schema.rs`) and v13→v14 migration (`migrate.rs`).
+/// Single source of truth for Schema v14 covering and hot-path indexes shared
+/// by fresh database creation (`schema.rs`), v13→v14 migration (`migrate.rs`),
+/// and auto-healing on open / `--repair-rollups`.
 pub(super) const V14_COVERING_INDEXES_SQL: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
     ON sessions(superseded_by, is_usage_primary, provider, host);
@@ -116,6 +112,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
     ON sessions(superseded_by, first_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
     ON sessions(superseded_by, session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_active_provider_ts
+    ON sessions(superseded_by, provider, first_timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_active_activity
+    ON sessions(superseded_by, COALESCE(last_timestamp, first_timestamp));
+CREATE INDEX IF NOT EXISTS idx_token_usage_model_session
+    ON token_usage(model, session_id);
 CREATE INDEX IF NOT EXISTS idx_token_usage_covering
     ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported, service_tier, inference_geo, speed, iterations);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
@@ -130,6 +132,8 @@ CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
     ON thinking_usage(session_rowid, thinking_blocks);
 CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
     ON turn_durations(session_rowid, duration_ms);
+CREATE INDEX IF NOT EXISTS idx_turn_durations_duration
+    ON turn_durations(duration_ms, session_rowid);
 "#;
 
 /// Canonical `fast_usage` JSON parser shared by in-place repricing (`reprice.rs`)

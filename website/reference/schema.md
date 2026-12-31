@@ -56,15 +56,16 @@ Fork ancestry does not merge Codex billing identities.
 | `repo_remote`                                                | TEXT              | Normalized git `origin` remote (`owner/repo`) when available.                                                                                                                                                                                      |
 | `cache_write_backfill_fp`                                    | TEXT              | Last `(size, mtime)` fingerprint attempted for legacy cache-write coverage backfill.                                                                                                                                                               |
 | `host`                                                       | TEXT              | Host label (`''` sentinel for local machine, resolved to `local_host` at query time; remote host label such as `hal9000` or `plato`).                                                                                                              |
+| `superseded_by`                                              | INTEGER           | Points to the canonical `sessions.id` when an older/smaller copy of the same Codex rollout is superseded (NULL for active rows).                                                                                                                   |
 | `is_usage_primary`                                           | INTEGER           | `1` for every active non-Codex row and the primary copy of each Codex rollout; `0` for superseded or duplicate-rank copies.                                                                                                                        |
 | `logical_session_key`                                        | TEXT              | Precomputed provider-scoped logical key (`provider\x1f<parent_or_session_or_path>`), trigger-maintained (`trg_sessions_lsk_*`).                                                                                                                    |
 | `total_cost_usd`, `total_*_tokens`, `cw_*`, `models_summary` | REAL / INT / TEXT | Trigger-maintained per-session rollups (`trg_tu_ai`/`au`/`ad`) backed by `token_usage`, verifiable with `sync --status --deep` and repairable non-destructively with `sync --repair-rollups`.                                                      |
 
 Indexes: `idx_sessions_project`, `idx_sessions_timestamp`, `idx_sessions_parent`,
-`idx_sessions_present`, `idx_sessions_source`, `idx_sessions_host_provider`,
-`idx_sessions_active_primary`, `idx_sessions_active_ts`, `idx_sessions_active_sid`,
-`idx_sessions_active_provider_ts`, `idx_sessions_activity_ts`,
-`idx_sessions_active_activity`.
+`idx_sessions_session_id`, `idx_sessions_present`, `idx_sessions_source`,
+`idx_sessions_host_provider`, `idx_sessions_active_primary`, `idx_sessions_active_ts`,
+`idx_sessions_active_sid`, `idx_sessions_active_provider_ts`,
+`idx_sessions_activity_ts`, `idx_sessions_active_activity`.
 
 ## `token_usage`
 
@@ -127,7 +128,7 @@ One row per PR URL detected in the session.
 | `pr_repository` | `owner/repo`.          |
 | `timestamp`     | When the URL appeared. |
 
-Index: `idx_pr_links_session_covering`.
+Indexes: `idx_pr_links_session_covering`, `idx_pr_links_url`.
 
 ## `file_modifications`
 
@@ -208,12 +209,13 @@ the `porter` stemmer (`migrat` matches `migration`, `migrated`, `migrates`).
 
 ### Read vs. write trade-off
 
-Schema v14 is intentionally read-optimized: 10 covering indexes and
-trigger-maintained per-session rollups (`trg_tu_ai` incremental insert,
-`trg_tu_au`/`trg_tu_ad` update/delete) add modest bulk cold-ingest overhead
-and ~1.6% live-page growth in exchange for eliminating `token_usage` joins on
+Schema v14 is intentionally read-optimized: targeted covering and composite
+indexes plus trigger-maintained per-session rollups (`trg_tu_ai` incremental
+insert, `trg_tu_au`/`trg_tu_ad` update/delete) add ~32%–45% bulk cold-ingest
+overhead (52 ms → 69 ms on 500 3-model sessions) and ~1.6% live-page growth on
+existing multi-GB indexes in exchange for eliminating `token_usage` joins on
 hot dashboard, project, cost, and summary reports (up to 10× faster dashboards
-and 2.3× faster across the 22-command report suite on multi-GB histories).
+and 2.35× faster across the 22-command report suite).
 
 ## Migration strategy
 

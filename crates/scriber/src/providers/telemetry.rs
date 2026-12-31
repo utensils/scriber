@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::pr::{append_github_pr_links, looks_like_final_pr_text};
+use super::pr::append_final_pr_links;
 use super::{MessageForFts, ProviderRecord};
 
 /// Maximum plausible single-turn wall-clock duration (4 hours) when deriving
@@ -149,9 +149,44 @@ pub(crate) fn extract_tool_modified_files(
     }
 }
 
+/// Return `true` when `s` starts with a non-`file://` URI scheme (e.g.
+/// `agent://Main`, `xd://factory_message`, `proc://bg_9/kill`, `https://...`).
+/// Windows drive prefixes (`C:\...`, `C:/...`) use `:/` rather than `://` and
+/// are unaffected.
+pub(crate) fn is_non_file_uri(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    !scheme.eq_ignore_ascii_case("file")
+}
+
+fn strip_file_uri(s: &str) -> &str {
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://") {
+        let rest = &s[7..];
+        if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+            return &rest[9..];
+        }
+        return rest;
+    }
+    s
+}
+
 fn push_clean_path(raw: &str, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
-    let cleaned = raw.trim().trim_matches('"').trim_matches('\'');
-    if !cleaned.is_empty() && !cleaned.contains('\n') && seen.insert(cleaned.to_string()) {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() || trimmed.contains('\n') || is_non_file_uri(trimmed) {
+        return;
+    }
+    let cleaned = strip_file_uri(trimmed);
+    if !cleaned.is_empty() && seen.insert(cleaned.to_string()) {
         out.push(cleaned.to_string());
     }
 }
@@ -159,8 +194,14 @@ fn push_clean_path(raw: &str, seen: &mut BTreeSet<String>, out: &mut Vec<String>
 /// Normalize a modified file path against the session's `cwd` so absolute tool
 /// paths (`/repo/src/lib.rs`) and relative snapshot/patch paths (`src/lib.rs`,
 /// `./src/lib.rs`) collapse to one canonical repo-relative key before dedup.
+/// Returns an empty string for non-`file://` virtual URIs (e.g. `agent://Main`,
+/// `xd://factory_message`).
 pub(crate) fn normalize_modified_file_path(raw: &str, cwd: Option<&str>) -> String {
-    let mut s = raw.trim().trim_matches('"').trim_matches('\'');
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() || is_non_file_uri(trimmed) {
+        return String::new();
+    }
+    let mut s = strip_file_uri(trimmed);
     if let Some(base) = cwd.map(str::trim).filter(|c| !c.is_empty()) {
         let base_trimmed = base.trim_end_matches('/');
         if let Some(rel) = s.strip_prefix(base_trimmed)
@@ -241,14 +282,14 @@ pub(crate) fn derive_turn_durations(messages: &[MessageForFts]) -> Vec<(u64, Str
 }
 
 /// Scan assistant messages in a [`ProviderRecord`] for explicitly created PR
-/// URLs on the same line as a creation verb when a provider lacks native PR
-/// link extraction.
+/// URLs on the same line as a creation verb (skipping fenced code blocks and
+/// raw/escaped code literals) when a provider lacks native PR link extraction.
 pub(crate) fn extract_pr_links_from_messages(entry: &mut ProviderRecord) {
     let mut seen: BTreeSet<String> = entry.pr_links.iter().map(|l| l.1.clone()).collect();
     let candidates: Vec<(String, Option<String>)> = entry
         .messages
         .iter()
-        .filter(|m| m.msg_type == "assistant" && looks_like_final_pr_text(&m.content))
+        .filter(|m| m.msg_type == "assistant")
         .map(|m| {
             let iso = m
                 .timestamp_ms
@@ -258,10 +299,40 @@ pub(crate) fn extract_pr_links_from_messages(entry: &mut ProviderRecord) {
         })
         .collect();
     for (text, iso) in candidates {
-        for line in text.lines() {
-            if looks_like_final_pr_text(line) {
-                append_github_pr_links(entry, &mut seen, line, iso.as_deref());
-            }
+        append_final_pr_links(entry, &mut seen, &text, iso.as_deref());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_uris_filtered_and_file_uris_unwrapped() {
+        for uri in [
+            "agent://Main",
+            "xd://factory_message",
+            "proc://bg_9/kill",
+            "local://scratch",
+            "conflict://*",
+            "https://example.com/foo.rs",
+        ] {
+            assert!(is_non_file_uri(uri), "expected {uri} to be rejected");
+            assert_eq!(normalize_modified_file_path(uri, Some("/repo")), "");
         }
+
+        assert_eq!(
+            normalize_modified_file_path("file:///repo/src/lib.rs", Some("/repo")),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            normalize_modified_file_path("file://localhost/repo/src/main.rs", Some("/repo")),
+            "src/main.rs"
+        );
+        assert!(!is_non_file_uri(r"C:\repo\src\lib.rs"));
+        assert_eq!(
+            normalize_modified_file_path(r"C:\repo\src\lib.rs", None),
+            r"C:\repo\src\lib.rs"
+        );
     }
 }

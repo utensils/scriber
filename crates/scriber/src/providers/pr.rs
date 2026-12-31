@@ -17,6 +17,82 @@ pub fn append_github_pr_links(
     }
 }
 
+/// Extract PR URLs from assistant prose lines that explicitly report creating
+/// or opening a PR, skipping fenced code blocks and raw/escaped code literals
+/// so quoted test fixtures or unrelated links in the same message are ignored.
+pub(crate) fn append_final_pr_links(
+    entry: &mut ProviderRecord,
+    seen: &mut BTreeSet<String>,
+    text: &str,
+    timestamp: Option<&str>,
+) {
+    for link in extract_final_pr_links(text, timestamp.unwrap_or_default()) {
+        if seen.insert(link.1.clone()) {
+            entry.pr_links.push(link);
+        }
+    }
+}
+
+/// Line-scoped, code-fence-aware PR link extractor for final assistant prose.
+pub(crate) fn extract_final_pr_links(
+    text: &str,
+    timestamp: &str,
+) -> Vec<(i64, String, String, String)> {
+    if !text.contains(GITHUB_PR_PREFIX) || !text.contains("/pull/") {
+        return Vec::new();
+    }
+    let has_create_marker = text.contains("::git-create-pr");
+    let mut in_fence: Option<char> = None;
+    let mut links = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(fence_ch) = fence_marker(trimmed) {
+            match in_fence {
+                None => in_fence = Some(fence_ch),
+                Some(open) if open == fence_ch => in_fence = None,
+                Some(_) => {}
+            }
+            continue;
+        }
+        if in_fence.is_some() || looks_like_code_literal_line(line) {
+            continue;
+        }
+        if has_create_marker || line_looks_like_final_pr(line) {
+            links.extend(extract_github_pr_links(line, timestamp));
+        }
+    }
+    links
+}
+
+fn fence_marker(trimmed: &str) -> Option<char> {
+    if trimmed.starts_with("```") {
+        Some('`')
+    } else if trimmed.starts_with("~~~") {
+        Some('~')
+    } else {
+        None
+    }
+}
+
+fn looks_like_code_literal_line(line: &str) -> bool {
+    line.contains("r#\"")
+        || line.contains("r##\"")
+        || line.contains("\\\"https://github.com/")
+        || line.contains("assert_eq!(")
+        || line.contains("assert!(")
+}
+
+fn line_looks_like_final_pr(line: &str) -> bool {
+    if !line.contains(GITHUB_PR_PREFIX) || !line.contains("/pull/") {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("opened ")
+        || lower.contains("created pr")
+        || lower.contains("created pull request")
+        || lower.contains("created https://github.com/")
+}
+
 pub fn extract_github_pr_links(text: &str, timestamp: &str) -> Vec<(i64, String, String, String)> {
     let mut links = Vec::new();
     let mut start_at = 0usize;
@@ -75,20 +151,6 @@ fn value_looks_like_gh_pr_command(value: &serde_json::Value, depth: usize) -> bo
         }
         _ => false,
     }
-}
-
-pub(crate) fn looks_like_final_pr_text(text: &str) -> bool {
-    text.contains("::git-create-pr")
-        || text.lines().any(|line| {
-            if !line.contains("https://github.com/") || !line.contains("/pull/") {
-                return false;
-            }
-            let lower = line.to_ascii_lowercase();
-            lower.contains("opened ")
-                || lower.contains("created pr")
-                || lower.contains("created pull request")
-                || lower.contains("created https://github.com/")
-        })
 }
 
 fn parse_pr_path(rest: &str) -> Option<(i64, String, String, usize)> {
@@ -190,5 +252,23 @@ mod tests {
         assert!(!looks_like_gh_pr_command(
             r#"{"cmd":"rg -n \"pull/|gh pr|git-create-pr\" src tests"}"#
         ));
+    }
+
+    #[test]
+    fn extract_final_pr_links_skips_code_fences_literals_and_unrelated_lines() {
+        let msg = "\
+I opened https://github.com/utensils/scriber/pull/128 cleanly.
+Also inspected https://github.com/NixOS/nixpkgs/pull/609804 for reference.
+```rust
+let fixture = \"Opened https://github.com/utensils/scriber/pull/666\";
+```
+~~~json
+{\"text\":\"Opened https://github.com/utensils/scriber/pull/999\"}
+~~~
+    r#\"{\"text\":\"Opened https://github.com/utensils/scriber/pull/88\"}\"#
+";
+        let links = extract_final_pr_links(msg, "2026-12-31T22:00:00Z");
+        let nums: Vec<i64> = links.iter().map(|l| l.0).collect();
+        assert_eq!(nums, vec![128]);
     }
 }

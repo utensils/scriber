@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::pr::{append_github_pr_links, looks_like_final_pr_text};
+use super::pr::append_final_pr_links;
 use super::{DiscoveredFile, MessageForFts, ProviderRecord, SessionProvider, expand_home};
 use crate::parser::stream_records;
 
@@ -205,8 +205,8 @@ fn apply_droid_record(
             &mut entry.thinking_block_count,
         );
         if !text.is_empty() {
-            if role == "assistant" && looks_like_final_pr_text(&text) {
-                append_github_pr_links(entry, pr_links_seen, &text, ts_str);
+            if role == "assistant" {
+                append_final_pr_links(entry, pr_links_seen, &text, ts_str);
             }
             entry.messages.push(MessageForFts {
                 msg_type: role.to_string(),

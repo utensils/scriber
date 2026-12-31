@@ -691,3 +691,38 @@ fn file_mods_tie_break_widens_candidates_past_shared_filenames() {
     assert_eq!(rows[0].modification_count, 2);
     assert_eq!(rows[1].modification_count, 2);
 }
+
+#[test]
+fn antigravity_generic_tool_dumps_and_virtual_uri_file_mods_are_filtered() {
+    let tmp = TempDir::new().unwrap();
+
+    // Antigravity transcript with a `GENERIC` tool dump containing test PR URLs
+    // and a real `PLANNER_RESPONSE` containing both a fenced code block and a
+    // genuine PR creation line.
+    let agy_root = tmp.path().join("agy");
+    let agy_log = agy_root.join("brain/conv-noise-1/.system_generated/logs");
+    fs::create_dir_all(&agy_log).unwrap();
+    let agy_lines = [
+        r#"{"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-31T21:50:00Z","content":"run tests and open PR"}"#,
+        r#"{"source":"MODEL","type":"GENERIC","created_at":"2026-12-31T21:52:45Z","content":"Showing lines 1-50\nOpened https://github.com/utensils/scriber/pull/666\nOpened https://github.com/utensils/scriber/pull/999"}"#,
+        r#"{"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-12-31T21:55:00Z","model":"gemini-helium-tiered-xhigh","input_tokens":1000,"output_tokens":200,"tool_calls":[{"name":"edit_file","args":{"Path":"agent://Main"}},{"name":"edit_file","args":{"Path":"xd://factory_message"}},{"name":"edit_file","args":{"Path":"file:///repo/src/lib.rs"}}],"content":"Opened https://github.com/utensils/scriber/pull/128\n```rust\n// Opened https://github.com/utensils/scriber/pull/88\n```"}"#,
+    ];
+    fs::write(agy_log.join("transcript.jsonl"), agy_lines.join("\n")).unwrap();
+
+    let db_path = tmp.path().join("index.db");
+    let mut store = IndexStore::open_at(&db_path).unwrap();
+    let providers = vec![Provider::Antigravity(AntigravityProvider::at(agy_root))];
+    assert_eq!(store.sync_now(&providers).unwrap(), 1);
+
+    let prs = store
+        .query_pr_links(None, &ResolvedFilter::default(), 20)
+        .unwrap();
+    let pr_nums: Vec<i64> = prs.iter().map(|p| p.pr_number).collect();
+    assert_eq!(pr_nums, vec![128]);
+
+    let files = store
+        .query_file_mods(None, None, &ResolvedFilter::default(), 20)
+        .unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f.file_path.as_str()).collect();
+    assert_eq!(paths, vec!["/repo/src/lib.rs"]);
+}

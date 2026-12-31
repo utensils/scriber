@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use super::pr::{append_github_pr_links, looks_like_final_pr_text};
+use super::pr::append_final_pr_links;
 use super::{DiscoveredFile, MessageForFts, ProviderRecord, SessionProvider, expand_home};
 use crate::parser::stream_records;
 
@@ -228,6 +228,11 @@ fn apply_antigravity_record(
                 });
             }
         }
+        ("MODEL", "GENERIC") => {
+            // Raw tool-output records (e.g. `read_file` / `run_command` dumps):
+            // carry no tokens, model, or tool_calls, and would otherwise inflate
+            // assistant message counts and leak code fixtures into PR links.
+        }
         ("MODEL", _) => {
             apply_antigravity_model_record(
                 entry,
@@ -339,9 +344,7 @@ fn apply_antigravity_model_record(
             content: content.to_string(),
             timestamp_ms,
         });
-        if looks_like_final_pr_text(content) {
-            append_github_pr_links(entry, pr_links_seen, content, ts_str);
-        }
+        append_final_pr_links(entry, pr_links_seen, content, ts_str);
     }
 }
 

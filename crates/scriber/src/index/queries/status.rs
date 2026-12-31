@@ -1,0 +1,245 @@
+use std::collections::HashMap;
+
+use anyhow::Result;
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter};
+
+use super::super::IndexStore;
+use super::super::helpers::{delete_session_derived, now_unix_secs, reconcile_codex_copies};
+use super::super::types::{HostStatusRow, ProviderStatusRow, RetentionStats};
+use crate::filter::ResolvedFilter;
+use crate::providers::Provider;
+
+impl IndexStore {
+    pub fn provider_status(
+        &self,
+        providers: &[Provider],
+        deep: bool,
+        filter: &ResolvedFilter,
+    ) -> Result<Vec<ProviderStatusRow>> {
+        let mut rows = Vec::new();
+        for provider in providers {
+            let id = provider.id();
+            let discovered = provider.enumerate()?;
+            let parse_failures = if deep {
+                let mut failures = 0usize;
+                for file in &discovered {
+                    if provider.parse(file).is_err() {
+                        failures += 1;
+                    }
+                }
+                Some(failures)
+            } else {
+                None
+            };
+            let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+            let local_scope = if filter.hosts.is_empty() {
+                " AND s.host = ''"
+            } else {
+                ""
+            };
+            let mut params = vec![SqlValue::Text(id.to_string())];
+            params.extend(pred_params);
+            let (indexed, live, retained, archived): (i64, i64, i64, i64) =
+                self.conn.query_row(
+                    &format!(
+                        r#"SELECT COUNT(*),
+                                  SUM(CASE WHEN s.present_on_disk = 1 AND s.archived_at IS NULL THEN 1 ELSE 0 END),
+                                  SUM(CASE WHEN s.present_on_disk = 0 THEN 1 ELSE 0 END),
+                                  SUM(CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END)
+                           FROM sessions s WHERE s.provider = ?{local_scope}{pred}"#
+                    ),
+                    params_from_iter(params),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                            row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                            row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                        ))
+                    },
+                )?;
+            rows.push(ProviderStatusRow {
+                provider: id.to_string(),
+                root_dir: provider.root_dir().to_string_lossy().into_owned(),
+                enabled: provider.enabled(),
+                discovered_files: discovered.len(),
+                parse_failures,
+                indexed_sessions: indexed,
+                live_sessions: live,
+                retained_sessions: retained,
+                archived_sessions: archived,
+                last_sync: self
+                    .meta_get(&format!("last_sync:{id}"))
+                    .and_then(|s| s.parse::<i64>().ok()),
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Per-host session & sync health summary (`scriber sync --status`).
+    /// Uses `GROUP BY s.host, s.provider` instead of `GROUP_CONCAT` across every
+    /// row so multi-host status queries finish in milliseconds.
+    pub fn host_status(&self, filter: &ResolvedFilter) -> Result<Vec<HostStatusRow>> {
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = format!(
+            r#"SELECT s.host,
+                      s.provider,
+                      COUNT(*),
+                      SUM(CASE WHEN s.present_on_disk = 1 AND s.archived_at IS NULL THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN s.present_on_disk = 0 THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END)
+               FROM sessions s
+               WHERE 1 = 1{pred}
+               GROUP BY s.host, s.provider
+               ORDER BY CASE WHEN s.host = '' THEN 0 ELSE 1 END, s.host ASC, COUNT(*) DESC, s.provider ASC"#
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(pred_params), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+            ))
+        })?;
+
+        struct HostAcc {
+            providers: Vec<(String, i64)>,
+            indexed: i64,
+            live: i64,
+            retained: i64,
+            archived: i64,
+        }
+        let mut order: Vec<String> = Vec::new();
+        let mut by_host: HashMap<String, HostAcc> = HashMap::new();
+        for row in rows {
+            let (raw_host, provider, indexed, live, retained, archived) = row?;
+            if !by_host.contains_key(&raw_host) {
+                order.push(raw_host.clone());
+            }
+            let acc = by_host.entry(raw_host).or_insert_with(|| HostAcc {
+                providers: Vec::new(),
+                indexed: 0,
+                live: 0,
+                retained: 0,
+                archived: 0,
+            });
+            acc.providers.push((provider, indexed));
+            acc.indexed += indexed;
+            acc.live += live;
+            acc.retained += retained;
+            acc.archived += archived;
+        }
+
+        let mut out = Vec::with_capacity(order.len());
+        for raw_host in order {
+            let Some(mut acc) = by_host.remove(&raw_host) else {
+                continue;
+            };
+            acc.providers
+                .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let providers = acc.providers.into_iter().map(|(p, _)| p).collect();
+            let is_local = raw_host.is_empty();
+            let ssh_target = if is_local {
+                None
+            } else {
+                self.meta_get(&format!("remote_ssh:{raw_host}"))
+            };
+            let last_sync = if is_local {
+                self.conn
+                    .query_row(
+                        "SELECT MAX(CAST(value AS INTEGER)) FROM meta WHERE key LIKE 'last_sync:%'",
+                        [],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .ok()
+                    .flatten()
+            } else {
+                self.meta_get(&format!("remote_last_sync:{raw_host}"))
+                    .and_then(|s| s.parse::<i64>().ok())
+            };
+            out.push(HostStatusRow {
+                host: self.resolve_display_host(raw_host),
+                is_local,
+                ssh_target,
+                providers,
+                indexed_sessions: acc.indexed,
+                live_sessions: acc.live,
+                retained_sessions: acc.retained,
+                archived_sessions: acc.archived,
+                last_sync,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn retention_stats(&self, filter: &ResolvedFilter) -> Result<RetentionStats> {
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        self.conn
+            .query_row(
+                &format!(
+                    r#"SELECT COUNT(*),
+                              SUM(CASE WHEN s.present_on_disk = 1 AND s.archived_at IS NULL THEN 1 ELSE 0 END),
+                              SUM(CASE WHEN s.present_on_disk = 0 THEN 1 ELSE 0 END),
+                              SUM(CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END)
+                       FROM sessions s WHERE 1 = 1 {pred}"#
+                ),
+                params_from_iter(pred_params),
+                |row| {
+                    Ok(RetentionStats {
+                        total_sessions: row.get(0)?,
+                        live_sessions: row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        retained_sessions: row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        archived_sessions: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn prune_retained(
+        &mut self,
+        older_than_secs: i64,
+        filter: &ResolvedFilter,
+    ) -> Result<usize> {
+        let _lock = self.acquire_write_lock()?;
+        let cutoff = now_unix_secs() as i64 - older_than_secs;
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        // Pruning is explicitly destructive and must include retained physical
+        // aliases, otherwise pruning a canonical copy would resurrect an old one.
+        let pred = pred.replace(" AND s.superseded_by IS NULL", "");
+        let sql = format!(
+            r#"SELECT s.id FROM sessions s
+               WHERE s.present_on_disk = 0
+                 AND COALESCE(s.archived_at, 0) > 0
+                 AND s.archived_at < ?{pred}"#
+        );
+        let mut binds = vec![SqlValue::Integer(cutoff)];
+        binds.extend(pred_params);
+        let ids = {
+            let mut stmt = self.conn.prepare(&sql)?;
+            stmt.query_map(params_from_iter(binds), |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for id in &ids {
+            delete_session_derived(&tx, *id)?;
+            tx.execute("DELETE FROM sessions WHERE id = ?", params![id])?;
+        }
+        tx.execute("UPDATE sessions SET superseded_by = NULL WHERE superseded_by NOT IN (SELECT id FROM sessions)", [])?;
+        reconcile_codex_copies(&tx)?;
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
+    pub fn vacuum(&self) -> Result<()> {
+        let _lock = self.acquire_write_lock()?;
+        self.conn.execute_batch("VACUUM")?;
+        Ok(())
+    }
+}

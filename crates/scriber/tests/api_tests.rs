@@ -107,6 +107,7 @@ fn api_default_config_indexes_and_queries_temp_home() {
             None,
             Filter {
                 providers: vec![Provider::Claude],
+                hosts: Vec::new(),
                 model: Some("sonnet".to_string()),
                 since: Some("2026-04-01".to_string()),
                 until: Some("2026-04-30".to_string()),

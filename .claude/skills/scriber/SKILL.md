@@ -32,13 +32,14 @@ deleted or archived on disk are **retained** in the index (`present_on_disk=0`).
 | "Inspect one session in detail (or read its messages)" | `scriber show <id-prefix> --messages --json` |
 | "Where did we discuss `<topic>`?" | `scriber search "<query>" --context 1 --limit 15 --json` |
 | "Exact case-sensitive search across all providers" | `scriber search "<ExactSymbol>" --case-sensitive --json` |
-| "How much did I spend by project / model / provider / day / week?" | `scriber cost --by <project\|model\|provider\|session\|day\|week> --since 30d --json` |
+| "How much did I spend by project / model / provider / host / day / week?" | `scriber cost --by <project\|model\|provider\|host\|session\|day\|week> --since 30d --json` |
 | "Am I on track for my monthly budget?" | `scriber cost --budget 250 --json` (or bare `--budget` if configured) |
 | "Flat-monthly subscription leverage" | `scriber stats --plan flat-monthly:250 --json` |
 | "Most-used tools / hot files / PRs / turn latency / timeline" | `scriber stats --<tools\|files\|prs\|turns\|timeline\|weekly\|activity> --json` (add `--canonical` for cross-harness tool/stop-reason families) |
 | "Export a session (even if deleted from disk)" | `scriber export <id-prefix> --json` or `--format markdown` |
 | "Check provider health / root dirs (read-only)" | `scriber sync --status --json` (add `--deep` to count parse failures) |
-| "Merge another machine's index into this one" | `scriber sync --merge <other-index.db> --json` |
+| "Sync sessions from a remote SSH host (or all configured remotes)" | `scriber sync --remote <ssh-host\|all> --json` |
+| "Merge another machine's index into this one" | `scriber sync --merge <other-index.db> --merge-host <host> --json` |
 | "Evaluate monthly budget alerts once (cron/CI)" | `scriber watch --check-alerts --budget 250 --json` |
 | "Run scriber as an MCP server for coding agents" | `scriber mcp` (stdio JSON-RPC 2.0 server; configure in harness MCP settings) |
 
@@ -51,7 +52,7 @@ deleted or archived on disk are **retained** in the index (`present_on_disk=0`).
 - `scriber cost` — Spend, token, model, and monthly budget analytics
 - `scriber stats` — Activity summary and telemetry (tools, files, PRs, turns, timeline, activity)
 - `scriber export` — Export session transcripts to Markdown or JSON (including retained sessions)
-- `scriber sync` — Sync the session index, inspect provider health, or prune/vacuum the database
+- `scriber sync` — Sync local or remote session indexes, inspect host/provider health, or prune/vacuum
 - `scriber mcp` — Run a read-only stdio MCP server exposing scriber tools to coding agents
 - `scriber watch` — Tail Claude Code's debug log in real time and optionally watch monthly budget alerts
 - `scriber skills` — Generate or install the scriber agent skill for coding harnesses
@@ -65,6 +66,7 @@ Run `scriber <command> --help` for full flags.
 | Flag | Effect |
 | --- | --- |
 | `--provider <id[,id...]>` | Restrict to one or more of the 21 provider IDs (repeatable or comma-separated). |
+| `--host <host[,host...]>` | Restrict to one or more hosts (e.g. `hal9000`, `plato`, `local`; repeatable or comma-separated). |
 | `--model <substr>` | Substring match on model ID (e.g. `opus`, `sonnet`, `gpt-6`, `gemini-4`). |
 | `--since <when>` / `--until <when>` | Accepts `YYYY-MM-DD`, RFC3339, `today`, `yesterday`, `mtd`, or spans (`7d`, `12h`, `2w`, `1mo`). |
 | `--project <substr>` | Substring match on project path (also matches raw CWD and git remote in `projects`; supported on `projects`, `sessions`, `show`, `search`, `cost` except `--by day\|week`, `stats` with `--tools`/`--files`/`--prs`/`--turns`, and `export`). |
@@ -75,6 +77,16 @@ Run `scriber <command> --help` for full flags.
 ## Configuration & Extra Sources
 
 - Repeatable global `--session-dir PROVIDER=PATH` adds extra directories without replacing defaults.
+- `~/.scriber/remotes.json` (or `$SCRIBER_REMOTES_CONFIG` / `--remotes-config FILE`) configures multi-host SSH sync (`scriber sync` automatically syncs `auto_sync: true` remotes unless `--local-only` is passed):
+  ```json
+  {
+    "local_host": "halcyon",
+    "remotes": {
+      "hal9000": { "ssh": "hal9000", "auto_sync": true },
+      "plato":   { "ssh": "plato",   "auto_sync": true }
+    }
+  }
+  ```
 - `~/.scriber/config.json` (or `$SCRIBER_CONFIG` / `--config FILE`) supports:
   ```json
   {

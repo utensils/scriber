@@ -150,10 +150,13 @@ pub fn short_project_label(project_root: &str, repo_remote: Option<&str>) -> Str
 }
 
 /// Memoized resolver used across a sync or backfill pass.
-#[derive(Default)]
 pub struct ProjectResolver {
     /// Optional user overrides from `config.json` (`pattern` → `canonical_root`).
     overrides: Vec<(String, String)>,
+    /// Whether live filesystem `.git` inspection is permitted. Disabled when
+    /// resolving sessions from remote hosts so remote paths (e.g. a macOS
+    /// remote's `/Users/...`) never probe the local machine's checkouts.
+    allow_local_fs: bool,
     /// Known canonical project roots indexed by lowercase basename (`"mold"` → `["/Users/.../mold"]`).
     known_by_basename: HashMap<String, Vec<String>>,
     /// Known canonical project roots indexed by normalized `repo_remote`.
@@ -162,6 +165,19 @@ pub struct ProjectResolver {
     cache: HashMap<(String, Option<String>), ResolvedProject>,
     /// Cache of on-disk `.git` inspection per directory path.
     git_cache: HashMap<PathBuf, Option<GitInspection>>,
+}
+
+impl Default for ProjectResolver {
+    fn default() -> Self {
+        Self {
+            overrides: Vec::new(),
+            allow_local_fs: true,
+            known_by_basename: HashMap::new(),
+            known_by_remote: HashMap::new(),
+            cache: HashMap::new(),
+            git_cache: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +189,17 @@ struct GitInspection {
 
 impl ProjectResolver {
     pub fn new(overrides: &BTreeMap<String, String>) -> Self {
+        Self::with_local_fs(overrides, true)
+    }
+
+    /// Create a resolver for remote-host sessions (disables local filesystem
+    /// `.git` inspection while keeping user overrides, `repo_remote`
+    /// unification, and deleted-worktree heuristics active).
+    pub fn new_remote(overrides: &BTreeMap<String, String>) -> Self {
+        Self::with_local_fs(overrides, false)
+    }
+
+    pub fn with_local_fs(overrides: &BTreeMap<String, String>, allow_local_fs: bool) -> Self {
         let mut sorted: Vec<(String, String)> = overrides
             .iter()
             .map(|(k, v)| (clean_path_str(k), clean_path_str(v)))
@@ -182,6 +209,7 @@ impl ProjectResolver {
         sorted.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
         Self {
             overrides: sorted,
+            allow_local_fs,
             ..Self::default()
         }
     }
@@ -203,7 +231,8 @@ impl ProjectResolver {
         }
         // If this path exists on disk inside a git repo, register its true repo
         // root rather than a subdirectory (e.g. `scriber/crates/scriber`).
-        let (canonical_root, canonical_remote) = if Path::new(&root).exists()
+        let (canonical_root, canonical_remote) = if self.allow_local_fs
+            && Path::new(&root).exists()
             && let Some(git) = self.inspect_git_root(Path::new(&root))
             && git.worktree_name.is_none()
         {
@@ -283,10 +312,10 @@ impl ProjectResolver {
             }
         }
 
-        // Layer 1: Live Git ground truth on disk (ONLY when the path actually
-        // exists — walking upward from deleted paths can lose worktree labels
-        // or get hijacked by a dotfiles `$HOME/.git` repo!).
-        let path_exists = Path::new(cleaned).exists();
+        // Layer 1: Live Git ground truth on disk (ONLY for local sessions when
+        // the path actually exists — walking upward from deleted paths can lose
+        // worktree labels or get hijacked by a dotfiles `$HOME/.git` repo!).
+        let path_exists = self.allow_local_fs && Path::new(cleaned).exists();
         if path_exists && let Some(git) = self.inspect_git_root(Path::new(cleaned)) {
             let remote = git.repo_remote.or(normalized_hint);
             // Prefer an already-known absolute root for the same remote if this

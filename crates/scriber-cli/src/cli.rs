@@ -68,6 +68,24 @@ impl From<ProviderArg> for ProviderKind {
     }
 }
 
+/// Transport mode selector for `scriber sync --remote`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RemoteModeArg {
+    /// Mirror narrow transcript files via SSH/rsync and parse locally (default; zero remote install).
+    Transcripts,
+    /// Pull and merge the remote host's `~/.scriber/index.db`.
+    Index,
+}
+
+impl From<RemoteModeArg> for scriber::remote::RemoteSyncMode {
+    fn from(mode: RemoteModeArg) -> Self {
+        match mode {
+            RemoteModeArg::Transcripts => scriber::remote::RemoteSyncMode::Transcripts,
+            RemoteModeArg::Index => scriber::remote::RemoteSyncMode::Index,
+        }
+    }
+}
+
 /// Cross-cutting filter flags shared by every reporting command. Flattened into
 /// each command alongside its own options (`--project`, `--limit`, …).
 #[derive(Args, Clone, Debug, Default)]
@@ -76,6 +94,10 @@ pub struct FilterArgs {
     /// Default: all indexed providers.
     #[arg(long, value_enum, value_delimiter = ',')]
     pub provider: Vec<ProviderArg>,
+    /// Restrict to one or more hosts (repeatable or comma-separated, e.g. `hal9000`, `local`).
+    /// Default: all indexed hosts.
+    #[arg(long, value_delimiter = ',')]
+    pub host: Vec<String>,
     /// Only sessions whose model matches this substring (e.g. `opus`, `gpt-5`).
     #[arg(long)]
     pub model: Option<String>,
@@ -101,8 +123,15 @@ impl FilterArgs {
             .collect();
         providers.sort();
         providers.dedup();
+        let mut hosts = Vec::with_capacity(self.host.len());
+        for raw in &self.host {
+            hosts.push(scriber::normalize_host_name(raw)?);
+        }
+        hosts.sort();
+        hosts.dedup();
         Ok(ResolvedFilter {
             providers,
+            hosts,
             model: self.model.clone(),
             since_ms: self
                 .since

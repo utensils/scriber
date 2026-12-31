@@ -74,17 +74,24 @@ pub fn run() -> Result<()> {
 
     if !recent_sessions.is_empty() {
         println!("\n{}", ui::section_title("Recent Sessions"));
+        let show_host = ui::spans_hosts(recent_sessions.iter().map(|r| r.host.as_str()));
         let show_provider =
             ui::spans_providers(recent_sessions.iter().map(|r| r.provider.as_str()));
         let mut table = ui::table();
         let mut headers = vec![
             "Project", "Session", "Date", "Messages", "Duration", "Model",
         ];
+        let mut offset = 0usize;
         if show_provider {
             headers.insert(0, "Provider");
+            offset += 1;
+        }
+        if show_host {
+            headers.insert(0, "Host");
+            offset += 1;
         }
         table.set_header(ui::header(headers));
-        ui::right_align(&mut table, if show_provider { &[4, 5] } else { &[3, 4] });
+        ui::right_align(&mut table, &[3 + offset, 4 + offset]);
         for s in &recent_sessions {
             let sid: String = s
                 .session_id
@@ -113,6 +120,9 @@ pub fn run() -> Result<()> {
             ];
             if show_provider {
                 cells.insert(0, ui::cell_provider(&s.provider));
+            }
+            if show_host {
+                cells.insert(0, ui::cell_host(&s.host));
             }
             table.add_row(cells);
         }

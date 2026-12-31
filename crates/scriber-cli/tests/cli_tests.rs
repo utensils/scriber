@@ -4140,3 +4140,158 @@ fn cache_write_late_zero_agrees_with_direct_claude_scan() {
         );
     }
 }
+
+#[test]
+fn multihost_merge_host_filter_cost_by_host_and_reassign_guard() {
+    let local_home = fixture_home();
+    let remote_home = fixture_home();
+
+    // Index remote_home into its own index.db first.
+    let remote_sync = run(remote_home.path(), &["sync", "--json"]);
+    assert!(
+        remote_sync.status.success(),
+        "remote sync failed: {}",
+        stderr_of(&remote_sync)
+    );
+    let remote_db = remote_home.path().join(".scriber/index.db");
+
+    // Sync local_home, then merge remote_db attributed to host "hal9000".
+    let local_sync = run(local_home.path(), &["sync", "--local-only", "--json"]);
+    assert!(
+        local_sync.status.success(),
+        "local sync failed: {}",
+        stderr_of(&local_sync)
+    );
+
+    // Add a unique session to remote_home before re-syncing and merging so
+    // local and remote have distinct rows.
+    let extra_dir = remote_home
+        .path()
+        .join(".claude/projects/-home-james-remote-app");
+    fs::create_dir_all(&extra_dir).unwrap();
+    fs::write(
+        extra_dir.join("remote-only-sess.jsonl"),
+        [
+            r#"{"type":"user","sessionId":"remote-only-sess","cwd":"/home/james/remote-app","timestamp":"2026-12-02T10:00:00Z","message":{"content":"hello from hal9000"}}"#,
+            r#"{"type":"assistant","sessionId":"remote-only-sess","timestamp":"2026-12-02T10:00:05Z","message":{"model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"reply from hal9000"}],"usage":{"input_tokens":50000,"output_tokens":5000}}}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    assert!(
+        run(remote_home.path(), &["sync", "--json"])
+            .status
+            .success()
+    );
+
+    let merge_out = run(
+        local_home.path(),
+        &[
+            "sync",
+            "--merge",
+            remote_db.to_str().unwrap(),
+            "--merge-host",
+            "hal9000",
+            "--json",
+        ],
+    );
+    assert!(
+        merge_out.status.success(),
+        "merge --merge-host failed: {}",
+        stderr_of(&merge_out)
+    );
+
+    // Filter sessions by --host hal9000.
+    let hal_sessions = run(
+        local_home.path(),
+        &["sessions", "--host", "hal9000", "--json"],
+    );
+    assert!(
+        hal_sessions.status.success(),
+        "sessions --host failed: {}",
+        stderr_of(&hal_sessions)
+    );
+    let arr = json_of(&hal_sessions);
+    let arr = arr.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["host"], "hal9000");
+    assert_eq!(arr[0]["session_id"], "remote-only-sess");
+
+    // `cost --by host --json` reports both local and hal9000.
+    let cost_host = run(local_home.path(), &["cost", "--by", "host", "--json"]);
+    assert!(
+        cost_host.status.success(),
+        "cost --by host failed: {}",
+        stderr_of(&cost_host)
+    );
+    let host_rows = json_of(&cost_host);
+    let host_rows = host_rows.as_array().unwrap();
+    assert_eq!(host_rows.len(), 2);
+    assert!(
+        host_rows
+            .iter()
+            .any(|r| r["host"] == "hal9000" && r["is_local"] == false)
+    );
+    assert!(host_rows.iter().any(|r| r["is_local"] == true));
+
+    // `sync --status --json` includes `"hosts"` array.
+    let status = run(local_home.path(), &["sync", "--status", "--json"]);
+    assert!(status.status.success(), "{}", stderr_of(&status));
+    let status_val = json_of(&status);
+    let hosts = status_val["hosts"].as_array().expect("hosts array");
+    assert_eq!(hosts.len(), 2);
+
+    // Invalid flag combinations fail cleanly.
+    assert!(
+        !run(local_home.path(), &["sync", "--all-hosts"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(local_home.path(), &["sync", "--merge-host", "hal9000"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(local_home.path(), &["sync", "--reassign-host", "hal9000"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(
+            local_home.path(),
+            &["sync", "--local-only", "--remote", "hal9000"]
+        )
+        .status
+        .success()
+    );
+
+    // Reassigning an active config.json session_dir must be refused (H1 guard).
+    let active_src = local_home.path().join("extra-codex");
+    fs::create_dir_all(&active_src).unwrap();
+    fs::write(
+        local_home.path().join(".scriber/config.json"),
+        serde_json::json!({
+            "providers": {
+                "codex": { "session_dirs": [active_src] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let refused = run(
+        local_home.path(),
+        &[
+            "sync",
+            "--reassign-host",
+            "hal9000",
+            "--path-prefix",
+            active_src.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "reassign-host must refuse active local session_dir"
+    );
+}

@@ -12,12 +12,15 @@ use anyhow::Result;
 
 use crate::filter::{ProviderKind, QueryFilter, ResolvedFilter};
 use crate::index::{
-    ActivityData, CostSummary, FileModRow, IndexStore, IndexedSession, MergeReport, ModelUsageRow,
-    PrLinkRow, ProjectSummaryRow, ProviderCostRow, ProviderStatusRow, RetentionStats,
-    SearchFtsOptions, SearchHit, SearchIter, SessionCostRow, SessionDetail, SessionIter,
-    SessionToolRow, SummaryData, TimelineRow, ToolRow, TurnStatsRow,
+    ActivityData, CostSummary, FileModRow, HostCostRow, HostStatusRow, IndexStore, IndexedSession,
+    MergeReport, ModelUsageRow, PrLinkRow, ProjectSummaryRow, ProviderCostRow, ProviderStatusRow,
+    RetentionStats, SearchFtsOptions, SearchHit, SearchIter, SessionCostRow, SessionDetail,
+    SessionIter, SessionToolRow, SummaryData, TimelineRow, ToolRow, TurnStatsRow,
 };
 use crate::providers::Provider as ProviderImpl;
+use crate::remote::{
+    RemoteSyncOutcome, RemoteSyncReport, RemoteTarget, RemotesConfig, SyncAllReport,
+};
 use crate::types::ModelPricing;
 
 pub use crate::filter::{ProviderKind as Provider, QueryFilter as Filter};
@@ -112,12 +115,55 @@ impl Scriber {
         &mut self.index
     }
 
+    /// Display label for the local machine (local rows store `host = ''` in SQLite).
+    pub fn local_host(&self) -> &str {
+        self.index.local_host()
+    }
+
     pub fn ensure_fresh(&mut self) -> Result<()> {
         self.index.ensure_fresh(&self.providers)
     }
 
     pub fn sync_now(&mut self) -> Result<usize> {
         self.index.sync_now(&self.providers)
+    }
+
+    /// Sync local providers and all `auto_sync` remotes configured in
+    /// `remotes.json` (best-effort per remote so an unreachable host never
+    /// aborts local sync or other remotes).
+    pub fn sync_all(&mut self) -> Result<SyncAllReport> {
+        let local_updated_sessions = self.index.sync_now(&self.providers)?;
+        let cfg = crate::remote::remotes_config()?;
+        let targets = cfg.auto_sync_targets();
+        let remotes = crate::remote::sync_remote_targets_best_effort(&mut self.index, &targets);
+        Ok(SyncAllReport {
+            local_updated_sessions,
+            remotes,
+        })
+    }
+
+    /// Sync a single remote host specified programmatically via [`RemoteTarget`].
+    pub fn sync_remote(&mut self, target: &RemoteTarget) -> Result<RemoteSyncReport> {
+        crate::remote::sync_remote(&mut self.index, target, false)
+    }
+
+    /// Sync a remote host by configured alias in `remotes.json` or ad-hoc SSH target.
+    pub fn sync_remote_by_name(&mut self, host_or_ssh: &str) -> Result<RemoteSyncReport> {
+        let cfg = crate::remote::remotes_config()?;
+        let target = cfg.resolve_target(host_or_ssh)?;
+        crate::remote::sync_remote(&mut self.index, &target, false)
+    }
+
+    /// Sync all remotes from an explicit [`RemotesConfig`], returning per-host outcomes.
+    pub fn sync_remotes_with_config(&mut self, cfg: &RemotesConfig) -> Vec<RemoteSyncOutcome> {
+        let targets = cfg.all_targets();
+        crate::remote::sync_remote_targets_best_effort(&mut self.index, &targets)
+    }
+
+    /// Sync all configured remotes from `remotes.json`, returning per-host outcomes.
+    pub fn sync_configured_remotes(&mut self) -> Result<Vec<RemoteSyncOutcome>> {
+        let cfg = crate::remote::remotes_config()?;
+        Ok(self.sync_remotes_with_config(&cfg))
     }
 
     pub fn force_rebuild(&mut self) -> Result<usize> {
@@ -128,6 +174,26 @@ impl Scriber {
     /// SQLite index (opened read-only) into this index.
     pub fn merge_index(&mut self, source_db: &Path) -> Result<MergeReport> {
         self.index.merge_from(source_db)
+    }
+
+    /// Like [`Self::merge_index`], attributing the source DB's local rows to `host`.
+    pub fn merge_index_for_host(
+        &mut self,
+        source_db: &Path,
+        host: Option<&str>,
+    ) -> Result<MergeReport> {
+        self.index.merge_from_host(source_db, host)
+    }
+
+    /// Reassign `sessions.host` for every session whose `file_path` lies under
+    /// `path_prefix` (exact directory boundary match).
+    pub fn reassign_host_by_path_prefix(
+        &mut self,
+        path_prefix: &str,
+        new_host: &str,
+    ) -> Result<usize> {
+        self.index
+            .reassign_host_by_path_prefix(path_prefix, new_host)
     }
 
     /// Lazily stream sessions in keyset-paginated batches (`O(batch_size)` memory).
@@ -213,6 +279,25 @@ impl Scriber {
     ) -> Result<Vec<ProviderCostRow>> {
         let filter = self.prepare(filter)?;
         self.index.query_cost_by_provider(project, &filter)
+    }
+
+    pub fn costs_by_host(
+        &mut self,
+        project: Option<&str>,
+        filter: QueryFilter,
+    ) -> Result<Vec<HostCostRow>> {
+        let filter = self.prepare(filter)?;
+        self.index.query_cost_by_host(project, &filter)
+    }
+
+    pub fn host_status(&mut self, filter: QueryFilter) -> Result<Vec<HostStatusRow>> {
+        let filter = self.prepare(filter)?;
+        self.index.host_status(&filter)
+    }
+
+    pub fn hosts(&mut self) -> Result<Vec<String>> {
+        self.ensure_fresh()?;
+        self.index.known_hosts()
     }
 
     pub fn costs_by_project(

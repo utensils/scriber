@@ -216,6 +216,16 @@ fn build_filter(args: &Value) -> Result<ResolvedFilter> {
             qf.providers.push(kind);
         }
     }
+    if let Some(host_arg) = args.get("host").and_then(Value::as_str)
+        && !host_arg.trim().is_empty()
+    {
+        for part in host_arg.split(',') {
+            let h = part.trim();
+            if !h.is_empty() {
+                qf.hosts.push(h.to_string());
+            }
+        }
+    }
     if let Some(model) = args.get("model").and_then(Value::as_str)
         && !model.trim().is_empty()
     {
@@ -332,6 +342,17 @@ fn call_tool(
             if !filter.providers.is_empty() {
                 matches.retain(|m| filter.includes_provider(&m.provider));
             }
+            if !filter.hosts.is_empty() {
+                let local_host = idx.local_host();
+                matches.retain(|m| {
+                    let stored = if m.host == local_host {
+                        ""
+                    } else {
+                        m.host.as_str()
+                    };
+                    filter.includes_host(stored, local_host)
+                });
+            }
             if filter.on_disk_only {
                 matches.retain(|m| m.present_on_disk);
             }
@@ -406,6 +427,10 @@ fn call_tool(
                 "provider" => {
                     let rows = idx.query_cost_by_provider(project, &filter)?;
                     Ok(json!({ "by": "provider", "rows": rows }))
+                }
+                "host" => {
+                    let rows = idx.query_cost_by_host(project, &filter)?;
+                    Ok(json!({ "by": "host", "rows": rows }))
                 }
                 "session" => {
                     let rows = idx.query_cost_per_session(project, &filter, limit)?;
@@ -585,6 +610,7 @@ fn tool_definitions() -> Value {
                     "query": { "type": "string", "description": "Full-text search query" },
                     "project": { "type": "string", "description": "Optional project path/name substring filter" },
                     "provider": { "type": "string", "description": "Optional comma-separated provider ids (e.g. claude,codex,antigravity)" },
+                    "host": { "type": "string", "description": "Optional comma-separated host labels (e.g. hal9000,local)" },
                     "model": { "type": "string", "description": "Optional model substring filter" },
                     "role": { "type": "string", "enum": ["user", "assistant"] },
                     "tool": { "type": "string", "description": "Filter sessions that called a matching tool" },
@@ -609,6 +635,7 @@ fn tool_definitions() -> Value {
                     "selector": { "type": "string", "description": "Session ID prefix or project name" },
                     "project": { "type": "string", "description": "Optional project filter" },
                     "provider": { "type": "string", "description": "Optional provider id" },
+                    "host": { "type": "string", "description": "Optional comma-separated host labels (e.g. hal9000,local)" },
                     "model": { "type": "string", "description": "Optional model substring filter" },
                     "since": { "type": "string" },
                     "until": { "type": "string" },
@@ -628,6 +655,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "project": { "type": "string", "description": "Optional project/remote substring filter" },
                     "provider": { "type": "string", "description": "Optional comma-separated provider ids" },
+                    "host": { "type": "string", "description": "Optional comma-separated host labels (e.g. hal9000,local)" },
                     "model": { "type": "string" },
                     "since": { "type": "string" },
                     "until": { "type": "string" },
@@ -647,6 +675,7 @@ fn tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "file": { "type": "string", "description": "Only sessions that touched a matching file" },
                     "provider": { "type": "string" },
+                    "host": { "type": "string", "description": "Optional comma-separated host labels (e.g. hal9000,local)" },
                     "model": { "type": "string" },
                     "since": { "type": "string" },
                     "until": { "type": "string" },
@@ -662,9 +691,10 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "by": { "type": "string", "enum": ["project", "model", "provider", "session", "day", "week", "budget"], "description": "Breakdown dimension (default project)" },
+                    "by": { "type": "string", "enum": ["project", "model", "provider", "host", "session", "day", "week", "budget"], "description": "Breakdown dimension (default project)" },
                     "project": { "type": "string" },
                     "provider": { "type": "string" },
+                    "host": { "type": "string", "description": "Optional comma-separated host labels (e.g. hal9000,local)" },
                     "model": { "type": "string" },
                     "since": { "type": "string" },
                     "until": { "type": "string" },
@@ -687,6 +717,7 @@ fn tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "path": { "type": "string", "description": "File path filter when view='files'" },
                     "provider": { "type": "string" },
+                    "host": { "type": "string", "description": "Optional comma-separated host labels (e.g. hal9000,local)" },
                     "model": { "type": "string" },
                     "since": { "type": "string" },
                     "until": { "type": "string" },

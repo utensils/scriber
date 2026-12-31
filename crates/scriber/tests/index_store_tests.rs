@@ -1588,7 +1588,7 @@ fn v11_database_migrates_in_place_to_v12_without_rebuild() {
     // The protect_messages trigger aborts if migration rewrites any message.
     drop(IndexStore::open_at(&db).unwrap());
 
-    assert_eq!(meta_value(&conn, "schema_version").as_deref(), Some("12"));
+    assert_eq!(meta_value(&conn, "schema_version").as_deref(), Some("13"));
     let (fp, reported, _) = backfill_state(&conn);
     assert_eq!(fp, None, "migrated rows start with no backfill attempt");
     assert_eq!(reported, None, "unknown coverage must stay NULL");

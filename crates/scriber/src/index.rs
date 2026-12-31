@@ -35,7 +35,8 @@ fn looks_like_session_id_prefix(selector: &str) -> bool {
 }
 
 const STALE_SECS: u64 = 300;
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
+const CLAUDEX_TWIN_DEDUP_REVISION: i64 = 1;
 
 // Count legacy usage rows only, excluding the empty side of LEFT JOINs.
 const COVERAGE_SQL: &str = "SUM(t.cache_write_reported), SUM(t.cache_write_unreported),
@@ -523,6 +524,7 @@ fn is_shell_tool(name: &str) -> bool {
 pub struct IndexStore {
     conn: Connection,
     db_path: PathBuf,
+    local_host: String,
 }
 
 /// Exclusive advisory file lock guard for mutating index operations
@@ -544,6 +546,7 @@ impl Drop for IndexLockGuard {
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexedSession {
     pub rowid: i64,
+    pub host: String,
     pub provider: String,
     pub project_name: String,
     pub session_id: Option<String>,
@@ -584,6 +587,36 @@ pub struct ProviderCostRow {
     pub models: Vec<String>,
 }
 
+/// Spend and token breakdown grouped by host (`scriber cost --by host`).
+#[derive(Debug, Clone, Serialize)]
+pub struct HostCostRow {
+    pub host: String,
+    pub is_local: bool,
+    pub session_count: i64,
+    pub providers: Vec<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub cache_write_coverage: CacheWriteCoverage,
+    pub cache_read_tokens: i64,
+    pub cost_usd: f64,
+    pub models: Vec<String>,
+}
+
+/// Per-host index status summary (`scriber sync --status`).
+#[derive(Debug, Clone, Serialize)]
+pub struct HostStatusRow {
+    pub host: String,
+    pub is_local: bool,
+    pub ssh_target: Option<String>,
+    pub providers: Vec<String>,
+    pub indexed_sessions: i64,
+    pub live_sessions: i64,
+    pub retained_sessions: i64,
+    pub archived_sessions: i64,
+    pub last_sync: Option<i64>,
+}
+
 /// Worktree-level breakdown within a canonical project.
 #[derive(Debug, Clone, Serialize)]
 pub struct WorktreeSummaryRow {
@@ -605,6 +638,7 @@ pub struct ProjectSummaryRow {
     pub worktree_count: usize,
     pub worktrees: Vec<WorktreeSummaryRow>,
     pub providers: Vec<String>,
+    pub hosts: Vec<String>,
     pub models: Vec<String>,
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -634,6 +668,7 @@ pub struct StoredMessage {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionCostRow {
+    pub host: String,
     pub provider: String,
     pub project: String,
     pub session_id: Option<String>,
@@ -688,6 +723,7 @@ pub struct SessionToolRow {
 pub struct SearchHit {
     pub session_rowid: i64,
     pub message_rowid: i64,
+    pub host: String,
     pub provider: String,
     pub project_name: String,
     pub session_id: Option<String>,
@@ -772,6 +808,7 @@ pub struct TurnStatsRow {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PrLinkRow {
+    pub host: String,
     pub provider: String,
     pub project: String,
     pub session_id: Option<String>,
@@ -844,6 +881,7 @@ pub struct PermissionChangeRow {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionDetail {
+    pub host: String,
     pub provider: String,
     pub project: String,
     pub file_path: String,
@@ -922,6 +960,7 @@ pub struct ActivityData {
 
 type SessionRow = (
     i64,
+    String,
     String,
     String,
     String,
@@ -1074,12 +1113,35 @@ impl IndexStore {
              PRAGMA mmap_size=268435456;
              PRAGMA journal_size_limit=67108864;",
         )?;
+        let local_host = crate::local_host_name();
         let store = Self {
             conn,
             db_path: db_path.to_path_buf(),
+            local_host,
         };
         store.ensure_wal_and_schema(init_lock)?;
         Ok(store)
+    }
+
+    /// Display host label for local rows (stored as `host = ''` in SQLite).
+    pub fn local_host(&self) -> &str {
+        &self.local_host
+    }
+
+    /// Directory containing this index database (`None` for `:memory:`).
+    pub fn state_dir(&self) -> Option<&Path> {
+        if self.db_path == Path::new(":memory:") || self.db_path.as_os_str().is_empty() {
+            return None;
+        }
+        self.db_path.parent().filter(|p| !p.as_os_str().is_empty())
+    }
+
+    fn resolve_display_host(&self, stored: String) -> String {
+        if stored.is_empty() {
+            self.local_host.clone()
+        } else {
+            stored
+        }
     }
 
     fn acquire_write_lock_at(db_path: &Path) -> Result<Option<IndexLockGuard>> {
@@ -1145,6 +1207,11 @@ impl IndexStore {
                 >= PROJECT_NORMALIZATION_REVISION
             && self.meta_get("claudex_path_migration").as_deref() == Some("1")
             && self
+                .meta_get("claudex_twin_dedup_revision")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+                >= CLAUDEX_TWIN_DEDUP_REVISION
+            && self
                 .meta_get("cursor_corrupt_turn_cleanup_revision")
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0)
@@ -1152,6 +1219,25 @@ impl IndexStore {
     }
 
     fn ensure_wal_and_schema(&self, held_lock: Option<IndexLockGuard>) -> Result<()> {
+        // Forward-version guard (H4): refuse to open a database created by a
+        // newer scriber schema so an older binary can never downgrade
+        // `schema_version` or corrupt remote-host rows.
+        if let Some(stored_version) = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            && stored_version > SCHEMA_VERSION
+        {
+            anyhow::bail!(
+                "index database schema v{stored_version} is newer than this scriber binary (v{SCHEMA_VERSION}); upgrade scriber before reading or writing this index"
+            );
+        }
+
         // Fast read-only check: if the DB is already in WAL mode and at the
         // latest schema, pricing, codex identity/fork, and project normalization
         // revisions, return immediately with ZERO write locks and ZERO DDL.
@@ -1229,7 +1315,8 @@ impl IndexStore {
                 raw_cwd         TEXT,
                 worktree_name   TEXT,
                 repo_remote     TEXT,
-                cache_write_backfill_fp TEXT
+                cache_write_backfill_fp TEXT,
+                host            TEXT    NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_project   ON sessions(project_name);
             CREATE INDEX IF NOT EXISTS idx_sessions_timestamp ON sessions(first_timestamp DESC);
@@ -1336,6 +1423,8 @@ impl IndexStore {
                 CREATE INDEX IF NOT EXISTS idx_sessions_provider ON sessions(provider);
                 CREATE INDEX IF NOT EXISTS idx_sessions_present  ON sessions(present_on_disk);
                 CREATE INDEX IF NOT EXISTS idx_sessions_source   ON sessions(provider, source_key);
+                CREATE INDEX IF NOT EXISTS idx_sessions_host     ON sessions(host);
+                CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);
                 CREATE INDEX IF NOT EXISTS idx_sessions_active_provider_ts
                     ON sessions(superseded_by, provider, first_timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_sessions_activity_ts
@@ -1372,7 +1461,14 @@ impl IndexStore {
         self.ensure_codex_fork_models_fresh()?;
         self.maybe_normalize_projects()?;
         self.migrate_legacy_claudex_paths()?;
+        self.dedup_legacy_claudex_twins()?;
         self.maybe_cleanup_corrupt_cursor_turns()?;
+        if self.meta_get("local_host").is_none() {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('local_host', ?)",
+                params![self.local_host],
+            )?;
+        }
 
         // After migrating legacy v8 FTS content into compressed `messages`,
         // reclaim the ~1 GB of freed pages once so the DB shrinks immediately.
@@ -1443,7 +1539,11 @@ impl IndexStore {
             .unwrap_or(0)
             >= PROJECT_NORMALIZATION_REVISION;
         let path_ok = get("claudex_path_migration").as_deref() == Some("1");
-        !(schema_ok && pricing_ok && norm_ok && path_ok)
+        let twin_ok = get("claudex_twin_dedup_revision")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            >= CLAUDEX_TWIN_DEDUP_REVISION;
+        !(schema_ok && pricing_ok && norm_ok && path_ok && twin_ok)
     }
 
     /// Read a key from the index `meta` table.
@@ -1492,6 +1592,39 @@ impl IndexStore {
                    )",
                 params![legacy_prefix, new_prefix, legacy_like],
             )?;
+            // If a `.scriber/` copy was previously superseded by its `.claudex/`
+            // twin, promote the `.scriber/` copy first so superseding the
+            // `.claudex/` twin never creates a mutual cycle (H9).
+            tx.execute(
+                "UPDATE sessions
+                 SET superseded_by = NULL
+                 WHERE substr(file_path, 1, length(?2)) = ?2
+                   AND superseded_by IN (
+                       SELECT id FROM sessions WHERE substr(file_path, 1, length(?1)) = ?1
+                   )",
+                params![legacy_prefix, new_prefix],
+            )?;
+            // For any remaining `.claudex/` twin whose active rewritten `.scriber/`
+            // copy already exists, supersede (never delete) the legacy copy so
+            // it is never double-counted in reports.
+            tx.execute(
+                "UPDATE sessions
+                 SET superseded_by = (
+                     SELECT s2.id FROM sessions s2
+                     WHERE s2.file_path = ?2 || substr(sessions.file_path, length(?1) + 1)
+                       AND s2.superseded_by IS NULL
+                     LIMIT 1
+                 )
+                 WHERE substr(file_path, 1, length(?1)) = ?1
+                   AND superseded_by IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM sessions s2
+                       WHERE s2.file_path = ?2 || substr(sessions.file_path, length(?1) + 1)
+                         AND s2.superseded_by IS NULL
+                   )",
+                params![legacy_prefix, new_prefix],
+            )?;
+            reconcile_codex_copies(&tx)?;
             // Rewrite sessions_root:* stamps so extra dirs under ~/.claudex/
             // immediately match the canonicalized ~/.scriber/ stamp.
             tx.execute(
@@ -1511,6 +1644,60 @@ impl IndexStore {
                 [],
             )?;
         }
+        Ok(())
+    }
+
+    /// One-time non-destructive deduplication for databases upgraded before
+    /// `migrate_legacy_claudex_paths` superseded colliding `.claudex/` twins.
+    /// Marks every remaining active `<home>/.claudex/...` row whose exact
+    /// active `<home>/.scriber/...` twin exists with `superseded_by = twin.id`.
+    fn dedup_legacy_claudex_twins(&self) -> Result<()> {
+        let stored: i64 = self
+            .meta_get("claudex_twin_dedup_revision")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if stored >= CLAUDEX_TWIN_DEDUP_REVISION {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(home) = dirs::home_dir() {
+            let legacy_prefix = format!("{}/.claudex/", home.display());
+            let new_prefix = format!("{}/.scriber/", home.display());
+            // Promote any `.scriber/` copy previously superseded by its `.claudex/`
+            // twin before superseding the `.claudex/` copy (prevents H9 cycles).
+            tx.execute(
+                "UPDATE sessions
+                 SET superseded_by = NULL
+                 WHERE substr(file_path, 1, length(?2)) = ?2
+                   AND superseded_by IN (
+                       SELECT id FROM sessions WHERE substr(file_path, 1, length(?1)) = ?1
+                   )",
+                params![legacy_prefix, new_prefix],
+            )?;
+            tx.execute(
+                "UPDATE sessions
+                 SET superseded_by = (
+                     SELECT s2.id FROM sessions s2
+                     WHERE s2.file_path = ?2 || substr(sessions.file_path, length(?1) + 1)
+                       AND s2.superseded_by IS NULL
+                     LIMIT 1
+                 )
+                 WHERE substr(file_path, 1, length(?1)) = ?1
+                   AND superseded_by IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM sessions s2
+                       WHERE s2.file_path = ?2 || substr(sessions.file_path, length(?1) + 1)
+                         AND s2.superseded_by IS NULL
+                   )",
+                params![legacy_prefix, new_prefix],
+            )?;
+            reconcile_codex_copies(&tx)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('claudex_twin_dedup_revision', ?)",
+            params![CLAUDEX_TWIN_DEDUP_REVISION.to_string()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1652,6 +1839,16 @@ impl IndexStore {
         if from_ver < 12 {
             self.add_column_if_missing("sessions", "cache_write_backfill_fp", "TEXT")?;
         }
+        // v12 → v13: first-class multi-host support. Local rows store the empty
+        // sentinel `host = ''` (resolved to `local_host` at query time); remote
+        // rows store their canonical remote host label (e.g. `hal9000`, `plato`).
+        if from_ver < 13 {
+            self.add_column_if_missing("sessions", "host", "TEXT NOT NULL DEFAULT ''")?;
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_host ON sessions(host);
+                 CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);",
+            )?;
+        }
         Ok(migrated_fts)
     }
 
@@ -1773,12 +1970,21 @@ impl IndexStore {
         let overrides = crate::config::source_config()
             .map(|c| c.projects)
             .unwrap_or_default();
-        let mut resolver = ProjectResolver::new(&overrides);
+        let mut local_resolver = ProjectResolver::new(&overrides);
+        let mut remote_resolver = ProjectResolver::new_remote(&overrides);
 
-        type ProjectNormRow = (i64, String, Option<String>, Option<String>, Option<String>);
+        type ProjectNormRow = (
+            i64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let rows: Vec<ProjectNormRow> = {
             let mut stmt = self.conn.prepare(
                 "SELECT s.id,
+                        s.host,
                         COALESCE(s.raw_cwd, s.project_name),
                         s.project_name,
                         s.repo_remote,
@@ -1791,9 +1997,10 @@ impl IndexStore {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1803,21 +2010,24 @@ impl IndexStore {
         // roots with highest session count and shortest paths so secondary
         // clones or subdirectories never hijack `known_by_remote`).
         let mut counts: HashMap<&str, usize> = HashMap::new();
-        for (_, raw_cwd, _, _, _) in &rows {
+        for (_, _, raw_cwd, _, _, _) in &rows {
             *counts.entry(raw_cwd.as_str()).or_insert(0) += 1;
         }
         let mut seed_order: Vec<usize> = (0..rows.len()).collect();
         seed_order.sort_by(|&a, &b| {
-            let ca = counts.get(rows[a].1.as_str()).copied().unwrap_or(0);
-            let cb = counts.get(rows[b].1.as_str()).copied().unwrap_or(0);
+            let ca = counts.get(rows[a].2.as_str()).copied().unwrap_or(0);
+            let cb = counts.get(rows[b].2.as_str()).copied().unwrap_or(0);
             cb.cmp(&ca)
-                .then_with(|| rows[a].1.len().cmp(&rows[b].1.len()))
-                .then_with(|| rows[a].1.cmp(&rows[b].1))
+                .then_with(|| rows[a].2.len().cmp(&rows[b].2.len()))
+                .then_with(|| rows[a].2.cmp(&rows[b].2))
         });
         for idx in seed_order {
-            let (_, raw_cwd, _, repo_remote, pr_repo) = &rows[idx];
+            let (_, host, raw_cwd, _, repo_remote, pr_repo) = &rows[idx];
             let hint = repo_remote.as_deref().or(pr_repo.as_deref());
-            resolver.register_known_root(raw_cwd, hint);
+            if host.is_empty() {
+                local_resolver.register_known_root(raw_cwd, hint);
+            }
+            remote_resolver.register_known_root(raw_cwd, hint);
         }
 
         // Pass 2: resolve every row and update in one transaction.
@@ -1828,9 +2038,13 @@ impl IndexStore {
                  SET raw_cwd = ?, project_name = ?, worktree_name = ?, repo_remote = ?
                  WHERE id = ?",
             )?;
-            for (id, raw_cwd, current_project, repo_remote, pr_repo) in rows {
+            for (id, host, raw_cwd, current_project, repo_remote, pr_repo) in rows {
                 let hint = repo_remote.as_deref().or(pr_repo.as_deref());
-                let resolved = resolver.resolve(&raw_cwd, hint);
+                let resolved = if host.is_empty() {
+                    local_resolver.resolve(&raw_cwd, hint)
+                } else {
+                    remote_resolver.resolve(&raw_cwd, hint)
+                };
                 let new_project = if resolved.project_root.is_empty() {
                     current_project.unwrap_or_default()
                 } else {
@@ -1874,7 +2088,7 @@ impl IndexStore {
 
         let mut result = Ok(());
         for provider in stale {
-            if let Err(e) = self.sync_provider_locked(provider) {
+            if let Err(e) = self.sync_provider_for_host_locked(provider, "", true) {
                 result = Err(e);
                 break;
             }
@@ -2175,14 +2389,12 @@ impl IndexStore {
         Ok(updated)
     }
 
-    /// Force a full rebuild of every provider. This is the ONE destructive path
-    /// — it discards retained/archived data — and only `scriber index --force`
-    /// calls it.
+    /// Force a full rebuild of the local host's providers, preserving any
+    /// synced remote-host sessions (H3). Use [`Self::force_rebuild_all_hosts`]
+    /// to wipe every host.
     pub fn force_rebuild(&mut self, providers: &[Provider]) -> Result<usize> {
         let _lock = self.acquire_write_lock()?;
-        self.conn.execute_batch(
-            "DELETE FROM messages_fts; DELETE FROM messages; DELETE FROM sessions;",
-        )?;
+        self.delete_host_sessions_locked("")?;
         self.conn.execute(
             "DELETE FROM meta
              WHERE key LIKE 'last_sync:%'
@@ -2191,7 +2403,7 @@ impl IndexStore {
                 OR key = 'project_normalization_revision'",
             [],
         )?;
-        let count = self.sync_locked(providers)?;
+        let count = self.sync_locked_for_host(providers, "", true)?;
         self.maybe_normalize_projects()?;
         let _ = self
             .conn
@@ -2199,41 +2411,385 @@ impl IndexStore {
         Ok(count)
     }
 
-    /// Run an incremental sync of every provider now (bypass staleness check).
-    pub fn sync_now(&mut self, providers: &[Provider]) -> Result<usize> {
+    /// Destructively wipe every session across ALL hosts (local + remote) and
+    /// rebuild local providers from scratch.
+    pub fn force_rebuild_all_hosts(&mut self, providers: &[Provider]) -> Result<usize> {
         let _lock = self.acquire_write_lock()?;
-        self.sync_locked(providers)
+        self.conn.execute_batch(
+            "DELETE FROM messages_fts; DELETE FROM messages; DELETE FROM sessions;",
+        )?;
+        self.conn.execute(
+            "DELETE FROM meta
+             WHERE key LIKE 'last_sync:%'
+                OR key LIKE 'last_sync_host:%'
+                OR key LIKE 'remote_last_sync:%'
+                OR key LIKE 'remote_ssh:%'
+                OR key LIKE 'remote_mirror:%'
+                OR key LIKE 'remote_machine_id:%'
+                OR key LIKE 'sessions_root:%'
+                OR key LIKE 'pr_link_derivation_revision:%'
+                OR key LIKE '%@%'
+                OR key = 'project_normalization_revision'",
+            [],
+        )?;
+        let count = self.sync_locked_for_host(providers, "", true)?;
+        self.maybe_normalize_projects()?;
+        let _ = self
+            .conn
+            .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('optimize');");
+        Ok(count)
     }
 
-    fn sync_locked(&mut self, providers: &[Provider]) -> Result<usize> {
+    /// Wipe and rebuild ONLY the given `(host, provider)` combinations for
+    /// remote `host` (`host` must be non-empty). Preserves local sessions, all
+    /// other remote hosts, AND any providers on `host` that are not in
+    /// `providers` (C1). Uses exact `meta` key matching (never `LIKE` with `_`, L6).
+    pub fn force_rebuild_host(&mut self, providers: &[Provider], host: &str) -> Result<usize> {
+        let host = crate::remote::normalize_remote_host_label(host)?;
+        if providers.is_empty() {
+            return Ok(0);
+        }
+        let _lock = self.acquire_write_lock()?;
+        let provider_ids: Vec<&str> = providers.iter().map(|p| p.id()).collect();
+        self.delete_host_provider_sessions_locked(&host, &provider_ids)?;
+        for pid in &provider_ids {
+            self.conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![format!("last_sync_host:{host}:{pid}")],
+            )?;
+            let rev_base = match *pid {
+                "codex" => Some("codex_token_usage_revision"),
+                "claude" => Some("claude_project_path_revision"),
+                "cursor" => Some("cursor_turn_duration_revision"),
+                _ => None,
+            };
+            if let Some(base) = rev_base {
+                self.conn.execute(
+                    "DELETE FROM meta WHERE key = ?1",
+                    params![format!("{base}@{host}")],
+                )?;
+            }
+        }
+        let count = self.sync_locked_for_host(providers, &host, true)?;
+        let _ = self
+            .conn
+            .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('optimize');");
+        Ok(count)
+    }
+
+    /// Delete every session belonging to `host` (`""` for local, or remote host
+    /// label), cleaning up derived rows, FTS postings, and dangling
+    /// `superseded_by` references, and re-reconciling Codex copies.
+    pub fn delete_host_sessions(&mut self, host: &str) -> Result<usize> {
+        let _lock = self.acquire_write_lock()?;
+        self.delete_host_sessions_locked(host)
+    }
+
+    fn delete_host_sessions_locked(&mut self, host: &str) -> Result<usize> {
+        let ids: Vec<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM sessions WHERE host = ?")?;
+            stmt.query_map(params![host], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for id in &ids {
+            delete_session_derived(&tx, *id)?;
+            tx.execute("DELETE FROM sessions WHERE id = ?", params![id])?;
+        }
+        tx.execute(
+            "UPDATE sessions SET superseded_by = NULL
+             WHERE superseded_by IS NOT NULL
+               AND superseded_by NOT IN (SELECT id FROM sessions)",
+            [],
+        )?;
+        reconcile_codex_copies(&tx)?;
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
+    fn delete_host_provider_sessions_locked(
+        &mut self,
+        host: &str,
+        provider_ids: &[&str],
+    ) -> Result<usize> {
+        if provider_ids.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = vec!["?"; provider_ids.len()].join(", ");
+        let sql =
+            format!("SELECT id FROM sessions WHERE host = ? AND provider IN ({placeholders})");
+        let mut binds: Vec<SqlValue> = vec![SqlValue::Text(host.to_string())];
+        binds.extend(
+            provider_ids
+                .iter()
+                .map(|p| SqlValue::Text((*p).to_string())),
+        );
+        let ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare(&sql)?;
+            stmt.query_map(params_from_iter(binds), |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for id in &ids {
+            delete_session_derived(&tx, *id)?;
+            tx.execute("DELETE FROM sessions WHERE id = ?", params![id])?;
+        }
+        tx.execute(
+            "UPDATE sessions SET superseded_by = NULL
+             WHERE superseded_by IS NOT NULL
+               AND superseded_by NOT IN (SELECT id FROM sessions)",
+            [],
+        )?;
+        reconcile_codex_copies(&tx)?;
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
+    /// Run an incremental sync of every local provider now (bypass staleness check).
+    pub fn sync_now(&mut self, providers: &[Provider]) -> Result<usize> {
+        let _lock = self.acquire_write_lock()?;
+        self.sync_locked_for_host(providers, "", true)
+    }
+
+    /// Run an incremental sync of mirrored providers belonging to remote `host`.
+    pub fn sync_providers_for_host(&mut self, providers: &[Provider], host: &str) -> Result<usize> {
+        self.sync_providers_for_host_with_options(providers, host, true)
+    }
+
+    /// Like [`Self::sync_providers_for_host`], with explicit control over
+    /// whether missing files are soft-deleted (set `allow_soft_delete = false`
+    /// after a partial network transfer so vanished files are never archived).
+    pub fn sync_providers_for_host_with_options(
+        &mut self,
+        providers: &[Provider],
+        host: &str,
+        allow_soft_delete: bool,
+    ) -> Result<usize> {
+        let host = crate::remote::normalize_remote_host_label(host)?;
+        let _lock = self.acquire_write_lock()?;
+        self.sync_locked_for_host(providers, &host, allow_soft_delete)
+    }
+
+    fn sync_locked_for_host(
+        &mut self,
+        providers: &[Provider],
+        host: &str,
+        allow_soft_delete: bool,
+    ) -> Result<usize> {
         let mut total = 0;
         for provider in providers {
-            total += self.sync_provider_locked(provider)?;
+            total += self.sync_provider_for_host_locked(provider, host, allow_soft_delete)?;
         }
         Ok(total)
     }
 
-    /// Incrementally sync one provider's transcripts. Every reconciliation query
-    /// is scoped to `provider.id()` so a provider's sync never archives another
-    /// provider's rows just because they aren't in this provider's enumeration.
-    /// Callers must hold `acquire_write_lock()`.
-    fn sync_provider_locked(&mut self, provider: &Provider) -> Result<usize> {
+    /// Reassign `sessions.host` for every session whose `file_path` lies under
+    /// `path_prefix` (exact directory boundary match, never `LIKE`). Useful for
+    /// migrating previously imported directories (such as
+    /// `~/.scriber/sources/hal9000-codex`) before switching to
+    /// `scriber sync --remote <host>`. Also matches `~/.claudex/` alias paths
+    /// when `path_prefix` points inside `~/.scriber/`.
+    pub fn reassign_host_by_path_prefix(
+        &mut self,
+        path_prefix: &str,
+        new_host: &str,
+    ) -> Result<usize> {
+        let target_host = if new_host.is_empty()
+            || new_host.eq_ignore_ascii_case("local")
+            || new_host.eq_ignore_ascii_case(&self.local_host)
+        {
+            String::new()
+        } else {
+            crate::remote::normalize_remote_host_label(new_host)?
+        };
+        let expanded = crate::providers::expand_home(path_prefix.trim())?;
+        let mut prefixes: Vec<String> = Vec::new();
+        let push_prefix = |prefixes: &mut Vec<String>, p: &Path| {
+            let s = p.to_string_lossy().trim_end_matches('/').to_string();
+            if !s.is_empty() && !prefixes.contains(&s) {
+                prefixes.push(s);
+            }
+        };
+        push_prefix(&mut prefixes, &expanded);
+        if let Ok(canon) = std::fs::canonicalize(&expanded) {
+            push_prefix(&mut prefixes, &canon);
+        }
+        // Also match legacy ~/.claudex/... alias if the prefix is under ~/.scriber/...
+        if let Some(home) = dirs::home_dir() {
+            let scriber_base = format!("{}/.scriber/", home.display());
+            let claudex_base = format!("{}/.claudex/", home.display());
+            let existing = prefixes.clone();
+            for p in existing {
+                if let Some(rest) = p.strip_prefix(&scriber_base) {
+                    let alt = format!("{claudex_base}{rest}");
+                    if !prefixes.contains(&alt) {
+                        prefixes.push(alt);
+                    }
+                } else if let Some(rest) = p.strip_prefix(&claudex_base) {
+                    let alt = format!("{scriber_base}{rest}");
+                    if !prefixes.contains(&alt) {
+                        prefixes.push(alt);
+                    }
+                }
+            }
+        }
+        if prefixes.is_empty() {
+            anyhow::bail!("path prefix must not be empty");
+        }
+
+        // Library-level active-root safety guard (M1):
+        // - Reassigning a managed remote mirror under `<state_dir>/remotes/` to
+        //   local breaks remote sync; refuse it.
+        // - Reassigning an active local provider root or configured `session_dir`
+        //   to a remote host causes future local syncs to skip updates forever;
+        //   refuse it.
+        let target_canon = std::fs::canonicalize(&expanded).unwrap_or_else(|_| expanded.clone());
+        let state_base = self
+            .state_dir()
+            .map(Path::to_path_buf)
+            .or_else(|| crate::scriber_dir().ok());
+        if target_host.is_empty()
+            && let Some(ref base) = state_base
+        {
+            let remotes_dir = base.join("remotes");
+            let remotes_canon = std::fs::canonicalize(&remotes_dir).unwrap_or(remotes_dir);
+            if paths_overlap(&target_canon, &remotes_canon) {
+                anyhow::bail!(
+                    "path prefix {} lies inside managed remote mirrors ({}); refusing to reassign remote mirror sessions to local",
+                    target_canon.display(),
+                    remotes_canon.display()
+                );
+            }
+        }
+        if !target_host.is_empty()
+            && let Ok(local_providers) = crate::providers::enabled_default()
+        {
+            for provider in &local_providers {
+                for root in provider.root_dirs() {
+                    let root_canon = std::fs::canonicalize(&root).unwrap_or(root);
+                    if paths_overlap(&target_canon, &root_canon) {
+                        anyhow::bail!(
+                            "path prefix {} overlaps active local provider root {} ({}); remove it from local config before reassigning to remote host {target_host:?}",
+                            target_canon.display(),
+                            root_canon.display(),
+                            provider.id()
+                        );
+                    }
+                }
+            }
+        }
+
+        let _lock = self.acquire_write_lock()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut updated = 0usize;
+        for prefix in &prefixes {
+            let slash_prefix = format!("{prefix}/");
+            updated += tx.execute(
+                "UPDATE sessions
+                 SET host = ?1
+                 WHERE (file_path = ?2 OR substr(file_path, 1, length(?3)) = ?3)
+                   AND host != ?1",
+                params![target_host, prefix, slash_prefix],
+            )?;
+        }
+        reconcile_codex_copies(&tx)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Look up whether a composite remote identity (`machine_id|home`) is
+    /// already associated with a host label in `meta` (`remote_identity:<host>`).
+    pub fn find_remote_host_by_identity(&self, identity: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key FROM meta WHERE key LIKE 'remote_identity:%' AND value = ? LIMIT 1",
+        )?;
+        let key: Option<String> = stmt.query_row(params![identity], |r| r.get(0)).optional()?;
+        Ok(key.and_then(|k| k.strip_prefix("remote_identity:").map(ToOwned::to_owned)))
+    }
+
+    /// Look up whether a remote machine ID is already associated with a host
+    /// label in `meta` (`remote_machine_id:<host>`).
+    pub fn find_remote_host_by_machine_id(&self, machine_id: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key FROM meta WHERE key LIKE 'remote_machine_id:%' AND value = ? LIMIT 1",
+        )?;
+        let key: Option<String> = stmt
+            .query_row(params![machine_id], |r| r.get(0))
+            .optional()?;
+        Ok(key.and_then(|k| k.strip_prefix("remote_machine_id:").map(ToOwned::to_owned)))
+    }
+
+    /// Distinct host display labels currently present in the index (local host
+    /// first when present, followed by remote hosts sorted alphabetically).
+    pub fn known_hosts(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT host FROM sessions WHERE superseded_by IS NULL ORDER BY host ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for raw in rows {
+            let label = self.resolve_display_host(raw);
+            if !out.contains(&label) {
+                out.push(label);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Incrementally sync one provider's transcripts for `host` (`""` for local,
+    /// or canonical remote host label). Every reconciliation query is scoped to
+    /// `(provider.id(), host)` so a provider's sync never archives another
+    /// provider's or host's rows. Callers must hold `acquire_write_lock()`.
+    fn sync_provider_for_host_locked(
+        &mut self,
+        provider: &Provider,
+        host: &str,
+        allow_soft_delete: bool,
+    ) -> Result<usize> {
         let provider_id = provider.id();
+        let is_local = host.is_empty();
+        let rev_key = |base: &str| -> String {
+            if is_local {
+                base.to_string()
+            } else {
+                format!("{base}@{host}")
+            }
+        };
+        let codex_rev_key = rev_key("codex_token_usage_revision");
+        let claude_rev_key = rev_key("claude_project_path_revision");
+        let cursor_rev_key = rev_key("cursor_turn_duration_revision");
+
         let rederive_codex_tokens = provider_id == "codex"
             && self
-                .meta_get("codex_token_usage_revision")
+                .meta_get(&codex_rev_key)
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0)
                 < CODEX_TOKEN_USAGE_REVISION;
         let rederive_claude_project_paths = provider_id == "claude"
             && self
-                .meta_get("claude_project_path_revision")
+                .meta_get(&claude_rev_key)
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0)
                 < CLAUDE_PROJECT_PATH_REVISION;
         let rederive_cursor_turn_durations = provider_id == "cursor"
             && self
-                .meta_get("cursor_turn_duration_revision")
+                .meta_get(&cursor_rev_key)
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0)
                 < CURSOR_TURN_DURATION_REVISION;
@@ -2241,19 +2797,27 @@ impl IndexStore {
             || rederive_claude_project_paths
             || rederive_cursor_turn_durations;
 
-        // Load known file states for THIS provider only. `id`/`present_on_disk`
-        // let us re-index in place and un-archive a file that reappears.
+        // Load known file states for THIS `(provider, host)` only. `id` and
+        // `present_on_disk` let us re-index in place and un-archive a file that
+        // reappears without ever touching other hosts' rows. `known_by_dedup`
+        // tracks stable non-path session identities so relocated sessions (e.g.
+        // after `--reassign-host`, `--merge --merge-host`, or switching from
+        // `index` to `transcripts` mode) update in place instead of
+        // double-counting (H1).
         let mut known: HashMap<String, KnownFile> = HashMap::new();
         let mut known_by_source: HashMap<String, KnownFile> = HashMap::new();
+        let mut known_by_dedup: HashMap<String, KnownFile> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
                 "SELECT file_path, id, file_size, file_mtime, present_on_disk, source_key,
                         EXISTS (SELECT 1 FROM token_usage t WHERE t.session_id = sessions.id
                                 AND t.cache_write_reported IS NULL),
-                        cache_write_backfill_fp
-                 FROM sessions WHERE provider = ? ORDER BY superseded_by IS NULL",
+                        cache_write_backfill_fp, session_id, parent_session_id
+                 FROM sessions
+                 WHERE provider = ? AND host = ?
+                 ORDER BY superseded_by IS NULL",
             )?;
-            let rows = stmt.query_map(params![provider_id], |row| {
+            let rows = stmt.query_map(params![provider_id, host], |row| {
                 let file_path = row.get::<_, String>(0)?;
                 Ok((
                     file_path.clone(),
@@ -2267,12 +2831,23 @@ impl IndexStore {
                         file_path,
                     },
                     row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             })?;
             for row in rows {
-                let (p, k, source_key) = row?;
-                if let Some(source_key) = source_key {
-                    known_by_source.insert(source_key, k.clone());
+                let (p, k, source_key, session_id, parent_session_id) = row?;
+                if let Some(ref sk) = source_key {
+                    known_by_source.insert(sk.clone(), k.clone());
+                }
+                if let Some(dedup) = stable_session_identity_key(
+                    provider_id,
+                    session_id.as_deref(),
+                    parent_session_id.as_deref(),
+                    source_key.as_deref(),
+                    &p,
+                ) {
+                    known_by_dedup.insert(dedup, k.clone());
                 }
                 known.insert(p, k);
             }
@@ -2370,11 +2945,12 @@ impl IndexStore {
             };
 
         // Seed canonical project/worktree resolver with known non-worktree roots
-        // and user config overrides before writing.
+        // and user config overrides before writing. Disable local filesystem
+        // `.git` inspection for remote hosts (M3).
         let overrides = crate::config::source_config()
             .map(|c| c.projects)
             .unwrap_or_default();
-        let mut resolver = ProjectResolver::new(&overrides);
+        let mut resolver = ProjectResolver::with_local_fs(&overrides, is_local);
         {
             let mut stmt = self.conn.prepare(
                 "SELECT project_name, repo_remote
@@ -2491,20 +3067,28 @@ impl IndexStore {
                 let discovered_source_key = discovered.source_key.clone();
                 let prior = known.get(path_str);
                 // Defensive lookup inside the write transaction in case a row
-                // for `file_path` was inserted outside our pre-scan (or
-                // duplicated in enumeration), preventing UNIQUE(file_path)
-                // constraint violations.
-                let existing_by_path: Option<i64> = if prior.is_some() {
+                // for `file_path` already exists. If it belongs to a DIFFERENT
+                // host, skip this file so local sync can never steal a
+                // remote-attributed row (H1).
+                let existing_by_path: Option<(i64, String)> = if prior.is_some() {
                     None
                 } else {
-                    tx.prepare_cached("SELECT id FROM sessions WHERE file_path = ?")?
-                        .query_row(params![path_str], |r| r.get(0))
+                    tx.prepare_cached("SELECT id, host FROM sessions WHERE file_path = ?")?
+                        .query_row(params![path_str], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })
                         .optional()?
                 };
-                let matched_by_path = prior.is_some() || existing_by_path.is_some();
+                if let Some((_, existing_host)) = &existing_by_path
+                    && existing_host != host
+                {
+                    continue;
+                }
+                let existing_same_host_id = existing_by_path.map(|(id, _)| id);
+                let matched_by_path = prior.is_some() || existing_same_host_id.is_some();
                 let mut reuse_id = match prior {
                     Some(k) => Some(k.id),
-                    None => existing_by_path.or_else(|| {
+                    None => existing_same_host_id.or_else(|| {
                         discovered_source_key
                             .as_ref()
                             .and_then(|key| known_by_source.get(key))
@@ -2517,6 +3101,41 @@ impl IndexStore {
                 };
 
                 let discovered_parent_session_id = discovered.parent_session_id.clone();
+                let effective_sid = entry.session_id.clone().or_else(|| {
+                    file_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                });
+                let effective_parent = entry
+                    .parent_session_id
+                    .as_deref()
+                    .or(discovered_parent_session_id.as_deref());
+                let effective_source_key = entry
+                    .source_key
+                    .as_deref()
+                    .or(discovered_source_key.as_deref());
+
+                // H1: For providers without a discovery-time `source_key` (e.g.
+                // Claude, OMP, Pi, Gemini), match relocated rows on the same
+                // host by stable non-path session identity so `--reassign-host`
+                // or `--merge --merge-host` followed by `--remote` reuses the
+                // row in place instead of double-counting.
+                let mut matched_dedup_old_path: Option<String> = None;
+                if reuse_id.is_none()
+                    && let Some(dedup_key) = stable_session_identity_key(
+                        provider_id,
+                        effective_sid.as_deref(),
+                        effective_parent,
+                        effective_source_key,
+                        path_str,
+                    )
+                    && let Some(k) = known_by_dedup.get(&dedup_key)
+                    && !discovered_paths.contains(&k.file_path)
+                    && !reused_source_rows.contains(&k.id)
+                {
+                    reuse_id = Some(k.id);
+                    matched_dedup_old_path = Some(k.file_path.clone());
+                }
 
                 if provider_id == "codex"
                     && !matched_by_path
@@ -2536,22 +3155,27 @@ impl IndexStore {
                     };
                     if parsed_tokens < retained_tokens as u64 {
                         reuse_id = None;
+                        matched_dedup_old_path = None;
                     }
                 }
 
                 if let Some(row_id) = reuse_id {
-                    if !matched_by_path
-                        && let Some(k) = discovered_source_key
+                    if !matched_by_path {
+                        if let Some(old_path) = matched_dedup_old_path {
+                            seen.insert(old_path);
+                        } else if let Some(k) = discovered_source_key
                             .as_ref()
                             .and_then(|key| known_by_source.get(key))
-                    {
-                        seen.insert(k.file_path.clone());
+                        {
+                            seen.insert(k.file_path.clone());
+                        }
                     }
                     reused_source_rows.insert(row_id);
                     delete_session_derived(&tx, row_id)?;
                 }
 
-                let embedded_project_is_stale = provider_id == "claude"
+                let embedded_project_is_stale = is_local
+                    && provider_id == "claude"
                     && !entry.project_display.is_empty()
                     && !Path::new(&entry.project_display).exists()
                     && Path::new(&discovered.project_display).exists();
@@ -2632,8 +3256,8 @@ impl IndexStore {
                        (project_name, file_path, file_size, file_mtime, session_id, parent_session_id,
                         first_timestamp, last_timestamp, duration_ms, message_count, model, indexed_at,
                         provider, present_on_disk, archived_at, last_seen, extras, source_key,
-                        raw_cwd, worktree_name, repo_remote)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)"#,
+                        raw_cwd, worktree_name, repo_remote, host)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)"#,
                 )?;
                     stmt.execute(params![
                         project_display,
@@ -2656,6 +3280,7 @@ impl IndexStore {
                         resolved_proj.raw_cwd,
                         resolved_proj.worktree_name,
                         resolved_proj.repo_remote,
+                        host,
                     ])?;
                     tx.last_insert_rowid()
                 };
@@ -2853,8 +3478,9 @@ impl IndexStore {
             }
         }
 
-        // Soft-delete entries whose source file is gone.
-        {
+        // Soft-delete entries whose source file is gone (skipped when a remote
+        // transfer was partial so vanished/unreadable files are never archived).
+        if allow_soft_delete {
             let mut upd_proj =
                 tx.prepare_cached("UPDATE sessions SET project_name = ? WHERE id = ?")?;
             let mut upd_soft = tx.prepare_cached(
@@ -2863,7 +3489,8 @@ impl IndexStore {
                  WHERE id = ?",
             )?;
             for (path, k) in &known {
-                if rederive_claude_project_paths
+                if is_local
+                    && rederive_claude_project_paths
                     && !seen.contains(path)
                     && let Some(project) =
                         claude_project_from_stored_path(provider.root_dir(), path)
@@ -2880,48 +3507,60 @@ impl IndexStore {
             reconcile_codex_copies(&tx)?;
             inherit_codex_exec_wrapper_models_tx(&tx)?;
             tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('codex_token_usage_revision', ?)",
-                params![CODEX_TOKEN_USAGE_REVISION.to_string()],
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                params![codex_rev_key, CODEX_TOKEN_USAGE_REVISION.to_string()],
             )?;
         } else if provider_id == "claude" {
             tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('claude_project_path_revision', ?)",
-                params![CLAUDE_PROJECT_PATH_REVISION.to_string()],
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                params![claude_rev_key, CLAUDE_PROJECT_PATH_REVISION.to_string()],
             )?;
         } else if provider_id == "cursor" {
             if rederive_cursor_turn_durations {
                 // Clean any remaining epoch-corrupted turns on retained-only or
-                // unparseable Cursor sessions before stamping the revision.
+                // unparseable Cursor sessions scoped to THIS host (H2).
                 tx.execute(
                     "DELETE FROM turn_durations
                      WHERE (duration_ms >= ? OR duration_ms < 0)
-                       AND session_rowid IN (SELECT id FROM sessions WHERE provider = 'cursor')",
-                    params![CORRUPT_EPOCH_DURATION_THRESHOLD_MS],
+                       AND session_rowid IN (
+                           SELECT id FROM sessions WHERE provider = 'cursor' AND host = ?
+                       )",
+                    params![CORRUPT_EPOCH_DURATION_THRESHOLD_MS, host],
                 )?;
             }
             tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('cursor_turn_duration_revision', ?)",
-                params![CURSOR_TURN_DURATION_REVISION.to_string()],
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                params![cursor_rev_key, CURSOR_TURN_DURATION_REVISION.to_string()],
             )?;
         }
 
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-            params![
-                format!("last_sync:{provider_id}"),
-                now_unix_secs().to_string()
-            ],
-        )?;
-        // Stamp the provider's data root so `provider_is_stale` can invalidate
-        // the staleness shortcut when the root changes (e.g. a different $HOME
-        // sharing one `SCRIBER_DIR`).
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-            params![
-                format!("sessions_root:{provider_id}"),
-                provider.source_stamp()
-            ],
-        )?;
+        if is_local {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                params![
+                    format!("last_sync:{provider_id}"),
+                    now_unix_secs().to_string()
+                ],
+            )?;
+            // Stamp the provider's data root so `provider_is_stale` can invalidate
+            // the staleness shortcut when the root changes (e.g. a different $HOME
+            // sharing one `SCRIBER_DIR`).
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                params![
+                    format!("sessions_root:{provider_id}"),
+                    provider.source_stamp()
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                params![
+                    format!("last_sync_host:{host}:{provider_id}"),
+                    now_unix_secs().to_string()
+                ],
+            )?;
+        }
         tx.commit()?;
 
         Ok(indexed_count)
@@ -2938,9 +3577,9 @@ impl IndexStore {
     ) -> Result<Vec<IndexedSession>> {
         let project = opt_like(project_filter);
         let file = opt_like(file_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
-            r#"SELECT s.id, s.provider, s.project_name, s.session_id, s.file_path,
+            r#"SELECT s.id, s.host, s.provider, s.project_name, s.session_id, s.file_path,
                       s.first_timestamp, s.last_timestamp, s.message_count, s.duration_ms,
                       s.model, s.extras, s.present_on_disk, s.archived_at
                FROM sessions s
@@ -2965,20 +3604,22 @@ impl IndexStore {
         binds.push(SqlValue::Integer(limit as i64));
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
+            let raw_host: String = row.get(1)?;
             Ok(IndexedSession {
                 rowid: row.get(0)?,
-                provider: row.get(1)?,
-                project_name: row.get(2)?,
-                session_id: row.get(3)?,
-                file_path: row.get(4)?,
-                first_timestamp_ms: row.get(5)?,
-                last_timestamp_ms: row.get(6)?,
-                message_count: row.get(7)?,
-                duration_ms: row.get(8)?,
-                model: row.get(9)?,
-                extras: row.get(10)?,
-                present_on_disk: row.get::<_, i64>(11)? != 0,
-                archived_at: row.get(12)?,
+                host: self.resolve_display_host(raw_host),
+                provider: row.get(2)?,
+                project_name: row.get(3)?,
+                session_id: row.get(4)?,
+                file_path: row.get(5)?,
+                first_timestamp_ms: row.get(6)?,
+                last_timestamp_ms: row.get(7)?,
+                message_count: row.get(8)?,
+                duration_ms: row.get(9)?,
+                model: row.get(10)?,
+                extras: row.get(11)?,
+                present_on_disk: row.get::<_, i64>(12)? != 0,
+                archived_at: row.get(13)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -2991,7 +3632,7 @@ impl IndexStore {
         project_filter: Option<&str>,
     ) -> Result<Vec<IndexedSession>> {
         let mut stmt = self.conn.prepare(
-            r#"SELECT id, provider, project_name, session_id, file_path, first_timestamp,
+            r#"SELECT id, host, provider, project_name, session_id, file_path, first_timestamp,
                       last_timestamp, message_count, duration_ms, model, extras,
                       present_on_disk, archived_at
                FROM sessions WHERE superseded_by IS NULL
@@ -2999,20 +3640,22 @@ impl IndexStore {
         )?;
         let rows = stmt
             .query_map([], |row| {
+                let raw_host: String = row.get(1)?;
                 Ok(IndexedSession {
                     rowid: row.get(0)?,
-                    provider: row.get(1)?,
-                    project_name: row.get(2)?,
-                    session_id: row.get(3)?,
-                    file_path: row.get(4)?,
-                    first_timestamp_ms: row.get(5)?,
-                    last_timestamp_ms: row.get(6)?,
-                    message_count: row.get(7)?,
-                    duration_ms: row.get(8)?,
-                    model: row.get(9)?,
-                    extras: row.get(10)?,
-                    present_on_disk: row.get::<_, i64>(11)? != 0,
-                    archived_at: row.get(12)?,
+                    host: self.resolve_display_host(raw_host),
+                    provider: row.get(2)?,
+                    project_name: row.get(3)?,
+                    session_id: row.get(4)?,
+                    file_path: row.get(5)?,
+                    first_timestamp_ms: row.get(6)?,
+                    last_timestamp_ms: row.get(7)?,
+                    message_count: row.get(8)?,
+                    duration_ms: row.get(9)?,
+                    model: row.get(10)?,
+                    extras: row.get(11)?,
+                    present_on_disk: row.get::<_, i64>(12)? != 0,
+                    archived_at: row.get(13)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3059,7 +3702,7 @@ impl IndexStore {
         limit: usize,
     ) -> Result<Vec<ProjectCostRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"{LOGICAL_USAGE_CTE}
                SELECT s.project_name,
@@ -3133,7 +3776,7 @@ impl IndexStore {
         filter: &ResolvedFilter,
     ) -> Result<Vec<ProviderCostRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"{LOGICAL_USAGE_CTE}
                SELECT s.provider,
@@ -3198,6 +3841,84 @@ impl IndexStore {
         Ok(result)
     }
 
+    /// Cost and token breakdown grouped by host (`scriber cost --by host`).
+    pub fn query_cost_by_host(
+        &self,
+        project_filter: Option<&str>,
+        filter: &ResolvedFilter,
+    ) -> Result<Vec<HostCostRow>> {
+        let fp = opt_like(project_filter);
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = format!(
+            r#"{LOGICAL_USAGE_CTE}
+               SELECT s.host,
+                      COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)) AS session_count,
+                      GROUP_CONCAT(DISTINCT s.provider),
+                      COALESCE(SUM(t.input_tokens), 0),
+                      COALESCE(SUM(t.output_tokens), 0),
+                      COALESCE(SUM(t.cache_creation_tokens), 0),
+                      COALESCE(SUM(t.cache_read_tokens), 0),
+                      COALESCE(SUM(t.cost_usd), 0),
+                      GROUP_CONCAT(DISTINCT t.model),
+                      {COVERAGE_SQL}
+               FROM ranked_usage_sessions s
+               LEFT JOIN token_usage t ON t.session_id = s.id
+               WHERE s.usage_rank = 1
+                 AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
+               GROUP BY s.host
+               ORDER BY COALESCE(SUM(t.cost_usd), 0) DESC, session_count DESC, s.host ASC"#
+        );
+        let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
+        binds.extend(pred_params);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(binds), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, f64>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                read_coverage(row, 9)?,
+            ))
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (
+                raw_host,
+                session_count,
+                provs_raw,
+                inp,
+                out,
+                cache_c,
+                cache_r,
+                cost,
+                models_raw,
+                cache_write_coverage,
+            ) = row?;
+            let is_local = raw_host.is_empty();
+            let mut providers = split_joined_values(provs_raw.as_deref());
+            providers.sort();
+            result.push(HostCostRow {
+                host: self.resolve_display_host(raw_host),
+                is_local,
+                session_count,
+                providers,
+                input_tokens: inp,
+                output_tokens: out,
+                cache_creation_tokens: cache_c,
+                cache_write_coverage,
+                cache_read_tokens: cache_r,
+                cost_usd: cost,
+                models: model_families_from_concat(models_raw.as_deref()),
+            });
+        }
+        Ok(result)
+    }
+
     pub fn query_cost_per_session(
         &self,
         project_filter: Option<&str>,
@@ -3205,10 +3926,10 @@ impl IndexStore {
         limit: usize,
     ) -> Result<Vec<SessionCostRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"{LOGICAL_USAGE_CTE}
-               SELECT s.provider, s.project_name,
+               SELECT s.host, s.provider, s.project_name,
                       COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS display_session_id,
                       MIN(s.first_timestamp),
                       GROUP_CONCAT(DISTINCT t.model),
@@ -3223,7 +3944,7 @@ impl IndexStore {
                WHERE (t.input_tokens + t.output_tokens + t.cache_creation_tokens + t.cache_read_tokens) > 0
                  AND s.usage_rank = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
-               GROUP BY s.project_name, s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)
+               GROUP BY s.host, s.project_name, s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)
                ORDER BY SUM(t.cost_usd) DESC
                LIMIT ?"#
         );
@@ -3232,18 +3953,20 @@ impl IndexStore {
         binds.push(SqlValue::Integer(limit as i64));
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
+            let raw_host: String = row.get(0)?;
             Ok(SessionCostRow {
-                provider: row.get(0)?,
-                project: row.get(1)?,
-                session_id: row.get(2)?,
-                first_timestamp_ms: row.get(3)?,
-                models: split_joined_values(row.get::<_, Option<String>>(4)?.as_deref()),
-                input_tokens: row.get(5)?,
-                output_tokens: row.get(6)?,
-                cache_creation_tokens: row.get(7)?,
-                cache_write_coverage: read_coverage(row, 10)?,
-                cache_read_tokens: row.get(8)?,
-                cost_usd: row.get(9)?,
+                host: self.resolve_display_host(raw_host),
+                provider: row.get(1)?,
+                project: row.get(2)?,
+                session_id: row.get(3)?,
+                first_timestamp_ms: row.get(4)?,
+                models: split_joined_values(row.get::<_, Option<String>>(5)?.as_deref()),
+                input_tokens: row.get(6)?,
+                output_tokens: row.get(7)?,
+                cache_creation_tokens: row.get(8)?,
+                cache_write_coverage: read_coverage(row, 11)?,
+                cache_read_tokens: row.get(9)?,
+                cost_usd: row.get(10)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -3263,7 +3986,7 @@ impl IndexStore {
         filter: &ResolvedFilter,
     ) -> Result<CostSummary> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let session_key = "s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)";
         let sql = format!(
             r#"{LOGICAL_USAGE_CTE}
@@ -3307,7 +4030,7 @@ impl IndexStore {
         limit: usize,
     ) -> Result<Vec<ToolRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"SELECT tc.tool_name, SUM(tc.count) AS total
                FROM tool_calls tc
@@ -3339,7 +4062,7 @@ impl IndexStore {
         filter: &ResolvedFilter,
     ) -> Result<Vec<ToolRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"SELECT tc.tool_name, SUM(tc.count) AS total
                FROM tool_calls tc
@@ -3367,7 +4090,7 @@ impl IndexStore {
         &self,
         filter: &ResolvedFilter,
     ) -> Result<Vec<(String, i64)>> {
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"SELECT sr.stop_reason, SUM(sr.count) AS total
                FROM stop_reasons sr
@@ -3391,7 +4114,7 @@ impl IndexStore {
         limit: usize,
     ) -> Result<Vec<SessionToolRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"SELECT s.provider || char(31) || s.project_name || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS group_key,
                       s.project_name,
@@ -3475,14 +4198,16 @@ impl IndexStore {
         let tool = opt_like(opts.tool_filter);
         let file = opt_like(opts.file_filter);
         let pr = opt_like(opts.pr_filter);
-        let (pred, pred_params) = opts.filter.sql_predicates("s");
+        let (pred, pred_params) = opts
+            .filter
+            .sql_predicates_for_local_host("s", &self.local_host);
         // For case-sensitive search, stream BM25-ranked candidates without a
         // small SQL LIMIT so common words (e.g. `Error` vs `error`) never miss
         // exact matches; the Rust loop breaks immediately once `opts.limit` hits
         // are collected.
         let limit_clause = if case_sensitive { "" } else { " LIMIT ?" };
         let sql = format!(
-            r#"SELECT s.id, m.id, s.provider, s.project_name, s.session_id, m.timestamp,
+            r#"SELECT s.id, m.id, s.host, s.provider, s.project_name, s.session_id, m.timestamp,
                       m.message_type, m.content_zstd, bm25(messages_fts)
                FROM messages_fts
                JOIN messages m ON m.id = messages_fts.rowid
@@ -3528,18 +4253,20 @@ impl IndexStore {
         }
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
-            let msg_type_code: i64 = row.get(6)?;
-            let blob: Vec<u8> = row.get(7)?;
+            let raw_host: String = row.get(2)?;
+            let msg_type_code: i64 = row.get(7)?;
+            let blob: Vec<u8> = row.get(8)?;
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
+                self.resolve_display_host(raw_host),
                 row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
                 decode_msg_type(msg_type_code).to_string(),
                 blob,
-                row.get::<_, f64>(8)?,
+                row.get::<_, f64>(9)?,
             ))
         })?;
         let mut hits = Vec::new();
@@ -3547,6 +4274,7 @@ impl IndexStore {
             let (
                 session_rowid,
                 message_rowid,
+                host,
                 provider,
                 project_name,
                 session_id,
@@ -3563,6 +4291,7 @@ impl IndexStore {
             hits.push(SearchHit {
                 session_rowid,
                 message_rowid,
+                host,
                 provider,
                 project_name,
                 session_id,
@@ -3657,7 +4386,7 @@ impl IndexStore {
         filter: &ResolvedFilter,
     ) -> Result<SpendTotals> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"WITH scoped AS (
                    SELECT s.id,
@@ -3710,11 +4439,12 @@ impl IndexStore {
         limit: usize,
     ) -> Result<Vec<ProjectSummaryRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"{LOGICAL_USAGE_CTE},
                filtered AS (
                    SELECT s.id,
+                          s.host,
                           s.provider,
                           s.project_name,
                           COALESCE(NULLIF(s.raw_cwd, ''), s.project_name) AS raw_cwd,
@@ -3746,6 +4476,7 @@ impl IndexStore {
                       f.worktree_name,
                       f.repo_remote,
                       f.provider,
+                      f.host,
                       f.logical_key,
                       f.activity_ts,
                       COALESCE(u.input_tokens, 0),
@@ -3770,6 +4501,7 @@ impl IndexStore {
             repo_remote: Option<String>,
             keys: HashSet<String>,
             providers: BTreeSet<String>,
+            hosts: BTreeSet<String>,
             models: BTreeSet<String>,
             worktrees: BTreeMap<String, WtAcc>,
             input_tokens: i64,
@@ -3784,21 +4516,23 @@ impl IndexStore {
         let mut by_project: HashMap<String, ProjAcc> = HashMap::new();
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |r| {
+            let raw_host: String = r.get(5)?;
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, i64>(7)?,
+                self.resolve_display_host(raw_host),
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<i64>>(7)?,
                 r.get::<_, i64>(8)?,
                 r.get::<_, i64>(9)?,
                 r.get::<_, i64>(10)?,
-                r.get::<_, f64>(11)?,
-                r.get::<_, Option<String>>(12)?,
-                read_coverage(r, 13)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, f64>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                read_coverage(r, 14)?,
             ))
         })?;
         for row in rows {
@@ -3808,6 +4542,7 @@ impl IndexStore {
                 wt_name,
                 repo_remote,
                 provider,
+                host,
                 logical_key,
                 activity_ts,
                 inp,
@@ -3822,6 +4557,7 @@ impl IndexStore {
                 repo_remote: None,
                 keys: HashSet::new(),
                 providers: BTreeSet::new(),
+                hosts: BTreeSet::new(),
                 models: BTreeSet::new(),
                 worktrees: BTreeMap::new(),
                 input_tokens: 0,
@@ -3837,6 +4573,7 @@ impl IndexStore {
             }
             acc.keys.insert(logical_key.clone());
             acc.providers.insert(provider);
+            acc.hosts.insert(host);
             for m in model_families_from_concat(models_raw.as_deref()) {
                 acc.models.insert(m);
             }
@@ -3894,6 +4631,7 @@ impl IndexStore {
                     worktree_count,
                     worktrees,
                     providers: acc.providers.into_iter().collect(),
+                    hosts: acc.hosts.into_iter().collect(),
                     models: acc.models.into_iter().collect(),
                     input_tokens: acc.input_tokens,
                     output_tokens: acc.output_tokens,
@@ -3926,7 +4664,7 @@ impl IndexStore {
         limit: usize,
     ) -> Result<Vec<TurnStatsRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
 
         // Fetch all (project, duration_ms) pairs already sorted by duration for percentile math
         let sql = format!(
@@ -3986,14 +4724,14 @@ impl IndexStore {
         limit: usize,
     ) -> Result<Vec<PrLinkRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         // One row per unique PR URL. A single PR is often referenced from many
         // sessions, which would otherwise produce a wall of duplicates. We
         // surface the most recent mention (MAX(timestamp)) and the session
         // that produced it — SQLite's bare-columns rule pairs the bare
         // columns with the MAX() row.
         let sql = format!(
-            r#"SELECT s.provider, s.project_name, s.session_id,
+            r#"SELECT s.host, s.provider, s.project_name, s.session_id,
                       p.pr_number, p.pr_url, p.pr_repository,
                       MAX(p.timestamp) AS latest_ts
                FROM pr_links p
@@ -4008,14 +4746,16 @@ impl IndexStore {
         binds.push(SqlValue::Integer(limit as i64));
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
+            let raw_host: String = row.get(0)?;
             Ok(PrLinkRow {
-                provider: row.get(0)?,
-                project: row.get(1)?,
-                session_id: row.get(2)?,
-                pr_number: row.get(3)?,
-                pr_url: row.get(4)?,
-                pr_repository: row.get(5)?,
-                timestamp: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                host: self.resolve_display_host(raw_host),
+                provider: row.get(1)?,
+                project: row.get(2)?,
+                session_id: row.get(3)?,
+                pr_number: row.get(4)?,
+                pr_url: row.get(5)?,
+                pr_repository: row.get(6)?,
+                timestamp: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -4031,7 +4771,7 @@ impl IndexStore {
     ) -> Result<Vec<FileModRow>> {
         let fp = opt_like(project_filter);
         let path_pat = opt_like(path_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"WITH filtered AS (
                    SELECT fm.file_path, fm.session_rowid, s.project_name, s.last_timestamp
@@ -4084,7 +4824,7 @@ impl IndexStore {
         filter: &ResolvedFilter,
     ) -> Result<Vec<ModelUsageRow>> {
         let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         // Only push the partition-key `provider` predicate inside the Codex
         // dedup CTE so ranking stays 100% identical to `LOGICAL_USAGE_CTE`
         // while letting non-Codex filtered queries skip scanning Codex rows.
@@ -4247,16 +4987,17 @@ impl IndexStore {
         let session_row: Option<SessionRow> = self
             .conn
             .query_row(
-                r#"SELECT id, provider, project_name, file_path, session_id, parent_session_id,
+                r#"SELECT id, host, provider, project_name, file_path, session_id, parent_session_id,
                           first_timestamp, last_timestamp, duration_ms, message_count, model,
                           extras, present_on_disk, archived_at
                    FROM sessions
                    WHERE file_path = ?"#,
                 params![file_path],
                 |row| {
+                    let raw_host: String = row.get(1)?;
                     Ok((
                         row.get(0)?,
-                        row.get(1)?,
+                        self.resolve_display_host(raw_host),
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
@@ -4269,6 +5010,7 @@ impl IndexStore {
                         row.get(11)?,
                         row.get(12)?,
                         row.get(13)?,
+                        row.get(14)?,
                     ))
                 },
             )
@@ -4276,6 +5018,7 @@ impl IndexStore {
 
         let Some((
             session_rowid,
+            host,
             provider,
             project,
             file_path,
@@ -4400,7 +5143,8 @@ impl IndexStore {
             ))?;
             stmt.query_map(params![project.clone(), session_id.clone()], |row| {
                 Ok(PrLinkRow {
-                    // Session-detail PRs are not rendered with a provider column.
+                    // Session-detail PRs are not rendered with a host/provider column.
+                    host: host.clone(),
                     provider: String::new(),
                     project: row.get(0)?,
                     session_id: row.get(1)?,
@@ -4540,6 +5284,7 @@ impl IndexStore {
         };
 
         Ok(Some(SessionDetail {
+            host,
             provider,
             project,
             file_path,
@@ -4578,7 +5323,7 @@ impl IndexStore {
 
         let today_start_ms = local_day_start_ms(today);
         let week_start_ms = local_day_start_ms(week_start);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
 
         // Pass 1: single scan over `sessions` for total, today, and this-week counts.
         let mut sess_binds = vec![
@@ -4856,7 +5601,12 @@ impl IndexStore {
             } else {
                 None
             };
-            let (pred, pred_params) = filter.sql_predicates("s");
+            let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+            let local_scope = if filter.hosts.is_empty() {
+                " AND s.host = ''"
+            } else {
+                ""
+            };
             let mut params = vec![SqlValue::Text(id.to_string())];
             params.extend(pred_params);
             let (indexed, live, retained, archived): (i64, i64, i64, i64) =
@@ -4866,7 +5616,7 @@ impl IndexStore {
                                   SUM(CASE WHEN s.present_on_disk = 1 AND s.archived_at IS NULL THEN 1 ELSE 0 END),
                                   SUM(CASE WHEN s.present_on_disk = 0 THEN 1 ELSE 0 END),
                                   SUM(CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END)
-                           FROM sessions s WHERE s.provider = ?{pred}"#
+                           FROM sessions s WHERE s.provider = ?{local_scope}{pred}"#
                     ),
                     params_from_iter(params),
                     |row| {
@@ -4896,8 +5646,74 @@ impl IndexStore {
         Ok(rows)
     }
 
+    /// Per-host session & sync health summary (`scriber sync --status`).
+    pub fn host_status(&self, filter: &ResolvedFilter) -> Result<Vec<HostStatusRow>> {
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = format!(
+            r#"SELECT s.host,
+                      GROUP_CONCAT(DISTINCT s.provider),
+                      COUNT(*),
+                      SUM(CASE WHEN s.present_on_disk = 1 AND s.archived_at IS NULL THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN s.present_on_disk = 0 THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END)
+               FROM sessions s
+               WHERE 1 = 1{pred}
+               GROUP BY s.host
+               ORDER BY CASE WHEN s.host = '' THEN 0 ELSE 1 END, s.host ASC"#
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(pred_params), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (raw_host, provs_raw, indexed, live, retained, archived) = row?;
+            let is_local = raw_host.is_empty();
+            let mut providers = split_joined_values(provs_raw.as_deref());
+            providers.sort();
+            let ssh_target = if is_local {
+                None
+            } else {
+                self.meta_get(&format!("remote_ssh:{raw_host}"))
+            };
+            let last_sync = if is_local {
+                self.conn
+                    .query_row(
+                        "SELECT MAX(CAST(value AS INTEGER)) FROM meta WHERE key LIKE 'last_sync:%'",
+                        [],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .ok()
+                    .flatten()
+            } else {
+                self.meta_get(&format!("remote_last_sync:{raw_host}"))
+                    .and_then(|s| s.parse::<i64>().ok())
+            };
+            out.push(HostStatusRow {
+                host: self.resolve_display_host(raw_host),
+                is_local,
+                ssh_target,
+                providers,
+                indexed_sessions: indexed,
+                live_sessions: live,
+                retained_sessions: retained,
+                archived_sessions: archived,
+                last_sync,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn retention_stats(&self, filter: &ResolvedFilter) -> Result<RetentionStats> {
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         self.conn
             .query_row(
                 &format!(
@@ -4927,7 +5743,7 @@ impl IndexStore {
     ) -> Result<usize> {
         let _lock = self.acquire_write_lock()?;
         let cutoff = now_unix_secs() as i64 - older_than_secs;
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         // Pruning is explicitly destructive and must include retained physical
         // aliases, otherwise pruning a canonical copy would resurrect an old one.
         let pred = pred.replace(" AND s.superseded_by IS NULL", "");
@@ -4974,7 +5790,7 @@ impl IndexStore {
         } else {
             "date(COALESCE(s.last_timestamp, s.first_timestamp) / 1000, 'unixepoch')"
         };
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"WITH filtered_sessions AS (
                    SELECT s.id,
@@ -5082,7 +5898,7 @@ impl IndexStore {
         filter: &ResolvedFilter,
         limit: Option<usize>,
     ) -> SessionIter<'a> {
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         SessionIter {
             store: self,
             project_filter: project_filter.map(ToOwned::to_owned),
@@ -5109,7 +5925,7 @@ impl IndexStore {
         limit: Option<usize>,
     ) -> SearchIter<'a> {
         let fts_query = fts_escape(query);
-        let (pred, pred_params) = filter.sql_predicates("s");
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         SearchIter {
             store: self,
             raw_query: query.to_string(),
@@ -5130,13 +5946,57 @@ impl IndexStore {
     /// Merge sessions, derived analytics, compressed messages, and FTS5 postings
     /// from another scriber/claudex SQLite index (opened strictly read-only).
     ///
-    /// Deduplicates by `(provider, session_id)` (falling back to `(provider, file_path)`
-    /// when `session_id` is absent). Existing sessions are updated only when the
-    /// source copy is strictly more complete (higher token total, more messages,
-    /// or newer timestamp). Supports both Schema v9+ (`messages.content_zstd`)
-    /// and legacy v5–v8 (`messages_fts` plaintext) source databases.
+    /// Preserves each source row's `host` when present; source rows stored with
+    /// the local sentinel `host = ''` are attributed to the source database's
+    /// `meta.local_host` (or filename stem fallback). Use [`Self::merge_from_host`]
+    /// to specify an explicit host label for the source database's local rows.
     pub fn merge_from(&mut self, source_db: &Path) -> Result<MergeReport> {
+        self.merge_from_host(source_db, None)
+    }
+
+    /// Like [`Self::merge_from`], stamping source rows that were local on the
+    /// source machine (`host = ''`) with `host_override` when provided. Rows
+    /// that already carry a non-empty remote host label in a v13+ source
+    /// database keep their original host, and updating an existing destination
+    /// row never overwrites its host (M4).
+    pub fn merge_from_host(
+        &mut self,
+        source_db: &Path,
+        host_override: Option<&str>,
+    ) -> Result<MergeReport> {
+        self.merge_from_host_with_options(source_db, host_override, None)
+    }
+
+    /// Transactional rebuild + merge for `RemoteSyncMode::Index` (`--rebuild`):
+    /// deletes `replace_host`'s rows and merges `source_db` in a single
+    /// `IMMEDIATE` transaction so a failed merge rolls back cleanly and never
+    /// leaves the host empty (C1).
+    pub fn merge_from_host_replacing(
+        &mut self,
+        source_db: &Path,
+        host: &str,
+    ) -> Result<MergeReport> {
+        let host = crate::remote::normalize_remote_host_label(host)?;
+        self.merge_from_host_with_options(source_db, Some(&host), Some(&host))
+    }
+
+    fn merge_from_host_with_options(
+        &mut self,
+        source_db: &Path,
+        host_override: Option<&str>,
+        replace_host: Option<&str>,
+    ) -> Result<MergeReport> {
         let _lock = self.acquire_write_lock()?;
+        let normalized_override = match host_override {
+            Some(h) if !h.trim().is_empty() => {
+                if h.eq_ignore_ascii_case("local") || h.eq_ignore_ascii_case(&self.local_host) {
+                    Some(String::new())
+                } else {
+                    Some(crate::remote::normalize_remote_host_label(h)?)
+                }
+            }
+            _ => None,
+        };
         if !source_db.is_file() {
             anyhow::bail!("merge source database not found: {}", source_db.display());
         }
@@ -5191,6 +6051,11 @@ impl IndexStore {
         } else {
             "'claude'"
         };
+        let host_expr = if src_sess_cols.contains("host") {
+            "COALESCE(host, '')"
+        } else {
+            "''"
+        };
         let superseded_where = if src_sess_cols.contains("superseded_by") {
             "WHERE superseded_by IS NULL"
         } else {
@@ -5201,13 +6066,35 @@ impl IndexStore {
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("merged");
+        let src_meta_local_host: Option<String> = src
+            .query_row("SELECT value FROM meta WHERE key = 'local_host'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .and_then(|s| crate::normalize_host_name(&s).ok());
+        let default_src_local_host = if let Some(ref ov) = normalized_override {
+            ov.clone()
+        } else if let Some(ref lh) = src_meta_local_host {
+            if lh == &self.local_host {
+                String::new()
+            } else {
+                lh.clone()
+            }
+        } else {
+            crate::normalize_host_name(src_tag).unwrap_or_else(|_| "merged".to_string())
+        };
         let now = now_unix_secs() as i64;
 
+        let present_expr = if src_sess_cols.contains("present_on_disk") {
+            "COALESCE(present_on_disk, 1)"
+        } else {
+            "1"
+        };
         let src_select = format!(
             "SELECT id, project_name, file_path, file_size, file_mtime,
                     session_id, {}, first_timestamp, last_timestamp,
                     duration_ms, message_count, model, indexed_at,
-                    {provider_expr}, {}, {}, {}, {}, {}, {}
+                    {provider_expr}, {}, {}, {}, {}, {}, {}, {host_expr}, {present_expr}
              FROM sessions {superseded_where}
              ORDER BY id ASC",
             col_or_null("parent_session_id"),
@@ -5264,6 +6151,8 @@ impl IndexStore {
             raw_cwd: Option<String>,
             worktree_name: Option<String>,
             repo_remote: Option<String>,
+            host: String,
+            present_on_disk: bool,
         }
 
         let src_sessions: Vec<SrcSession> = {
@@ -5292,18 +6181,32 @@ impl IndexStore {
                     raw_cwd: r.get(18)?,
                     worktree_name: r.get(19)?,
                     repo_remote: src_remotes.get(&id).cloned().flatten(),
+                    host: r.get::<_, String>(20)?,
+                    present_on_disk: r.get::<_, i64>(21)? != 0,
                 })
             })?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         let mut existing: HashMap<(String, String), (i64, i64, i64, i64)> = HashMap::new();
-        // Load ALL file_paths (including superseded rows) so UNIQUE(file_path)
-        // collision detection never misses a superseded destination copy.
+        // Load ALL file_paths (including superseded rows) except rows about to
+        // be replaced in `replace_host`, so UNIQUE(file_path) collision detection
+        // never misses a superseded destination copy.
         let mut used_paths: HashSet<String> = {
-            let mut st = self.conn.prepare("SELECT file_path FROM sessions")?;
-            let mapped = st.query_map([], |r| r.get::<_, String>(0))?;
-            mapped.collect::<rusqlite::Result<HashSet<_>>>()?
+            let mut st = match replace_host {
+                Some(_) => self
+                    .conn
+                    .prepare("SELECT file_path FROM sessions WHERE host != ?")?,
+                None => self.conn.prepare("SELECT file_path FROM sessions")?,
+            };
+            match replace_host {
+                Some(rh) => st
+                    .query_map(params![rh], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?,
+                None => st
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?,
+            }
         };
         {
             let mut st = self.conn.prepare(
@@ -5311,7 +6214,8 @@ impl IndexStore {
                         s.file_path, s.message_count,
                         COALESCE(s.last_timestamp, s.first_timestamp, 0),
                         COALESCE((SELECT SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens)
-                                  FROM token_usage tu WHERE tu.session_id = s.id), 0)
+                                  FROM token_usage tu WHERE tu.session_id = s.id), 0),
+                        s.host
                  FROM sessions s
                  WHERE s.superseded_by IS NULL",
             )?;
@@ -5326,16 +6230,21 @@ impl IndexStore {
                     r.get::<_, i64>(6)?,
                     r.get::<_, i64>(7)?,
                     r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
                 ))
             })?;
             for row in rows {
-                let (id, prov, sid, parent_sid, source_key, fpath, msgs, ts, toks) = row?;
+                let (id, prov, sid, parent_sid, source_key, fpath, msgs, ts, toks, row_host) = row?;
+                if replace_host.is_some_and(|rh| row_host == rh) {
+                    continue;
+                }
                 let key = merge_dedup_key(
                     &prov,
                     sid.as_deref(),
                     parent_sid.as_deref(),
                     source_key.as_deref(),
                     &fpath,
+                    &row_host,
                 );
                 existing
                     .entry(key)
@@ -5399,10 +6308,29 @@ impl IndexStore {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // C1 transactional replacement for `--remote <H> --remote-mode index --rebuild`:
+        // delete inside the same IMMEDIATE transaction so any merge error rolls back.
+        if let Some(rh) = replace_host {
+            let del_ids: Vec<i64> = {
+                let mut st = tx.prepare("SELECT id FROM sessions WHERE host = ?")?;
+                st.query_map(params![rh], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for id in del_ids {
+                delete_session_derived(&tx, id)?;
+                tx.execute("DELETE FROM sessions WHERE id = ?", params![id])?;
+            }
+            tx.execute(
+                "UPDATE sessions SET superseded_by = NULL
+                 WHERE superseded_by IS NOT NULL
+                   AND superseded_by NOT IN (SELECT id FROM sessions)",
+                [],
+            )?;
+        }
         let project_overrides = crate::config::source_config()
             .map(|c| c.projects)
             .unwrap_or_default();
-        let mut resolver = ProjectResolver::new(&project_overrides);
+        let mut resolver = ProjectResolver::new_remote(&project_overrides);
         for (root, remote) in &known_roots {
             resolver.register_known_root(root, remote.as_deref());
         }
@@ -5411,12 +6339,23 @@ impl IndexStore {
         let mut legacy_src_to_dst: HashMap<i64, i64> = HashMap::new();
 
         for s in &src_sessions {
+            // Resolve target host for this source row (M4): preserve non-empty
+            // source remote host labels; apply `default_src_local_host` only to
+            // rows that were local (`host = ''`) on the source.
+            let inserted_host = if s.host.is_empty() {
+                default_src_local_host.clone()
+            } else if s.host == self.local_host {
+                String::new()
+            } else {
+                s.host.clone()
+            };
             let dedup_key = merge_dedup_key(
                 &s.provider,
                 s.session_id.as_deref(),
                 s.parent_session_id.as_deref(),
                 s.source_key.as_deref(),
                 &s.file_path,
+                &inserted_host,
             );
             let src_tokens = *src_token_totals.get(&s.id).unwrap_or(&0);
             let src_ts = s.last_timestamp.or(s.first_timestamp).unwrap_or(0);
@@ -5481,11 +6420,26 @@ impl IndexStore {
                 }
                 used_paths.insert(fpath.clone());
 
-                let on_disk = !collision && Path::new(&fpath).exists();
-                let archived_at = if on_disk {
-                    None
+                // M2: For remote rows (`!inserted_host.is_empty()`), preserve the
+                // source's `present_on_disk` / `archived_at` instead of probing
+                // the remote path on the local disk (which falsely marked every
+                // index-mode remote session as archived/retained).
+                let (on_disk, archived_at) = if !inserted_host.is_empty() {
+                    let live = s.present_on_disk;
+                    let arch = if live {
+                        s.archived_at
+                    } else {
+                        Some(s.archived_at.unwrap_or(now))
+                    };
+                    (live, arch)
                 } else {
-                    Some(s.archived_at.unwrap_or(now))
+                    let live = !collision && Path::new(&fpath).exists();
+                    let arch = if live {
+                        None
+                    } else {
+                        Some(s.archived_at.unwrap_or(now))
+                    };
+                    (live, arch)
                 };
 
                 let (project_name, worktree_name, repo_remote) =
@@ -5507,8 +6461,8 @@ impl IndexStore {
                         session_id, parent_session_id, first_timestamp, last_timestamp,
                         duration_ms, message_count, model, indexed_at,
                         provider, present_on_disk, archived_at, last_seen,
-                        extras, superseded_by, source_key, raw_cwd, worktree_name, repo_remote
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+                        extras, superseded_by, source_key, raw_cwd, worktree_name, repo_remote, host
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
                     params![
                         project_name,
                         fpath,
@@ -5531,6 +6485,7 @@ impl IndexStore {
                         s.raw_cwd.as_deref().unwrap_or(&s.project_name),
                         worktree_name,
                         repo_remote,
+                        inserted_host,
                     ],
                 )?;
                 let new_id = tx.last_insert_rowid();
@@ -5853,36 +6808,108 @@ impl IndexStore {
     }
 }
 
-/// Build a deduplication key for [`IndexStore::merge_from`] that treats empty
-/// `session_id` as absent and keeps Claude subagent transcripts distinct from
-/// their parent session (which shares the parent's `sessionId`).
+/// Build a deduplication key for [`IndexStore::merge_from`] that:
+/// 1. Keeps Claude subagent transcripts distinct from their parent session,
+/// 2. Prefers a non-generic `session_id` FIRST (preserving OpenCode/OpenClaw
+///    cross-path deduplication, H2),
+/// 3. Falls back to a path-independent `source_key`, and
+/// 4. Scopes path-based fallbacks (including generic stems like OMP's
+///    `changes.jsonl` -> `"changes"`) by `host` so two hosts sharing a path
+///    never overwrite each other (C2, H3).
 fn merge_dedup_key(
     provider: &str,
     session_id: Option<&str>,
     parent_session_id: Option<&str>,
     source_key: Option<&str>,
     file_path: &str,
+    host: &str,
 ) -> (String, String) {
+    if let Some(stable) = stable_session_identity_key(
+        provider,
+        session_id,
+        parent_session_id,
+        source_key,
+        file_path,
+    ) {
+        return (provider.to_string(), stable);
+    }
+    (provider.to_string(), format!("{host}::{file_path}"))
+}
+
+/// Stable, path-independent identity key for a session (returns `None` when
+/// only a path-based or generic filename stem is available). Shared by both
+/// `merge_dedup_key` and same-host relocation matching in `sync_provider_for_host_locked` (H1).
+fn stable_session_identity_key(
+    provider: &str,
+    session_id: Option<&str>,
+    parent_session_id: Option<&str>,
+    source_key: Option<&str>,
+    file_path: &str,
+) -> Option<String> {
     let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
     let parent = parent_session_id.map(str::trim).filter(|s| !s.is_empty());
     let skey = source_key.map(str::trim).filter(|s| !s.is_empty());
 
     // Claude subagents carry their parent's sessionId + parent_session_id; use
-    // a stable discriminator (source_key or subagent filename) so they neither
-    // overwrite the parent nor collapse into one another.
+    // a stable discriminator (path-independent source_key or subagent filename)
+    // so they neither overwrite the parent nor collapse into one another.
     if provider != "codex" && parent.is_some() {
-        let leaf = skey.unwrap_or_else(|| {
-            Path::new(file_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(file_path)
-        });
+        let leaf = skey
+            .filter(|k| is_path_independent_key(k))
+            .unwrap_or_else(|| {
+                Path::new(file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(file_path)
+            });
         let parent_id = parent.unwrap_or_default();
-        return (provider.to_string(), format!("{parent_id}::sub::{leaf}"));
+        return Some(format!("{parent_id}::sub::{leaf}"));
     }
 
-    let primary = sid.or(skey).unwrap_or(file_path);
-    (provider.to_string(), primary.to_string())
+    // Prefer non-generic `session_id` FIRST (H2: OpenCode/OpenClaw source_keys
+    // embed absolute DB/file paths).
+    if let Some(id) = sid {
+        let stem = Path::new(file_path).file_stem().and_then(|n| n.to_str());
+        let is_generic_stem = stem == Some(id) && is_generic_filename_stem(id);
+        if !is_generic_stem {
+            return Some(id.to_string());
+        }
+    }
+
+    // Fall back to `source_key` only when it is path-independent.
+    if let Some(k) = skey
+        && is_path_independent_key(k)
+    {
+        return Some(k.to_string());
+    }
+
+    None
+}
+
+fn is_path_independent_key(key: &str) -> bool {
+    !key.starts_with('/') && !key.contains('/') && !key.contains('\\') && !key.contains("://")
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn is_generic_filename_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "changes"
+            | "events"
+            | "messages"
+            | "transcript"
+            | "session"
+            | "sessions"
+            | "history"
+            | "chat"
+            | "index"
+            | "base_state"
+            | "ui_messages"
+            | "api_conversation_history"
+    )
 }
 
 fn table_exists(conn: &Connection, table: &str) -> bool {
@@ -5939,7 +6966,7 @@ impl SessionIter<'_> {
             Some((None, _)) => " AND (s.first_timestamp IS NULL AND s.id < ?)",
         };
         let sql = format!(
-            r#"SELECT s.id, s.provider, s.project_name, s.session_id, s.file_path,
+            r#"SELECT s.id, s.host, s.provider, s.project_name, s.session_id, s.file_path,
                       s.first_timestamp, s.last_timestamp, s.message_count, s.duration_ms,
                       s.model, s.extras, s.present_on_disk, s.archived_at
                FROM sessions s
@@ -5975,20 +7002,22 @@ impl SessionIter<'_> {
 
         let mut stmt = self.store.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
+            let raw_host: String = row.get(1)?;
             Ok(IndexedSession {
                 rowid: row.get(0)?,
-                provider: row.get(1)?,
-                project_name: row.get(2)?,
-                session_id: row.get(3)?,
-                file_path: row.get(4)?,
-                first_timestamp_ms: row.get(5)?,
-                last_timestamp_ms: row.get(6)?,
-                message_count: row.get(7)?,
-                duration_ms: row.get(8)?,
-                model: row.get(9)?,
-                extras: row.get(10)?,
-                present_on_disk: row.get::<_, i64>(11)? != 0,
-                archived_at: row.get(12)?,
+                host: self.store.resolve_display_host(raw_host),
+                provider: row.get(2)?,
+                project_name: row.get(3)?,
+                session_id: row.get(4)?,
+                file_path: row.get(5)?,
+                first_timestamp_ms: row.get(6)?,
+                last_timestamp_ms: row.get(7)?,
+                message_count: row.get(8)?,
+                duration_ms: row.get(9)?,
+                model: row.get(10)?,
+                extras: row.get(11)?,
+                present_on_disk: row.get::<_, i64>(12)? != 0,
+                archived_at: row.get(13)?,
             })
         })?;
         let mut count = 0usize;
@@ -6070,7 +7099,7 @@ impl SearchIter<'_> {
             None => SqlValue::Null,
         };
         let sql = format!(
-            r#"SELECT s.id, m.id, s.provider, s.project_name, s.session_id, m.timestamp,
+            r#"SELECT s.id, m.id, s.host, s.provider, s.project_name, s.session_id, m.timestamp,
                       m.message_type, m.content_zstd, bm25(messages_fts)
                FROM messages_fts
                JOIN messages m ON m.id = messages_fts.rowid
@@ -6097,16 +7126,18 @@ impl SearchIter<'_> {
 
         let mut stmt = self.store.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
+            let raw_host: String = row.get(2)?;
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
+                self.store.resolve_display_host(raw_host),
                 row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, Vec<u8>>(7)?,
-                row.get::<_, f64>(8)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Vec<u8>>(8)?,
+                row.get::<_, f64>(9)?,
             ))
         })?;
         let mut count = 0usize;
@@ -6114,6 +7145,7 @@ impl SearchIter<'_> {
             let (
                 session_rowid,
                 msg_id,
+                host,
                 provider,
                 project_name,
                 session_id,
@@ -6137,6 +7169,7 @@ impl SearchIter<'_> {
             self.buffer.push_back(SearchHit {
                 session_rowid,
                 message_rowid: msg_id,
+                host,
                 provider,
                 project_name,
                 session_id,

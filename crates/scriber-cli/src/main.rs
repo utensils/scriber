@@ -5,7 +5,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 use scriber::filter::ProviderKind;
 use scriber::plan::Plan;
-use scriber_cli::cli::{FilterArgs, ProviderArg, SkillCommand};
+use scriber_cli::cli::{FilterArgs, ProviderArg, RemoteModeArg, SkillCommand};
 use scriber_cli::cli_help;
 use scriber_cli::commands;
 use scriber_cli::commands::cost::CostGroupBy;
@@ -27,6 +27,10 @@ struct Cli {
     /// Read source directories and project overrides from a JSON configuration file
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<std::path::PathBuf>,
+
+    /// Read remote host definitions from a JSON configuration file (default: ~/.scriber/remotes.json)
+    #[arg(long, global = true, value_name = "FILE")]
+    remotes_config: Option<std::path::PathBuf>,
 
     /// Add a transcript directory (repeatable, PROVIDER=PATH)
     #[arg(long, global = true, value_name = "PROVIDER=PATH")]
@@ -88,6 +92,9 @@ enum Commands {
         /// Restrict candidate sessions to a specific provider
         #[arg(long, value_enum)]
         provider: Option<ProviderArg>,
+        /// Restrict candidate sessions to a specific host (e.g. `hal9000` or `local`)
+        #[arg(long)]
+        host: Option<String>,
         /// Include full conversation messages from the compressed index
         #[arg(long)]
         messages: bool,
@@ -142,7 +149,7 @@ enum Commands {
         /// Filter by project name (substring match on path)
         #[arg(short, long)]
         project: Option<String>,
-        /// Breakdown dimension: project, model, provider, session, day, or week
+        /// Breakdown dimension: project, model, provider, host, session, day, or week
         #[arg(long, value_enum, default_value_t = CostGroupBy::Project)]
         by: CostGroupBy,
         /// Monthly budget pacing in USD (omit value to use monthly_budget_usd in config.json)
@@ -237,13 +244,25 @@ enum Commands {
         #[arg(short, long)]
         project: Option<String>,
     },
-    /// Sync the session index, inspect provider health, or prune/vacuum the database
+    /// Sync local or remote session indexes, inspect host/provider health, or prune/vacuum
     #[command(after_long_help = cli_help::SYNC_EXAMPLES)]
     Sync {
-        /// Wipe and rebuild the index from scratch (drops retained off-disk history)
+        /// Sync one or more remote hosts over SSH (repeatable or comma-separated; use `all` for every remote in remotes.json)
+        #[arg(long, value_name = "SSH_HOST", value_delimiter = ',')]
+        remote: Vec<String>,
+        /// Transport mode for `--remote`: `transcripts` (default, zero remote install) or `index`
+        #[arg(long, value_enum)]
+        remote_mode: Option<RemoteModeArg>,
+        /// Sync only local providers and skip `auto_sync` remotes from remotes.json
+        #[arg(long)]
+        local_only: bool,
+        /// Rebuild local host (or `--remote` host) from scratch; combine with `--all-hosts` to wipe every host
         #[arg(long)]
         rebuild: bool,
-        /// Read-only index retention summary and per-provider health table
+        /// With `--rebuild`, wipe all hosts (local + remote) instead of only the local host
+        #[arg(long)]
+        all_hosts: bool,
+        /// Read-only index retention summary, per-host status, and per-provider health table
         #[arg(long)]
         status: bool,
         /// Parse every discovered transcript across providers and count parse failures
@@ -255,6 +274,15 @@ enum Commands {
         /// Merge sessions and compressed messages from another scriber/claudex index.db (read-only)
         #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
         merge: Option<std::path::PathBuf>,
+        /// Attribute local rows in `--merge <PATH>` to this host label
+        #[arg(long, value_name = "HOST")]
+        merge_host: Option<String>,
+        /// Reassign `sessions.host` to `<HOST>` for rows under `--path-prefix`
+        #[arg(long, value_name = "HOST")]
+        reassign_host: Option<String>,
+        /// Directory prefix matched by `--reassign-host` (exact directory boundary)
+        #[arg(long, value_name = "PREFIX", value_hint = ValueHint::DirPath)]
+        path_prefix: Option<String>,
         /// Run SQLite VACUUM after index maintenance
         #[arg(long)]
         vacuum: bool,
@@ -416,6 +444,10 @@ fn main() {
         eprintln!("error: {error:#}");
         std::process::exit(1);
     }
+    if let Err(error) = scriber::remote::configure_cli_remotes(cli.remotes_config.as_deref()) {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
     let result = match cli.command {
         None => commands::dashboard::run(),
         Some(Commands::Projects {
@@ -448,6 +480,7 @@ fn main() {
             selector,
             project,
             provider,
+            host,
             messages,
             json,
             no_index,
@@ -455,6 +488,7 @@ fn main() {
             selector: &selector,
             project_filter: project.as_deref(),
             provider_filter: provider.map(|p| ProviderKind::from(p).id()),
+            host_filter: host.as_deref(),
             messages,
             json,
             no_index,
@@ -559,21 +593,35 @@ fn main() {
             commands::export::run(&selector, fmt, output.as_deref(), project.as_deref())
         }
         Some(Commands::Sync {
+            remote,
+            remote_mode,
+            local_only,
             rebuild,
+            all_hosts,
             status,
             deep,
             prune,
             merge,
+            merge_host,
+            reassign_host,
+            path_prefix,
             vacuum,
             json,
             filter,
         }) => filter.resolve().and_then(|f| {
             commands::sync::run(commands::sync::SyncOptions {
+                remotes: &remote,
+                remote_mode: remote_mode.map(Into::into),
+                local_only,
                 rebuild,
+                all_hosts,
                 status,
                 deep,
                 prune_days: prune,
                 merge: merge.as_deref(),
+                merge_host: merge_host.as_deref(),
+                reassign_host: reassign_host.as_deref(),
+                path_prefix: path_prefix.as_deref(),
                 vacuum,
                 json,
                 filter: &f,

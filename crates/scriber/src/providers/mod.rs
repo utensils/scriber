@@ -62,6 +62,10 @@ pub use zed::ZedProvider;
 
 /// Expand a leading `~/` (or bare `~`) to the user's home directory. Used by
 /// providers whose data root can be overridden through an environment variable.
+pub fn expand_home_public(value: &str) -> Result<PathBuf> {
+    expand_home(value)
+}
+
 pub(crate) fn expand_home(value: &str) -> Result<PathBuf> {
     if let Some(rest) = value.strip_prefix("~/") {
         let home = dirs::home_dir().context("could not find home directory")?;

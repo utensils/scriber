@@ -373,18 +373,21 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     assert_eq!(cursor_sessions.len(), 1);
     assert!(cursor_sessions[0].first_timestamp_ms.is_some());
 
+    // Amazon Q SQLite `conversations` row must have a valid timestamp so `--since` finds it (M3).
     let kiro_sessions = store
         .query_sessions(
             None,
             None,
             &ResolvedFilter {
                 providers: vec!["kiro".to_string()],
+                since_ms: Some(1_796_083_200_000),
                 ..Default::default()
             },
             10,
         )
         .unwrap();
     assert_eq!(kiro_sessions.len(), 2);
+    assert!(kiro_sessions.iter().all(|s| s.first_timestamp_ms.is_some()));
 
     let agy_filter = ResolvedFilter {
         providers: vec!["antigravity".to_string()],
@@ -403,10 +406,9 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     assert!(prs.iter().any(|p| p.pr_number == 888));
 }
 
-#[test]
-fn qwen_continue_and_aider_real_formats_and_library_api_work() {
-    let tmp = TempDir::new().unwrap();
-
+fn seed_qwen_continue_aider_fixtures(
+    tmp: &TempDir,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     // 1. Qwen Code real current layout (`~/.qwen/projects/<encoded>/chats/<id>.jsonl`),
     // plus ignored `logs.json` and `checkpoints/cp.json`.
     let qwen_root = tmp.path().join("qwen");
@@ -425,23 +427,29 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
     ];
     fs::write(qwen_proj.join("chats/qwen-s1.jsonl"), qwen_jsonl.join("\n")).unwrap();
 
-    // 2. Continue real layout: `dateCreated` in `sessions.json`, reversed title
-    // `"Claude 4.5 Opus"` ($5/$25), and cost-only `usage.totalCost: 0.42` (#5).
+    // 2. Continue real IDE (Anthropic `promptTokens` already uncached, M1) +
+    // Continue CLI snake_case (`prompt_tokens_details`, `usage.model`, `cost_cents`, M2) +
+    // cost-only `usage.totalCost: 0.42` (#5).
     let cont_root = tmp.path().join("continue-sessions");
     fs::create_dir_all(&cont_root).unwrap();
     fs::write(
         cont_root.join("sessions.json"),
-        r#"[{"sessionId":"cont-s1","dateCreated":"1798624800000","workspaceDirectory":"/tmp/continue-repo"},{"sessionId":"cont-s2","dateCreated":"1798624900000","workspaceDirectory":"/tmp/continue-repo"}]"#,
+        r#"[{"sessionId":"cont-s1","dateCreated":"1798624800000","workspaceDirectory":"/tmp/continue-repo"},{"sessionId":"cont-s2","dateCreated":"1798624900000","workspaceDirectory":"/tmp/continue-repo"},{"sessionId":"cont-s3","dateCreated":"1798625000000","workspaceDirectory":"/tmp/continue-repo"}]"#,
     )
     .unwrap();
     fs::write(
         cont_root.join("cont-s1.json"),
-        r#"{"sessionId":"cont-s1","chatModelTitle":"Claude 4.5 Opus","history":[{"message":{"role":"user","content":"refactor module"}},{"message":{"role":"assistant","content":"Done!","usage":{"promptTokens":1500,"completionTokens":200,"promptTokensDetails":{"cachedTokens":400,"cacheWriteTokens":100}},"toolCalls":[{"function":{"name":"edit_file","arguments":"{\"path\":\"src/cont.rs\"}"}}]}}]}"#,
+        r#"{"sessionId":"cont-s1","chatModelTitle":"Claude 4.5 Opus","history":[{"message":{"role":"user","content":"refactor module"}},{"message":{"role":"assistant","content":"Done!","usage":{"promptTokens":3000,"completionTokens":200,"promptTokensDetails":{"cachedTokens":50000,"cacheWriteTokens":2000}},"toolCalls":[{"function":{"name":"edit_file","arguments":"{\"path\":\"src/cont.rs\"}"}}]}}]}"#,
     )
     .unwrap();
     fs::write(
         cont_root.join("cont-s2.json"),
         r#"{"sessionId":"cont-s2","chatModelTitle":"Claude Opus 4.5","usage":{"totalCost":0.42},"history":[{"message":{"role":"user","content":"check"}},{"message":{"role":"assistant","content":"ok"}}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        cont_root.join("cont-s3.json"),
+        r#"{"sessionId":"cont-s3","history":[{"message":{"role":"user","content":"cli test"}},{"message":{"role":"assistant","content":"done","usage":{"model":"claude-sonnet-5-6","prompt_tokens":1000,"completion_tokens":100,"prompt_tokens_details":{"cache_read_tokens":4000,"cache_write_tokens":500},"cost_cents":1.5}}}]}"#,
     )
     .unwrap();
 
@@ -468,6 +476,15 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
     )
     .unwrap();
 
+    (qwen_root, cont_root, aider_ws)
+}
+
+#[test]
+fn qwen_continue_and_aider_real_formats_and_library_api_work() {
+    let tmp = TempDir::new().unwrap();
+    let (qwen_root, cont_root, aider_ws) = seed_qwen_continue_aider_fixtures(&tmp);
+    let aider_repo = aider_ws.join("my-app");
+
     assert_eq!(
         QwenProvider::at(qwen_root.clone())
             .enumerate()
@@ -480,7 +497,7 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
             .enumerate()
             .unwrap()
             .len(),
-        2
+        3
     );
     assert_eq!(
         AiderProvider::at(aider_ws.clone())
@@ -506,12 +523,12 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
         pricing_overrides: BTreeMap::new(),
     };
     let mut client = Scriber::with_sources(cfg, &sources).unwrap();
-    assert_eq!(client.sync_now().unwrap(), 5);
+    assert_eq!(client.sync_now().unwrap(), 6);
     assert_eq!(client.index().check_rollup_drift().unwrap(), 0);
 
-    // Appending a 3rd chat to Aider reparses ONLY the 1 new section (#12).
+    // Appending a blank line + 3rd chat to Aider reparses ONLY the 1 new section (n1).
     let mut appended = fs::read_to_string(aider_repo.join(".aider.chat.history.md")).unwrap();
-    appended.push_str("# aider chat started at 2026-12-31 08:00:00\n> Model: claude-sonnet-5-6\n#### third\nDone.\n");
+    appended.push_str("\n# aider chat started at 2026-12-31 08:00:00\n> Model: claude-sonnet-5-6\n#### third\nDone.\n");
     fs::write(aider_repo.join(".aider.chat.history.md"), appended).unwrap();
     assert_eq!(client.sync_now().unwrap(), 1);
 
@@ -527,7 +544,8 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
         .unwrap();
     assert_eq!(qwen_cost[0].output_tokens, 400);
 
-    // Continue: cont-s1 priced at Claude Opus 4.5 ($5/$25) + cont-s2 persisted $0.42 (#5).
+    // Continue: cont-s1 Anthropic uncached input=3000 (M1) + cont-s2 $0.42 (#5) +
+    // cont-s3 CLI snake_case model/cache/cost_cents (M2).
     let cont_cost = client
         .costs_by_provider(
             None,
@@ -538,10 +556,25 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
             },
         )
         .unwrap();
-    assert_eq!(cont_cost[0].session_count, 2);
-    assert!((cont_cost[0].cost_usd - 0.430825).abs() < 1e-6);
-    assert_eq!(cont_cost[0].cache_read_tokens, 400);
-    assert_eq!(cont_cost[0].cache_creation_tokens, 100);
+    assert_eq!(cont_cost[0].session_count, 3);
+    assert!(
+        (cont_cost[0].cost_usd - 0.4925).abs() < 1e-6,
+        "got {}",
+        cont_cost[0].cost_usd
+    );
+    assert_eq!(cont_cost[0].input_tokens, 4_000);
+    assert_eq!(cont_cost[0].cache_read_tokens, 54_000);
+    assert_eq!(cont_cost[0].cache_creation_tokens, 2_500);
+    let cont_models = client
+        .models(
+            None,
+            Filter {
+                providers: vec![ApiProvider::Continue],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(cont_models.iter().any(|m| m.model == "claude-sonnet-5-6"));
 
     // Aider: two-line `Cost: $0.09` parsed ($0.10 total) and `sent` not double-counted (#3).
     let aider_cost = client

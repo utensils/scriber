@@ -549,7 +549,8 @@ fn fnv1a_bytes(bytes: &[u8]) -> u64 {
 }
 
 fn section_fingerprint(body: &str) -> (i64, i64) {
-    (body.len() as i64, fnv1a_bytes(body.as_bytes()) as i64)
+    let trimmed = body.trim_end();
+    (trimmed.len() as i64, fnv1a_bytes(trimmed.as_bytes()) as i64)
 }
 
 fn aider_session_id(real_path: &Path, slug: &str) -> String {

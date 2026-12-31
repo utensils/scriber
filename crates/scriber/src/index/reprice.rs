@@ -55,7 +55,7 @@ impl IndexStore {
         let root = provider.source_stamp();
         let root_changed =
             self.meta_get(&format!("sessions_root:{id}")).as_deref() != Some(root.as_str());
-        let telemetry_stale = matches!(id, "codex" | "pi" | "omp" | "antigravity")
+        let telemetry_stale = id != "claude"
             && self
                 .meta_get(&format!("provider_telemetry_revision:{id}"))
                 .and_then(|s| s.parse::<i64>().ok())

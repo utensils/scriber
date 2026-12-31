@@ -178,8 +178,8 @@ impl IndexStore {
             provider_id == "claude" && meta_ver(&claude_usage_rev_key) < CLAUDE_USAGE_REVISION;
         let rederive_cursor =
             provider_id == "cursor" && meta_ver(&cursor_rev_key) < CURSOR_TURN_DURATION_REVISION;
-        let rederive_telemetry = matches!(provider_id, "codex" | "pi" | "omp" | "antigravity")
-            && meta_ver(&telemetry_rev_key) < PROVIDER_TELEMETRY_REVISION;
+        let rederive_telemetry =
+            provider_id != "claude" && meta_ver(&telemetry_rev_key) < PROVIDER_TELEMETRY_REVISION;
         RederiveState {
             codex_rev_key,
             claude_rev_key,
@@ -577,7 +577,7 @@ fn apply_parsed_task(
     };
     // Only use PR repository as a project hint for harnesses with structured
     // or command-verified PR links (never free-text assistant prose).
-    let pr_repo_hint = matches!(ctx.provider_id, "claude" | "codex")
+    let pr_repo_hint = matches!(ctx.provider_id, "claude" | "codex" | "pi" | "omp")
         .then(|| {
             entry
                 .pr_links

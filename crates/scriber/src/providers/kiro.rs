@@ -87,6 +87,7 @@ impl SessionProvider for KiroProvider {
         let mut files = Vec::new();
         let mut fp_cache = HashMap::new();
         let mut visited = BTreeSet::new();
+        let mut seen_conv_ids = HashSet::new();
 
         for root in &self.roots {
             if root.is_dir() {
@@ -105,6 +106,7 @@ impl SessionProvider for KiroProvider {
                     &db,
                     "conversations_v2",
                     "row-",
+                    &mut seen_conv_ids,
                     &mut files,
                     &mut fp_cache,
                 );
@@ -113,6 +115,7 @@ impl SessionProvider for KiroProvider {
                     &db,
                     "conversations",
                     "v1-row-",
+                    &mut seen_conv_ids,
                     &mut files,
                     &mut fp_cache,
                 );
@@ -188,6 +191,7 @@ fn enumerate_sqlite_table(
     db: &Path,
     table: &str,
     row_prefix: &str,
+    seen_conv_ids: &mut HashSet<String>,
     files: &mut Vec<DiscoveredFile>,
     fp_cache: &mut HashMap<PathBuf, (i64, i64)>,
 ) {
@@ -203,7 +207,7 @@ fn enumerate_sqlite_table(
     let conv_id_expr = if cols.contains("conversation_id") {
         "COALESCE(conversation_id, '')"
     } else {
-        "''"
+        "COALESCE(json_extract(CAST(value AS TEXT), '$.conversation_id'), '')"
     };
     let ts_expr = if cols.contains("updated_at") && cols.contains("created_at") {
         "COALESCE(updated_at, created_at, 0)"
@@ -233,6 +237,10 @@ fn enumerate_sqlite_table(
         return;
     };
     for (rowid, key, conv_id, len, updated) in rows.flatten() {
+        // Deduplicate migrated conversations shared across `kiro-cli` and legacy `amazon-q` DBs.
+        if !conv_id.is_empty() && !seen_conv_ids.insert(conv_id.clone()) {
+            continue;
+        }
         let vpath = db.join(format!("{row_prefix}{rowid}"));
         fp_cache.insert(vpath.clone(), (len, updated));
         let source_key = if !conv_id.is_empty() {
@@ -341,6 +349,18 @@ fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
 
     if let Some(history) = val["history"].as_array() {
         for turn in history {
+            let user_ts = parse_json_ts(&turn["user"]["timestamp"])
+                .or_else(|| parse_json_ts(&turn["timestamp"]));
+            let asst_ts = parse_json_ts(&turn["assistant"]["timestamp"])
+                .or_else(|| parse_json_ts(&turn["assistant"]["Response"]["timestamp"]));
+            for dt in [user_ts, asst_ts].into_iter().flatten() {
+                if entry.first_timestamp.is_none_or(|p| dt < p) {
+                    entry.first_timestamp = Some(dt);
+                }
+                if entry.last_timestamp.is_none_or(|p| dt > p) {
+                    entry.last_timestamp = Some(dt);
+                }
+            }
             if let Some(u_text) = turn["user"]["content"]["Prompt"]["prompt"]
                 .as_str()
                 .or_else(|| turn["user"]["content"].as_str())
@@ -350,7 +370,7 @@ fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
                 entry.messages.push(MessageForFts {
                     msg_type: "user".to_string(),
                     content: u_text.to_string(),
-                    timestamp_ms: first_ts.map(|d| d.timestamp_millis()),
+                    timestamp_ms: user_ts.or(first_ts).map(|d| d.timestamp_millis()),
                 });
             }
             if let Some(a_text) = turn["assistant"]["Response"]["content"]
@@ -362,7 +382,10 @@ fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
                 entry.messages.push(MessageForFts {
                     msg_type: "assistant".to_string(),
                     content: a_text.to_string(),
-                    timestamp_ms: last_ts.map(|d| d.timestamp_millis()),
+                    timestamp_ms: asst_ts
+                        .or(user_ts)
+                        .or(last_ts)
+                        .map(|d| d.timestamp_millis()),
                 });
             }
             if let Some(tools) = turn["assistant"]["ToolUse"]["tool_uses"].as_array() {
@@ -374,12 +397,37 @@ fn parse_sqlite(file: &DiscoveredFile) -> Result<ProviderRecord> {
             }
         }
     }
+    // Legacy Amazon Q `conversations` rows lack timestamp columns; fall back
+    // to DB mtime if no turn timestamp was present either.
+    if entry.first_timestamp.is_none()
+        && let Ok(meta) = std::fs::metadata(db)
+        && let Ok(modified) = meta.modified()
+    {
+        let dt = DateTime::<Utc>::from(modified);
+        entry.first_timestamp = Some(dt);
+        entry.last_timestamp = Some(dt);
+    }
+    if entry.duration_ms == 0
+        && let (Some(f), Some(l)) = (entry.first_timestamp, entry.last_timestamp)
+    {
+        entry.duration_ms = l.signed_duration_since(f).num_milliseconds().max(0) as u64;
+    }
     if entry.model_usage.is_empty()
         && let Some(ref m) = entry.model
     {
         entry.model_usage.entry(m.clone()).or_default();
     }
     Ok(entry)
+}
+
+fn parse_json_ts(v: &Value) -> Option<DateTime<Utc>> {
+    if let Some(s) = v.as_str() {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|d| d.with_timezone(&Utc))
+    } else {
+        v.as_i64().and_then(ts_from_epoch)
+    }
 }
 
 fn parse_jsonl(file: &DiscoveredFile) -> Result<ProviderRecord> {

@@ -102,7 +102,7 @@ pub(super) fn stamp_provider_sync_meta(
         )?;
     }
 
-    if matches!(provider_id, "codex" | "pi" | "omp" | "antigravity") {
+    if provider_id != "claude" {
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             params![

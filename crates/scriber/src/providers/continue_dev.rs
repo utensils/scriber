@@ -262,9 +262,15 @@ fn apply_continue_history_item(
     }
 
     if role == "assistant" {
+        let usage = if msg["usage"].is_object() {
+            &msg["usage"]
+        } else {
+            &item["usage"]
+        };
         let model_owned = msg["model"]
             .as_str()
             .or_else(|| item["model"].as_str())
+            .or_else(|| usage["model"].as_str())
             .filter(|s| !s.is_empty())
             .map(normalize_continue_model);
         let model = model_owned.as_deref().or(default_model);
@@ -316,14 +322,21 @@ fn apply_continue_usage(
     } else {
         return;
     };
-    let details = &usage["promptTokensDetails"];
+    let details = if usage["promptTokensDetails"].is_object() {
+        &usage["promptTokensDetails"]
+    } else {
+        &usage["prompt_tokens_details"]
+    };
     let cr = details["cachedTokens"]
         .as_u64()
+        .or_else(|| details["cache_read_tokens"].as_u64())
+        .or_else(|| details["cached_tokens"].as_u64())
         .or_else(|| usage["cacheReadInputTokens"].as_u64())
         .or_else(|| usage["cache_read_input_tokens"].as_u64())
         .unwrap_or(0);
     let cw = details["cacheWriteTokens"]
         .as_u64()
+        .or_else(|| details["cache_write_tokens"].as_u64())
         .or_else(|| usage["cacheCreationInputTokens"].as_u64())
         .or_else(|| usage["cache_creation_input_tokens"].as_u64())
         .unwrap_or(0);
@@ -332,9 +345,21 @@ fn apply_continue_usage(
         .or_else(|| usage["input_tokens"].as_u64())
         .or_else(|| usage["prompt_tokens"].as_u64())
         .unwrap_or(0);
-    // OpenAI/Continue `promptTokens` includes `promptTokensDetails.cachedTokens`
-    // (and `cacheWriteTokens` when reported under details).
-    let inp = if details.is_object() {
+    // Continue's Anthropic adapter (`Anthropic.ts` & CLI) sets `promptTokens`
+    // to Anthropic's already-uncached `input_tokens`, whereas OpenAI-style
+    // adapters include `cachedTokens` inside `promptTokens`. Never subtract
+    // cache tokens for Anthropic/Claude models or when `cr + cw > raw_in`.
+    let is_anthropic = model.is_some_and(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower.contains("claude")
+            || lower.contains("opus")
+            || lower.contains("sonnet")
+            || lower.contains("haiku")
+            || lower.contains("fable")
+            || lower.contains("mythos")
+            || lower.contains("anthropic")
+    });
+    let inp = if details.is_object() && !is_anthropic && raw_in >= cr.saturating_add(cw) {
         raw_in.saturating_sub(cr).saturating_sub(cw)
     } else {
         raw_in
@@ -347,6 +372,7 @@ fn apply_continue_usage(
     let msg_cost = usage["totalCost"]
         .as_f64()
         .or_else(|| usage["cost"].as_f64())
+        .or_else(|| usage["cost_cents"].as_f64().map(|c| c / 100.0))
         .filter(|c| c.is_finite() && *c >= 0.0);
     if inp == 0 && out == 0 && cr == 0 && cw == 0 && msg_cost.is_none() {
         return;

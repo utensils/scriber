@@ -117,12 +117,13 @@ emit_find_aider() {
     return 0
   fi
   [ -d "$root" ] || return 0
+  emit_file aider "$root/.aider.chat.history.md"
   tmp_out=$(mktemp)
-  find "$root" -maxdepth 6 '(' -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name dist -o -name build -o -name .next -o -name .cache -o -name vendor ')' -prune -o -type f -name '.aider.chat.history.md' -print >"$tmp_out" 2>/dev/null
+  find "$root" -mindepth 1 -maxdepth 6 '(' -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name dist -o -name build -o -name .next -o -name .cache -o -name vendor ')' -prune -o -type f -name '.aider.chat.history.md' -print >"$tmp_out" 2>/dev/null
   rc=$?
   while IFS= read -r f; do
     f="${f#./}"
-    [ -n "$f" ] && printf 'aider\t%s\0' "$f"
+    [ -n "$f" ] && [ "$f" != "$root/.aider.chat.history.md" ] && printf 'aider\t%s\0' "$f"
   done <"$tmp_out"
   rm -f "$tmp_out"
   if [ "$rc" -ne 0 ]; then

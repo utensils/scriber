@@ -112,9 +112,10 @@ fn prune_stale_mirror_files_handles_single_file_aider_root() {
     .unwrap();
     assert!(hist.is_file(), "active file root must remain");
 
-    // When removed from remote manifest, stale file root is deleted cleanly.
+    // When removed from remote manifest, stale file root is deleted cleanly and
+    // `"aider"` is reported in `pruned_providers` so remote sync archives it (m4).
     let empty = HashSet::new();
-    super::transport::prune_stale_mirror_files(
+    let pruned = super::transport::prune_stale_mirror_files(
         tmp.path(),
         &managed,
         &empty,
@@ -123,6 +124,7 @@ fn prune_stale_mirror_files_handles_single_file_aider_root() {
     )
     .unwrap();
     assert!(!hist.exists(), "stale file root must be pruned");
+    assert!(pruned.contains("aider"));
 }
 
 #[test]
@@ -190,8 +192,20 @@ fn probe_script_executes_end_to_end_for_multiple_aider_repos_and_omp() {
     std::fs::write(repo_a.join("package.json"), "{}").unwrap();
     std::fs::write(omp_dir.join("s1.jsonl"), "{}\n").unwrap();
 
+    // Also verify an Aider extra_dir named `build` is NOT pruned at root (m5).
+    let build_root = home.join("build");
+    std::fs::create_dir_all(&build_root).unwrap();
+    std::fs::write(
+        build_root.join(".aider.chat.history.md"),
+        "# aider chat started at 2026-12-30 12:00:00\n#### hi build\nok\n",
+    )
+    .unwrap();
+
     let mut extras = BTreeMap::new();
-    extras.insert("aider".to_string(), vec!["Projects".to_string()]);
+    extras.insert(
+        "aider".to_string(),
+        vec!["Projects".to_string(), "build".to_string()],
+    );
     extras.insert("omp".to_string(), vec!["extra-omp".to_string()]);
 
     let script = probe::build_probe_script(&[], &extras).unwrap();
@@ -221,8 +235,9 @@ fn probe_script_executes_end_to_end_for_multiple_aider_repos_and_omp() {
         vec![
             "Projects/repo-a/.aider.chat.history.md".to_string(),
             "Projects/repo-b/.aider.chat.history.md".to_string(),
+            "build/.aider.chat.history.md".to_string(),
         ],
-        "both aider repos must survive NUL framing without swallowing package.json or node_modules"
+        "both aider repos and build/ root must survive NUL framing without swallowing package.json or node_modules"
     );
     assert_eq!(
         parsed.files_by_provider.get("omp").unwrap(),
@@ -234,11 +249,12 @@ fn probe_script_executes_end_to_end_for_multiple_aider_repos_and_omp() {
     let providers = build_mirror_providers(home, RemoteOs::Linux, &extras, &[]).unwrap();
     let aider = providers.iter().find(|p| p.id() == "aider").unwrap();
     let discovered = aider.enumerate().unwrap();
-    assert_eq!(discovered.len(), 2);
+    assert_eq!(discovered.len(), 3);
     let projects: Vec<&str> = discovered
         .iter()
         .map(|d| d.project_display.as_str())
         .collect();
     assert!(projects.contains(&"~/Projects/repo-a"), "{projects:?}");
     assert!(projects.contains(&"~/Projects/repo-b"), "{projects:?}");
+    assert!(projects.contains(&"~/build"), "{projects:?}");
 }

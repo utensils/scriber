@@ -329,7 +329,8 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     ];
     fs::write(cursor_tr.join("cli-sess-1.jsonl"), cursor_lines.join("\n")).unwrap();
 
-    // Legacy Amazon Q Developer CLI SQLite (`conversations` table, #6) + JSONL.
+    // Legacy Amazon Q Developer CLI SQLite (`conversations` table, #6) with a
+    // malformed JSON row BEFORE the valid row (must not abort the scan!) + JSONL.
     let q_root = tmp.path().join("amazonq");
     fs::create_dir_all(&q_root).unwrap();
     fs::write(
@@ -341,6 +342,7 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     let q_db = rusqlite::Connection::open(q_root.join("data.sqlite3")).unwrap();
     q_db.execute_batch(
         "CREATE TABLE conversations (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO conversations (key, value) VALUES ('/tmp/broken', '{not valid json');
          INSERT INTO conversations (key, value) VALUES (
            '/tmp/amazonq-repo',
            '{\"conversation_id\":\"q-sql-1\",\"history\":[{\"user\":{\"content\":{\"Prompt\":{\"prompt\":\"hello q\"}},\"timestamp\":\"2026-12-30T12:10:00Z\"},\"assistant\":{\"Response\":{\"content\":\"hi from amazon q\"}}}]}'
@@ -349,12 +351,30 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     .unwrap();
     drop(q_db);
 
+    // Second Kiro root with the SAME migrated `conversation_id` (`q-sql-1`) in
+    // `conversations_v2` wired via `with_session_dirs` — must dedup across roots!
+    let kiro_v2_root = tmp.path().join("kiro-cli");
+    fs::create_dir_all(&kiro_v2_root).unwrap();
+    let k_db = rusqlite::Connection::open(kiro_v2_root.join("data.sqlite3")).unwrap();
+    k_db.execute_batch(
+        "CREATE TABLE conversations_v2 (key TEXT, conversation_id TEXT, value TEXT NOT NULL, created_at INTEGER, updated_at INTEGER);
+         INSERT INTO conversations_v2 (key, conversation_id, value, created_at, updated_at) VALUES (
+           '/tmp/amazonq-repo',
+           'q-sql-1',
+           '{\"conversation_id\":\"q-sql-1\",\"history\":[{\"user\":{\"content\":{\"Prompt\":{\"prompt\":\"hello q\"}},\"timestamp\":\"2026-12-30T12:10:00Z\"},\"assistant\":{\"Response\":{\"content\":\"hi from kiro\"}}}]}',
+           1798632600000,
+           1798632605000
+         );",
+    )
+    .unwrap();
+    drop(k_db);
+
     let db_path = tmp.path().join("index.db");
     let mut store = IndexStore::open_at(&db_path).unwrap();
     let providers = vec![
         Provider::Antigravity(AntigravityProvider::at(agy_root)),
         Provider::Cursor(CursorProvider::at(cursor_projects)),
-        Provider::Kiro(KiroProvider::at(q_root)),
+        Provider::Kiro(KiroProvider::at(kiro_v2_root)).with_session_dirs(vec![q_root]),
     ];
     assert_eq!(store.sync_now(&providers).unwrap(), 4);
 
@@ -447,12 +467,15 @@ fn seed_qwen_continue_aider_fixtures(
         r#"{"sessionId":"cont-s2","chatModelTitle":"Claude Opus 4.5","usage":{"totalCost":0.42},"history":[{"message":{"role":"user","content":"check"}},{"message":{"role":"assistant","content":"ok"}}]}"#,
     )
     .unwrap();
-    // Continue CLI realistic fixture: integer-rounded `cost_cents: 0` with exact
-    // session `usage.totalCost: 0.004` (must preserve $0.004, not $0.00!), plus
-    // OpenRouter `anthropic/claude-sonnet-5-6` cache-inclusive `prompt_tokens`.
+    // Continue CLI realistic fixture: Continue's flat $1/$2 fallback estimator
+    // writes `totalCost: 0.12` for `claude-opus-5-6` (ignoring cache), while
+    // scriber's rate card accurately computes $1.30 (100k*$4 + 10k*$20 + 1M*$0.20 + 100k*$5 = $1.30).
+    // Also includes an OpenRouter `anthropic/claude-sonnet-5-6` turn (cache-inclusive
+    // `prompt_tokens: 5500`, `cache_read: 4000`, `cache_write: 500` => 1000 uncached,
+    // cost = (1000*$2 + 100*$10 + 4000*$0.10 + 500*$2.50)/1e6 = $0.00465).
     fs::write(
         cont_root.join("cont-s3.json"),
-        r#"{"sessionId":"cont-s3","usage":{"totalCost":0.004},"history":[{"message":{"role":"user","content":"cli test"}},{"message":{"role":"assistant","content":"done","usage":{"model":"anthropic/claude-sonnet-5-6","prompt_tokens":5500,"completion_tokens":100,"prompt_tokens_details":{"cache_read_tokens":4000,"cache_write_tokens":500},"cost_cents":0}}}]}"#,
+        r#"{"sessionId":"cont-s3","usage":{"totalCost":0.12},"history":[{"message":{"role":"user","content":"cli opus"}},{"message":{"role":"assistant","content":"done opus","usage":{"model":"claude-opus-5-6","prompt_tokens":100000,"completion_tokens":10000,"prompt_tokens_details":{"cache_read_tokens":1000000,"cache_write_tokens":100000},"cost_cents":12}}},{"message":{"role":"user","content":"cli or"}},{"message":{"role":"assistant","content":"done or","usage":{"model":"anthropic/claude-sonnet-5-6","prompt_tokens":5500,"completion_tokens":100,"prompt_tokens_details":{"cache_read_tokens":4000,"cache_write_tokens":500},"cost_cents":1}}}]}"#,
     )
     .unwrap();
 
@@ -547,9 +570,12 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
         .unwrap();
     assert_eq!(qwen_cost[0].output_tokens, 400);
 
-    // Continue: cont-s1 direct Anthropic uncached input=3000 ($0.0575) + cont-s2 $0.42 +
-    // cont-s3 CLI exact `totalCost: 0.004` (not clobbered by rounded `cost_cents: 0`!)
-    // with OpenRouter cache-inclusive `prompt_tokens` (5500 - 4000 - 500 = 1000 uncached).
+    // Continue:
+    // - cont-s1 direct Anthropic Opus 4.5 ($0.0575)
+    // - cont-s2 tokenless session keeps fallback `usage.totalCost` ($0.42)
+    // - cont-s3 multi-model CLI session ignores stale $0.12 flat estimate and uses
+    //   scriber's rate card: Opus 5.6 ($1.30) + OpenRouter Sonnet 5.6 ($0.00465) = $1.30465.
+    // Total = 0.0575 + 0.42 + 1.30465 = $1.78215.
     let cont_cost = client
         .costs_by_provider(
             None,
@@ -562,13 +588,13 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
         .unwrap();
     assert_eq!(cont_cost[0].session_count, 3);
     assert!(
-        (cont_cost[0].cost_usd - 0.4815).abs() < 1e-6,
+        (cont_cost[0].cost_usd - 1.78215).abs() < 1e-6,
         "got {}",
         cont_cost[0].cost_usd
     );
-    assert_eq!(cont_cost[0].input_tokens, 4_000);
-    assert_eq!(cont_cost[0].cache_read_tokens, 54_000);
-    assert_eq!(cont_cost[0].cache_creation_tokens, 2_500);
+    assert_eq!(cont_cost[0].input_tokens, 104_000);
+    assert_eq!(cont_cost[0].cache_read_tokens, 1_054_000);
+    assert_eq!(cont_cost[0].cache_creation_tokens, 102_500);
     let cont_models = client
         .models(
             None,
@@ -578,6 +604,7 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
             },
         )
         .unwrap();
+    assert!(cont_models.iter().any(|m| m.model == "claude-opus-5-6"));
     assert!(
         cont_models
             .iter()
@@ -615,4 +642,52 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
     let prs = client.prs(None, Filter::default(), 10).unwrap();
     assert!(prs.iter().any(|p| p.pr_number == 777));
     assert!(prs.iter().any(|p| p.pr_number == 666));
+}
+
+#[test]
+fn file_mods_tie_break_widens_candidates_past_shared_filenames() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("index.db");
+    let store = IndexStore::open_at(&db_path).unwrap();
+    drop(store);
+
+    // Seed 2 sessions in repo A, 1 session in repo B:
+    // - 35 filenames `m00..m34` edited once in repo A and once in repo B (total=2 each, per-project=1)
+    // - `aaa.rs` and `aab.rs` edited twice in repo A (total=2, per-project=2)
+    // At `limit = 2`, candidate widening with strict `>` must return `aaa.rs` and `aab.rs`,
+    // NOT stop early at `m00..m31` with count 1!
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    for (id, proj) in [(1, "/tmp/repo-a"), (2, "/tmp/repo-a"), (3, "/tmp/repo-b")] {
+        conn.execute(
+            "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, indexed_at, provider, host, present_on_disk)
+             VALUES (?1, ?2, ?3, 10, 1000, ?4, 1000, 'codex', '', 1)",
+            rusqlite::params![id, proj, format!("/tmp/s{id}.jsonl"), format!("s{id}")],
+        )
+        .unwrap();
+    }
+    for i in 0..35 {
+        let name = format!("a{i:03}.rs");
+        conn.execute(
+            "INSERT INTO file_modifications (session_rowid, file_path) VALUES (1, ?1), (3, ?1)",
+            rusqlite::params![name],
+        )
+        .unwrap();
+    }
+    for name in ["zzz_a.rs", "zzz_b.rs"] {
+        conn.execute(
+            "INSERT INTO file_modifications (session_rowid, file_path) VALUES (1, ?1), (2, ?1)",
+            rusqlite::params![name],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let store = IndexStore::open_at(&db_path).unwrap();
+    let rows = store
+        .query_file_mods(None, None, &ResolvedFilter::default(), 2)
+        .unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r.file_path.as_str()).collect();
+    assert_eq!(names, vec!["zzz_a.rs", "zzz_b.rs"]);
+    assert_eq!(rows[0].modification_count, 2);
+    assert_eq!(rows[1].modification_count, 2);
 }

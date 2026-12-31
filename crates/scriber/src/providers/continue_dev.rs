@@ -138,34 +138,40 @@ impl SessionProvider for ContinueProvider {
             }
         }
 
-        // Session-level exact `usage.totalCost` takes precedence over rounded
-        // per-turn `cost_cents` estimates. Distribute proportionally across
-        // models when a session switched models.
+        // Use Continue's session-level `usage.totalCost` ONLY as a fallback
+        // for tokenless sessions or models that scriber does not price on its
+        // own rate card. Continue CLI's internal estimator falls back to a flat
+        // $1/$2 rate (ignoring cache tokens) for Claude 5.x and slash-routed
+        // IDs, so priced models with tokens must stay `'computed'` for accurate
+        // caching math and future `PRICING_REVISION` upgrades.
         if let Some(total_cost) = val["usage"]["totalCost"]
             .as_f64()
             .filter(|c| c.is_finite() && *c >= 0.0)
         {
-            if record.model_usage.len() == 1 {
-                if let Some((_, stats)) = record.model_usage.iter_mut().next() {
-                    stats.embedded_cost = Some(total_cost);
-                }
-            } else if record.model_usage.len() > 1 {
-                let total_tok: u64 = record
-                    .model_usage
-                    .values()
-                    .map(|s| s.usage.total_tokens())
-                    .sum();
-                let n = record.model_usage.len() as f64;
-                for stats in record.model_usage.values_mut() {
-                    let share = if total_tok > 0 {
-                        stats.usage.total_tokens() as f64 / total_tok as f64
-                    } else {
-                        1.0 / n
-                    };
-                    stats.embedded_cost = Some(total_cost * share);
-                }
-            } else {
+            if record.model_usage.is_empty() {
                 record.embedded_cost = Some(total_cost);
+            } else {
+                let all_need_fallback = record.model_usage.iter().all(|(m, s)| {
+                    let p = crate::types::ModelPricing::for_model(Some(m));
+                    s.usage.total_tokens() == 0
+                        || (p.input_per_mtok == 0.0 && p.output_per_mtok == 0.0)
+                });
+                if all_need_fallback {
+                    let total_tok: u64 = record
+                        .model_usage
+                        .values()
+                        .map(|s| s.usage.total_tokens())
+                        .sum();
+                    let n = record.model_usage.len() as f64;
+                    for stats in record.model_usage.values_mut() {
+                        let share = if total_tok > 0 {
+                            stats.usage.total_tokens() as f64 / total_tok as f64
+                        } else {
+                            1.0 / n
+                        };
+                        stats.embedded_cost = Some(total_cost * share);
+                    }
+                }
             }
         }
 
@@ -384,24 +390,22 @@ fn apply_continue_usage(
         .or_else(|| usage["output_tokens"].as_u64())
         .or_else(|| usage["completion_tokens"].as_u64())
         .unwrap_or(0);
-    // Use unrounded per-message `totalCost`/`cost` when present; ignore integer-rounded
-    // `cost_cents` (`Math.round(cost * 100)`, which zeroes turns < $0.005) unless there
-    // are no tokens and `cost_cents > 0` as a last resort.
-    let msg_cost = usage["totalCost"]
-        .as_f64()
-        .or_else(|| usage["cost"].as_f64())
-        .filter(|c| c.is_finite() && *c >= 0.0)
-        .or_else(|| {
-            (inp == 0 && out == 0 && cr == 0 && cw == 0)
-                .then(|| {
-                    usage["cost_cents"]
-                        .as_f64()
-                        .filter(|c| c.is_finite() && *c > 0.0)
-                        .map(|c| c / 100.0)
-                })
-                .flatten()
-        });
-    if inp == 0 && out == 0 && cr == 0 && cw == 0 && msg_cost.is_none() {
+    // Preserve unrounded per-message `totalCost`/`cost` only when tokens are
+    // absent or the model has no built-in scriber rate card.
+    let model_is_priced = model.is_some_and(|m| {
+        let p = crate::types::ModelPricing::for_model(Some(m));
+        p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
+    });
+    let has_tokens = inp > 0 || out > 0 || cr > 0 || cw > 0;
+    let msg_cost = if has_tokens && model_is_priced {
+        None
+    } else {
+        usage["totalCost"]
+            .as_f64()
+            .or_else(|| usage["cost"].as_f64())
+            .filter(|c| c.is_finite() && *c >= 0.0)
+    };
+    if !has_tokens && msg_cost.is_none() {
         return;
     }
     let key = model.unwrap_or("unknown").to_string();

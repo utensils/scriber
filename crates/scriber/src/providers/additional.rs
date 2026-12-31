@@ -114,6 +114,8 @@ impl SessionProvider for AdditionalProvider {
             if dedup_source_key
                 && let Some(ref key) = file.source_key
                 && !key.is_empty()
+                && !key.contains("#row-")
+                && !key.contains("#v1-row-")
             {
                 return seen_kiro_keys.insert(key.clone());
             }

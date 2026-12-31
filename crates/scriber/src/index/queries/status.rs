@@ -100,12 +100,8 @@ impl IndexStore {
         Ok(drifted.max(0) as usize)
     }
 
-    /// Per-host session & sync health summary (`scriber sync --status`).
-    /// Uses `GROUP BY s.host, s.provider` instead of `GROUP_CONCAT` across every
-    /// row so multi-host status queries finish in milliseconds.
-    pub fn host_status(&self, filter: &ResolvedFilter) -> Result<Vec<HostStatusRow>> {
-        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
+    pub(super) fn sql_host_status(pred: &str) -> String {
+        format!(
             r#"SELECT s.host,
                       s.provider,
                       COUNT(*),
@@ -116,7 +112,15 @@ impl IndexStore {
                WHERE 1 = 1{pred}
                GROUP BY s.host, s.provider
                ORDER BY CASE WHEN s.host = '' THEN 0 ELSE 1 END, s.host ASC, COUNT(*) DESC, s.provider ASC"#
-        );
+        )
+    }
+
+    /// Per-host session & sync health summary (`scriber sync --status`).
+    /// Uses `GROUP BY s.host, s.provider` instead of `GROUP_CONCAT` across every
+    /// row so multi-host status queries finish in milliseconds.
+    pub fn host_status(&self, filter: &ResolvedFilter) -> Result<Vec<HostStatusRow>> {
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = Self::sql_host_status(&pred);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(pred_params), |row| {
             Ok((
@@ -264,5 +268,69 @@ impl IndexStore {
         let _lock = self.acquire_write_lock()?;
         self.conn.execute_batch("VACUUM")?;
         Ok(())
+    }
+
+    /// Return `EXPLAIN QUERY PLAN` output for the actual production SQL
+    /// statements used by hot queries (consumed by regression guardrail tests).
+    #[doc(hidden)]
+    pub fn explain_hot_query_plans(
+        &self,
+        filter: &ResolvedFilter,
+    ) -> Result<Vec<(&'static str, Vec<String>)>> {
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let mut cost_sum_binds = vec![SqlValue::Null; 3];
+        cost_sum_binds.extend(pred_params.clone());
+        let mut cost_proj_binds = cost_sum_binds.clone();
+        cost_proj_binds.push(SqlValue::Integer(10));
+        let mut sessions_binds = pred_params.clone();
+        sessions_binds.push(SqlValue::Integer(20));
+
+        let queries: Vec<(&'static str, String, Vec<SqlValue>)> = vec![
+            (
+                "dashboard_kpis",
+                Self::SQL_DASHBOARD_KPIS.to_string(),
+                vec![SqlValue::Integer(0), SqlValue::Integer(0)],
+            ),
+            (
+                "cost_summary",
+                Self::sql_cost_summary(&pred),
+                cost_sum_binds,
+            ),
+            (
+                "cost_by_project",
+                Self::sql_cost_by_project(&pred),
+                cost_proj_binds,
+            ),
+            (
+                "sessions",
+                Self::sql_sessions(&pred, false, false),
+                sessions_binds,
+            ),
+            (
+                "unique_short_session_id",
+                Self::SQL_UNIQUE_SHORT_ID_PREV.to_string(),
+                vec![SqlValue::Text("11111111".to_string())],
+            ),
+            (
+                "summary_most_recent",
+                Self::sql_summary_most_recent(&pred),
+                pred_params.clone(),
+            ),
+            ("host_status", Self::sql_host_status(&pred), pred_params),
+            (
+                "v14_backfill",
+                super::super::migrate::V14_BACKFILL_SQL.to_string(),
+                Vec::new(),
+            ),
+        ];
+        let mut out = Vec::with_capacity(queries.len());
+        for (name, sql, binds) in queries {
+            let mut stmt = self.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let plan = stmt
+                .query_map(params_from_iter(binds), |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out.push((name, plan));
+        }
+        Ok(out)
     }
 }

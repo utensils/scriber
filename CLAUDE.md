@@ -252,9 +252,10 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
 - `crates/scriber/src/project/{mod,git,heuristics,tests}.rs` — 4-layer pure-Rust git-first project/worktree
   normalizer (config overrides → `.git` file/dir walk + `remote.origin.url` →
   transcript remote → multi-provider deleted-worktree path heuristics).
-- `crates/scriber/src/remote/{mod,config,specs,probe,transport,mirror,sync,tests}.rs` — multi-host
-  SSH/rsync remote transcript synchronization (`remotes.json`), single-RTT POSIX probe,
-  SQLite WAL-safe snapshotting, and per-host mirror orchestration.
+- `crates/scriber/src/remote/{mod,config,specs,ssh,probe,transport,mirror,sync,tests}.rs` — multi-host
+  SSH/rsync remote transcript synchronization (`remotes.json`), strictly acyclic DAG (`specs` →
+  `config` → `ssh` → `probe`/`transport`/`mirror` → `sync`), single-RTT POSIX probe, SQLite
+  WAL-safe snapshotting, and per-host mirror orchestration.
 - `crates/scriber/src/store.rs` — Claude session file discovery, project path
   decoding, and worktree canonicalization. `SessionStore::at(path)` is a
   test-only constructor.
@@ -284,11 +285,11 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   formatters, pipe-safe rendering, and color choice.
 - `crates/scriber-cli/src/commands/` — streamlined CLI modules (8 core + 5 system):
   bare `scriber` (`dashboard`), `projects`, `sessions`, `show` (`session/`),
-  `search`, `cost/` (with `--by project|model|provider|host|session|day|week`,
+  `search/` (`mod`, `render`), `cost/` (with `--by project|model|provider|host|session|day|week`,
   `--budget`, `--plan`), `stats` (`summary/`/`tools`/`--canonical`/`files`/`prs`/
   `turns`/`timeline`/`activity`), `export`, `sync/` (with read-only `--status`/
   `--deep`, `--remote`, `--merge <db>`, `--prune`, `--vacuum`, `--rebuild`), plus System
-  commands `mcp`, `watch` (with `--check-alerts`/`--alert-cmd`/`--notify`),
+  commands `mcp/` (`mod`, `tools`), `watch` (with `--check-alerts`/`--alert-cmd`/`--notify`),
   `skills`, `completions`, and `update/`.
 - `crates/scriber/tests/` — library, index, provider, retention, multi-host, and
   `architecture_guardrails_tests.rs` integration suites (large suites use `tests/<suite>/main.rs`
@@ -310,17 +311,21 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
 - **Schema v14 + materialized session rollups, covering indexes, & contentless FTS5.**
   `messages` stores zstd-compressed blobs (`content_zstd`) paired with a contentless FTS5 table
   (`content='', contentless_delete=1`) and `AFTER DELETE` trigger; `sessions` stores `raw_cwd`,
-  `worktree_name`, `repo_remote`, `host`, `is_usage_primary`, and trigger-maintained per-session
-  token/cost/coverage/model rollups (`trg_tu_ai`/`au`/`ad`) backed by covering indexes
-  (`idx_sessions_active_primary`, `idx_sessions_active_ts`, `idx_sessions_active_sid`,
-  `idx_token_usage_covering`, and per-derived-table covering indexes). `IndexStore::open_at` takes a
-  fast read-only check path when schema/revisions/pricing overrides are current; ingestion uses
+  `worktree_name`, `repo_remote`, `host`, `is_usage_primary`, `logical_session_key`, and
+  trigger-maintained per-session token/cost/coverage/model rollups (`trg_tu_ai`/`au`/`ad`,
+  `trg_sessions_lsk_ai`/`au`) backed by covering indexes (`idx_sessions_active_primary`,
+  `idx_sessions_active_ts`, `idx_sessions_active_sid`, `idx_token_usage_covering`, and
+  per-derived-table covering indexes with superseded prefix indexes removed). `IndexStore::open_at`
+  takes a fast read-only check path when schema/triggers/revisions/pricing overrides are current;
+  `sync --status --deep` runs `check_rollup_drift()` to verify rollup integrity; ingestion uses
   bounded parallel waves (256 files/wave) and `BEGIN IMMEDIATE` transactions. `IndexStore::merge_from`
   supports read-only multi-machine merging from v9+ and legacy v5–v8 databases.
-- **Hard 800-LOC file-size guardrail (zero allowlist).** Every `.rs` file under `crates/` must stay
-  `<= 800` lines, enforced automatically by `crates/scriber/tests/architecture_guardrails_tests.rs`
-  alongside `clippy.toml` complexity thresholds and `EXPLAIN QUERY PLAN` regression assertions. Split
-  growing modules by responsibility instead of adding exceptions.
+- **Hard architecture & complexity guardrails (zero allowlist).**
+  - Every `.rs` file under `crates/` must stay `<= 800` lines, enforced automatically by
+    `crates/scriber/tests/architecture_guardrails_tests.rs` alongside production-SQL
+    `EXPLAIN QUERY PLAN` assertions (pre- and post-`ANALYZE`) and trigger/rollup invariants.
+  - `[workspace.lints.clippy]` denies `too_many_lines` (`<= 150` lines) and `cognitive_complexity`
+    (`<= 30`) via `clippy.toml` across every library, binary, and test target in the workspace.
 - **Cache writes** keep numeric `cache_creation_tokens` separate from
   `cache_write_coverage`. Normal sync backfills nullable legacy counters from
   matching sources without rewriting messages or provider costs.

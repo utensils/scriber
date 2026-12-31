@@ -11,6 +11,26 @@ use super::helpers::{
 };
 use crate::project::ProjectResolver;
 
+pub(super) const V14_BACKFILL_SQL: &str = "UPDATE sessions
+    SET logical_session_key = provider || char(31)
+        || COALESCE(CASE WHEN provider <> 'codex' THEN parent_session_id END,
+                    session_id, file_path),
+        (total_cost_usd, total_input_tokens, total_output_tokens,
+         total_cache_creation_tokens, total_cache_read_tokens,
+         cw_reported, cw_unreported, cw_unknown, models_summary) = (
+        SELECT COALESCE(SUM(cost_usd), 0.0),
+               COALESCE(SUM(input_tokens), 0),
+               COALESCE(SUM(output_tokens), 0),
+               COALESCE(SUM(cache_creation_tokens), 0),
+               COALESCE(SUM(cache_read_tokens), 0),
+               COALESCE(SUM(cache_write_reported), 0),
+               COALESCE(SUM(cache_write_unreported), 0),
+               COUNT(*) - COUNT(cache_write_reported),
+               GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
+        FROM token_usage
+        WHERE session_id = sessions.id
+    )";
+
 impl IndexStore {
     /// Rewrite stored `<home>/.claudex/...` paths in `sessions.file_path` and
     /// `meta` (`sessions_root:*`) to `<home>/.scriber/...` so users upgrading
@@ -370,27 +390,9 @@ impl IndexStore {
              CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
                  ON thinking_usage(session_rowid, thinking_blocks);
              CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
-                 ON turn_durations(session_rowid, duration_ms);
-             UPDATE sessions
-             SET logical_session_key = provider || char(31)
-                 || COALESCE(CASE WHEN provider <> 'codex' THEN parent_session_id END,
-                             session_id, file_path),
-                 (total_cost_usd, total_input_tokens, total_output_tokens,
-                  total_cache_creation_tokens, total_cache_read_tokens,
-                  cw_reported, cw_unreported, cw_unknown, models_summary) = (
-                 SELECT COALESCE(SUM(cost_usd), 0.0),
-                        COALESCE(SUM(input_tokens), 0),
-                        COALESCE(SUM(output_tokens), 0),
-                        COALESCE(SUM(cache_creation_tokens), 0),
-                        COALESCE(SUM(cache_read_tokens), 0),
-                        COALESCE(SUM(cache_write_reported), 0),
-                        COALESCE(SUM(cache_write_unreported), 0),
-                        COUNT(*) - COUNT(cache_write_reported),
-                        GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
-                 FROM token_usage
-                 WHERE session_id = sessions.id
-             );",
+                 ON turn_durations(session_rowid, duration_ms);",
         )?;
+        self.conn.execute_batch(V14_BACKFILL_SQL)?;
         refresh_usage_primary(&self.conn)?;
         let _ = self.conn.execute_batch("ANALYZE;");
         Ok(())

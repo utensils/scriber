@@ -683,3 +683,38 @@ fn claude_local_models_are_grouped_and_priced_as_local_not_sonnet() {
         assert!(!families.contains(&"Sonnet"), "args: {args:?}");
     }
 }
+
+#[test]
+fn summary_most_recent_indexed_matches_no_index() {
+    let home = TempDir::new().unwrap();
+    let projects = home.path().join(".claude/projects");
+    write_session(
+        &projects,
+        "-tmp-parity",
+        "long-running-dec1-to-dec20",
+        &[
+            r#"{"type":"user","sessionId":"long-running-dec1-to-dec20","timestamp":"2026-12-01T10:00:00Z","cwd":"/tmp/parity","message":{"role":"user","content":"start"}}"#,
+            r#"{"type":"assistant","sessionId":"long-running-dec1-to-dec20","timestamp":"2026-12-20T18:00:00Z","cwd":"/tmp/parity","message":{"role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"end"}],"usage":{"input_tokens":100,"output_tokens":20}}}"#,
+        ],
+    );
+    write_session(
+        &projects,
+        "-tmp-parity",
+        "short-dec10",
+        &[
+            r#"{"type":"user","sessionId":"short-dec10","timestamp":"2026-12-10T10:00:00Z","cwd":"/tmp/parity","message":{"role":"user","content":"mid"}}"#,
+            r#"{"type":"assistant","sessionId":"short-dec10","timestamp":"2026-12-10T10:05:00Z","cwd":"/tmp/parity","message":{"role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":100,"output_tokens":20}}}"#,
+        ],
+    );
+
+    let indexed = json_of(&run(home.path(), &["stats", "--json"]));
+    let no_index = json_of(&run(home.path(), &["stats", "--no-index", "--json"]));
+    assert_eq!(
+        indexed["most_recent"]["session_id"].as_str(),
+        Some("long-running-dec1-to-dec20")
+    );
+    assert_eq!(
+        indexed["most_recent"]["session_id"],
+        no_index["most_recent"]["session_id"]
+    );
+}

@@ -273,34 +273,35 @@ impl IndexStore {
             .map_err(Into::into)
     }
 
+    pub(super) fn sql_summary_most_recent(pred: &str) -> String {
+        format!(
+            r#"SELECT s.project_name, s.session_id,
+                      COALESCE(s.last_timestamp, s.first_timestamp) AS activity_ts,
+                      s.model, s.message_count
+               FROM sessions s
+               WHERE s.superseded_by IS NULL
+                 AND COALESCE(s.last_timestamp, s.first_timestamp) IS NOT NULL{pred}
+               ORDER BY COALESCE(s.last_timestamp, s.first_timestamp) DESC
+               LIMIT 1"#
+        )
+    }
+
     fn query_summary_most_recent(
         &self,
         pred: &str,
         pred_params: &[SqlValue],
     ) -> Option<MostRecentSession> {
+        let sql = Self::sql_summary_most_recent(pred);
         self.conn
-            .query_row(
-                &format!(
-                    r#"SELECT s.project_name, s.session_id,
-                              COALESCE(s.last_timestamp, s.first_timestamp) AS activity_ts,
-                              s.model, s.message_count
-                       FROM sessions s
-                       WHERE s.superseded_by IS NULL
-                         AND COALESCE(s.last_timestamp, s.first_timestamp) IS NOT NULL{pred}
-                       ORDER BY COALESCE(s.last_timestamp, s.first_timestamp) DESC
-                       LIMIT 1"#
-                ),
-                params_from_iter(pred_params.iter().cloned()),
-                |row| {
-                    Ok(MostRecentSession {
-                        project: row.get(0)?,
-                        session_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                        first_timestamp_ms: row.get(2)?,
-                        model: row.get(3)?,
-                        message_count: row.get(4)?,
-                    })
-                },
-            )
+            .query_row(&sql, params_from_iter(pred_params.iter().cloned()), |row| {
+                Ok(MostRecentSession {
+                    project: row.get(0)?,
+                    session_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    first_timestamp_ms: row.get(2)?,
+                    model: row.get(3)?,
+                    message_count: row.get(4)?,
+                })
+            })
             .ok()
     }
 

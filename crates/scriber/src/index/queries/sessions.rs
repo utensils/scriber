@@ -10,6 +10,29 @@ use super::super::types::IndexedSession;
 use crate::filter::ResolvedFilter;
 
 impl IndexStore {
+    pub(super) fn sql_sessions(pred: &str, has_project: bool, has_file: bool) -> String {
+        let proj_clause = if has_project {
+            " AND (s.project_name LIKE ? OR s.file_path LIKE ?)"
+        } else {
+            ""
+        };
+        let file_clause = if has_file {
+            " AND EXISTS (SELECT 1 FROM file_modifications fm WHERE fm.session_rowid = s.id AND fm.file_path LIKE ?)"
+        } else {
+            ""
+        };
+        format!(
+            r#"SELECT s.id, s.host, s.provider, s.project_name, s.session_id, s.file_path,
+                      s.first_timestamp, s.last_timestamp, s.message_count, s.duration_ms,
+                      s.model, s.extras, s.present_on_disk, s.archived_at,
+                      s.total_cost_usd
+               FROM sessions s
+               WHERE s.superseded_by IS NULL{proj_clause}{file_clause}{pred}
+               ORDER BY s.first_timestamp DESC
+               LIMIT ?"#
+        )
+    }
+
     pub fn query_sessions(
         &self,
         project_filter: Option<&str>,
@@ -17,32 +40,17 @@ impl IndexStore {
         filter: &ResolvedFilter,
         limit: usize,
     ) -> Result<Vec<IndexedSession>> {
-        let project = opt_like(project_filter);
-        let file = opt_like(file_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
-            r#"SELECT s.id, s.host, s.provider, s.project_name, s.session_id, s.file_path,
-                      s.first_timestamp, s.last_timestamp, s.message_count, s.duration_ms,
-                      s.model, s.extras, s.present_on_disk, s.archived_at,
-                      s.total_cost_usd
-               FROM sessions s
-               WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?)
-                 AND (? IS NULL OR EXISTS (
-                       SELECT 1
-                       FROM file_modifications fm
-                       WHERE fm.session_rowid = s.id
-                         AND fm.file_path LIKE ?
-                 )){pred}
-               ORDER BY s.first_timestamp DESC
-               LIMIT ?"#
-        );
-        let mut binds: Vec<SqlValue> = vec![
-            project.clone(),
-            project.clone(),
-            project,
-            file.clone(),
-            file,
-        ];
+        let sql = Self::sql_sessions(&pred, project_filter.is_some(), file_filter.is_some());
+        let mut binds: Vec<SqlValue> = Vec::new();
+        if let Some(p) = project_filter {
+            let pat = SqlValue::Text(format!("%{p}%"));
+            binds.push(pat.clone());
+            binds.push(pat);
+        }
+        if let Some(f) = file_filter {
+            binds.push(SqlValue::Text(format!("%{f}%")));
+        }
         binds.extend(pred_params);
         binds.push(SqlValue::Integer(limit as i64));
         let mut stmt = self.conn.prepare(&sql)?;
@@ -124,6 +132,10 @@ impl IndexStore {
             .unwrap_or(false)
     }
 
+    pub(super) const SQL_UNIQUE_SHORT_ID_PREV: &'static str = "SELECT session_id FROM sessions \
+         WHERE superseded_by IS NULL AND session_id IS NOT NULL AND session_id < ?1 \
+         ORDER BY session_id DESC LIMIT 1";
+
     /// Return the shortest unique prefix (`>= 8` chars) of `session_id` among
     /// all active sessions, using two O(log N) B-tree neighbor seeks on
     /// `idx_sessions_active_sid`. Guarantees that time-ordered UUIDv7 IDs
@@ -134,13 +146,7 @@ impl IndexStore {
         };
         let prev: Option<String> = self
             .conn
-            .query_row(
-                "SELECT session_id FROM sessions \
-                 WHERE superseded_by IS NULL AND session_id IS NOT NULL AND session_id < ?1 \
-                 ORDER BY session_id DESC LIMIT 1",
-                [sid],
-                |r| r.get(0),
-            )
+            .query_row(Self::SQL_UNIQUE_SHORT_ID_PREV, [sid], |r| r.get(0))
             .ok();
         let next: Option<String> = self
             .conn

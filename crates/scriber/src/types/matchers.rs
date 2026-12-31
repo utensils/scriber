@@ -116,6 +116,13 @@ pub(super) fn strip_effort_suffix(m: &str) -> Option<&str> {
     None
 }
 
+pub(super) fn is_cloud_qwen_namespace(m: &str) -> bool {
+    m.starts_with("dashscope/")
+        || m.starts_with("alibaba/")
+        || m.starts_with("qwen/")
+        || m.starts_with("openrouter/qwen/")
+}
+
 pub(super) fn has_any(m: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| m.contains(needle))
 }

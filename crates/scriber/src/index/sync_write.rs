@@ -6,7 +6,7 @@ use rusqlite::params;
 
 use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CODEX_TOKEN_USAGE_REVISION, CORRUPT_EPOCH_DURATION_THRESHOLD_MS,
-    CURSOR_TURN_DURATION_REVISION, claude_project_from_stored_path,
+    CURSOR_TURN_DURATION_REVISION, claude_project_from_stored_path, encode_usage_modifiers_json,
     inherit_codex_exec_wrapper_models_tx, join_strings, now_unix_secs, reconcile_codex_copies,
 };
 use super::types::KnownFile;
@@ -139,6 +139,7 @@ fn write_token_usage(
     row_id: i64,
     entry: &ProviderRecord,
 ) -> Result<()> {
+    let first_ts = entry.first_timestamp.map(|dt| dt.timestamp_millis());
     if entry.model_usage.is_empty()
         && (entry.usage.total_tokens() > 0 || entry.cache_write_coverage.reported > 0)
     {
@@ -146,7 +147,9 @@ fn write_token_usage(
         let (cost, cost_source) = match entry.embedded_cost {
             Some(c) => (c, "provider"),
             None => (
-                entry.usage.cost_for_model(entry.model.as_deref()),
+                entry
+                    .usage
+                    .cost_for_model_at(entry.model.as_deref(), first_ts),
                 "computed",
             ),
         };
@@ -204,17 +207,17 @@ fn write_token_usage(
             let (cost, cost_source) = match usage.embedded_cost {
                 Some(c) => (c, "provider"),
                 None => (
-                    usage
-                        .usage
-                        .cost_with_fast_usage(model_opt, &usage.fast_usage),
+                    usage.usage.cost_with_details(
+                        model_opt,
+                        &usage.fast_usage,
+                        usage.cache_creation_1h_tokens,
+                        first_ts,
+                    ),
                     "computed",
                 ),
             };
-            let fast_json = if usage.fast_usage.total_tokens() == 0 {
-                None
-            } else {
-                Some(serde_json::to_string(&usage.fast_usage)?)
-            };
+            let fast_json =
+                encode_usage_modifiers_json(&usage.fast_usage, usage.cache_creation_1h_tokens)?;
             stmt.execute(params![
                 row_id,
                 model_opt,

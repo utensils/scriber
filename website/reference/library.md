@@ -32,7 +32,7 @@ Key types:
 - `Scriber` — owns an index handle and the configured providers.
 - `ScriberConfig` — optional state directory, provider list, and custom `pricing_overrides` (`BTreeMap<String, ModelPricing>`).
 - `QueryFilter` / `Filter` — provider, host, model, date, and on-disk filters.
-- `ProviderKind` / `Provider` — all 21 harnesses (`Claude`, `Codex`, `Copilot`, `CopilotVscode`, `OpenClaw`, `Pi`, `Omp`, `Gemini`, `OpenCode`, `Cline`, `Roo`, `Antigravity`, `Cursor`, `Goose`, `Zed`, `Kilo`, `Droid`, `Kiro`, `Vibe`, `Crush`, `OpenHands`).
+- `ProviderKind` / `Provider` — all 24 harnesses (`Claude`, `Codex`, `Copilot`, `CopilotVscode`, `OpenClaw`, `Pi`, `Omp`, `Gemini`, `OpenCode`, `Cline`, `Roo`, `Antigravity`, `Cursor`, `Goose`, `Zed`, `Kilo`, `Droid`, `Kiro`, `Vibe`, `Crush`, `OpenHands`, `Qwen`, `Continue`, `Aider`).
 
 ## Additional sources
 

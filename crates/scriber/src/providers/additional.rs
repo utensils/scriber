@@ -67,6 +67,11 @@ fn sub_provider(id: &str, dir: PathBuf) -> Option<Provider> {
         "openhands" => Some(Provider::OpenHands(
             super::openhands::OpenHandsProvider::at(dir),
         )),
+        "qwen" => Some(Provider::Qwen(super::qwen::QwenProvider::at(dir))),
+        "continue" => Some(Provider::Continue(
+            super::continue_dev::ContinueProvider::at(dir),
+        )),
+        "aider" => Some(Provider::Aider(super::aider::AiderProvider::at(dir))),
         _ => None,
     }
 }

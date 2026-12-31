@@ -136,18 +136,48 @@ CREATE INDEX IF NOT EXISTS idx_turn_durations_duration
     ON turn_durations(duration_ms, session_rowid);
 "#;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UsageModifiersJson {
+    #[serde(flatten)]
+    fast: crate::types::TokenUsage,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    cache_creation_1h_tokens: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Canonical `fast_usage` JSON parser shared by in-place repricing (`reprice.rs`)
-/// and cross-database merging (`merge_copy.rs`).
-pub(super) fn parse_fast_usage_json(fast_json: Option<&str>) -> Result<crate::types::TokenUsage> {
+/// and cross-database merging (`merge_copy.rs`). Backward-compatible with legacy
+/// `TokenUsage`-only payloads while also decoding optional Claude 1-hour cache
+/// write token counts (`cache_creation_1h_tokens`).
+pub(super) fn parse_usage_modifiers_json(
+    fast_json: Option<&str>,
+) -> Result<(crate::types::TokenUsage, u64)> {
     match fast_json {
         Some(s)
             if !s.is_empty()
                 && s != "{\"input_tokens\":0,\"output_tokens\":0,\"cache_creation_tokens\":0,\"cache_read_tokens\":0}" =>
         {
-            Ok(serde_json::from_str::<crate::types::TokenUsage>(s)?)
+            let parsed = serde_json::from_str::<UsageModifiersJson>(s)?;
+            Ok((parsed.fast, parsed.cache_creation_1h_tokens))
         }
-        _ => Ok(crate::types::TokenUsage::default()),
+        _ => Ok((crate::types::TokenUsage::default(), 0)),
     }
+}
+
+pub(super) fn encode_usage_modifiers_json(
+    fast: &crate::types::TokenUsage,
+    cache_creation_1h_tokens: u64,
+) -> Result<Option<String>> {
+    if fast.total_tokens() == 0 && cache_creation_1h_tokens == 0 {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(&UsageModifiersJson {
+        fast: fast.clone(),
+        cache_creation_1h_tokens,
+    })?))
 }
 
 // Count legacy usage rows only, excluding the empty side of LEFT JOINs.
@@ -172,7 +202,7 @@ pub(super) fn read_coverage(
 /// Review promotional rates after 2026-12-31 (Gemini 3.6–3.8 Flash, GPT-6
 /// Rosalind, GPT-6 / 6.2 Astra for Law, GPT-6.2 / 6.3 Astra Healthcare); any
 /// changed published rate needs another bump.
-pub const PRICING_REVISION: i64 = 14;
+pub const PRICING_REVISION: i64 = 15;
 
 /// Revision for canonical project/worktree normalization. Bump when the
 /// 4-layer resolver rules in `crate::project` improve so retained rows are
@@ -457,21 +487,21 @@ pub(super) fn backfill_cache_writes(
            AND (cache_creation_tokens = ?4 OR cache_creation_tokens = 0)
            AND (input_tokens = ?3 OR (?11 AND cache_creation_tokens = 0 AND input_tokens = ?3 + ?4))",
     )?;
+    let first_ts = entry.first_timestamp.map(|dt| dt.timestamp_millis());
     let mut update = |model: Option<&str>,
                       usage: &TokenUsage,
                       fast: &TokenUsage,
+                      cache_1h: u64,
                       coverage: CacheWriteCoverage|
      -> Result<usize> {
         let coverage = coverage.for_usage(usage);
-        let fast_json = (fast.total_tokens() > 0)
-            .then(|| serde_json::to_string(fast))
-            .transpose()?;
+        let fast_json = encode_usage_modifiers_json(fast, cache_1h)?;
         Ok(stmt.execute(params![
             coverage.reported,
             coverage.unreported,
             usage.input_tokens as i64,
             usage.cache_creation_tokens as i64,
-            usage.cost_with_fast_usage(model, fast),
+            usage.cost_with_details(model, fast, cache_1h, first_ts),
             fast_json,
             id,
             model,
@@ -486,6 +516,7 @@ pub(super) fn backfill_cache_writes(
             entry.model.as_deref(),
             &entry.usage,
             &TokenUsage::default(),
+            0,
             entry.cache_write_coverage,
         )?;
     } else {
@@ -494,6 +525,7 @@ pub(super) fn backfill_cache_writes(
                 (!model.is_empty()).then_some(model.as_str()),
                 &stats.usage,
                 &stats.fast_usage,
+                stats.cache_creation_1h_tokens,
                 stats.cache_write_coverage,
             )?;
         }

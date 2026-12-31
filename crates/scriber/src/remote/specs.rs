@@ -43,7 +43,7 @@ impl RemoteProviderSpec {
     }
 }
 
-/// Authoritative remote root specifications covering all 21 harnesses.
+/// Authoritative remote root specifications covering all 24 harnesses.
 /// Tested to stay 1:1 with `ProviderKind::ALL`.
 pub const REMOTE_PROVIDER_SPECS: &[RemoteProviderSpec] = &[
     RemoteProviderSpec {
@@ -140,8 +140,11 @@ pub const REMOTE_PROVIDER_SPECS: &[RemoteProviderSpec] = &[
     },
     RemoteProviderSpec {
         kind: ProviderKind::Cursor,
-        linux_roots: &[".config/Cursor/User"],
-        macos_roots: &["Library/Application Support/Cursor/User"],
+        linux_roots: &[".config/Cursor/User", ".cursor/projects"],
+        macos_roots: &[
+            "Library/Application Support/Cursor/User",
+            ".cursor/projects",
+        ],
         has_sqlite: true,
     },
     RemoteProviderSpec {
@@ -178,8 +181,18 @@ pub const REMOTE_PROVIDER_SPECS: &[RemoteProviderSpec] = &[
     },
     RemoteProviderSpec {
         kind: ProviderKind::Kiro,
-        linux_roots: &[".kiro/sessions/cli", ".local/share/kiro-cli"],
-        macos_roots: &[".kiro/sessions/cli", "Library/Application Support/kiro-cli"],
+        linux_roots: &[
+            ".kiro/sessions/cli",
+            ".local/share/kiro-cli",
+            ".aws/amazonq",
+            ".local/share/amazon-q",
+        ],
+        macos_roots: &[
+            ".kiro/sessions/cli",
+            "Library/Application Support/kiro-cli",
+            ".aws/amazonq",
+            "Library/Application Support/amazon-q",
+        ],
         has_sqlite: true,
     },
     RemoteProviderSpec {
@@ -204,6 +217,24 @@ pub const REMOTE_PROVIDER_SPECS: &[RemoteProviderSpec] = &[
             ".openhands/conversations",
             ".openhands/agent-canvas/dev_conversations",
         ],
+        has_sqlite: false,
+    },
+    RemoteProviderSpec {
+        kind: ProviderKind::Qwen,
+        linux_roots: &[".qwen/tmp"],
+        macos_roots: &[".qwen/tmp"],
+        has_sqlite: false,
+    },
+    RemoteProviderSpec {
+        kind: ProviderKind::Continue,
+        linux_roots: &[".continue/sessions"],
+        macos_roots: &[".continue/sessions"],
+        has_sqlite: false,
+    },
+    RemoteProviderSpec {
+        kind: ProviderKind::Aider,
+        linux_roots: &[".aider.chat.history.md"],
+        macos_roots: &[".aider.chat.history.md"],
         has_sqlite: false,
     },
 ];

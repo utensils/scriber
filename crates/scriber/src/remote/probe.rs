@@ -189,6 +189,7 @@ done
   emit_file cursor "$base/globalStorage/state.vscdb-wal"
   emit_find cursor "$base/workspaceStorage" '(' -name 'workspace.json' -o -name 'state.vscdb' -o -name 'state.vscdb-wal' ')'
 done
+emit_find cursor '.cursor/projects' '(' -path '*/agent-transcripts/*.jsonl' -o -path '*/agent-transcripts/*.json' ')'
 "#,
         );
     }
@@ -216,10 +217,14 @@ done
     }
     if want(ProviderKind::Kiro) {
         s.push_str("emit_find kiro '.kiro/sessions/cli' -name '*.jsonl'\n");
+        s.push_str("emit_find kiro '.aws/amazonq' -name '*.jsonl'\n");
+        s.push_str("emit_file kiro '.aws/amazonq/data.sqlite3'\n");
         s.push_str("emit_file kiro '.local/share/kiro-cli/data.sqlite3'\n");
         s.push_str("emit_file kiro '.local/share/kiro-cli/data.sqlite3-wal'\n");
+        s.push_str("emit_file kiro '.local/share/amazon-q/data.sqlite3'\n");
         s.push_str("emit_file kiro 'Library/Application Support/kiro-cli/data.sqlite3'\n");
         s.push_str("emit_file kiro 'Library/Application Support/kiro-cli/data.sqlite3-wal'\n");
+        s.push_str("emit_file kiro 'Library/Application Support/amazon-q/data.sqlite3'\n");
     }
     if want(ProviderKind::Vibe) {
         s.push_str("emit_find vibe '.vibe/logs/session' '(' -name 'messages.jsonl' -o -name 'meta.json' ')'\n");
@@ -231,6 +236,15 @@ done
     if want(ProviderKind::OpenHands) {
         s.push_str("emit_find openhands '.openhands/conversations' '(' -name 'base_state.json' -o -path '*/events/*.json' ')'\n");
         s.push_str("emit_find openhands '.openhands/agent-canvas/dev_conversations' '(' -name 'base_state.json' -o -path '*/events/*.json' ')'\n");
+    }
+    if want(ProviderKind::Qwen) {
+        s.push_str("emit_find qwen '.qwen/tmp' '(' -name 'logs.json' -o -name 'session-*.json' -o -name 'session-*.jsonl' -o -path '*/checkpoints/*.json' -o -name '.project_root' ')'\n");
+    }
+    if want(ProviderKind::Continue) {
+        s.push_str("emit_find continue '.continue/sessions' -name '*.json'\n");
+    }
+    if want(ProviderKind::Aider) {
+        s.push_str("emit_file aider '.aider.chat.history.md'\n");
     }
 
     // Extra user-configured directories relative to remote `$HOME`.
@@ -249,7 +263,7 @@ done
             let clean = validate_remote_rel_path(dir)?;
             let escaped = sh_single_quote(&clean);
             s.push_str(&format!(
-                "emit_find {prov_id} {escaped} '(' -name '*.jsonl' -o -name '*.jsonl.zst' -o -name '*.json' -o -name '*.db' -o -name '*.db-wal' ')'\n"
+                "emit_find {prov_id} {escaped} '(' -name '*.jsonl' -o -name '*.jsonl.zst' -o -name '*.json' -o -name '*.db' -o -name '*.db-wal' -o -name '.aider.chat.history.md' ')'\n"
             ));
         }
     }

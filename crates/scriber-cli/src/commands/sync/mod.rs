@@ -289,7 +289,7 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
 
     validate_sync_options(&opts, read_only_inspect)?;
 
-    // For `--deep` inspection, enumerate all 21 configured providers (including
+    // For `--deep` inspection, enumerate all 24 configured providers (including
     // harnesses whose default directory doesn't exist yet) so `--deep` always
     // shows every checked path instead of returning an empty table.
     let all_providers = if opts.deep && read_only_inspect {

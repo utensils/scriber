@@ -265,20 +265,24 @@ impl IndexStore {
     }
 
     fn maybe_analyze_after_bulk_sync(&self, indexed_count: usize) {
-        if indexed_count < 50 {
+        if indexed_count == 0 {
             return;
         }
-        let has_stats: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if !has_stats {
-            let _ = self.conn.execute_batch("ANALYZE;");
+        if indexed_count >= 50 {
+            let has_stats: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !has_stats {
+                let _ = self.conn.execute_batch("ANALYZE;");
+                return;
+            }
         }
+        let _ = self.conn.execute_batch("PRAGMA optimize;");
     }
 }
 

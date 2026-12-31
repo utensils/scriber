@@ -5,7 +5,7 @@ use super::*;
 use crate::filter::ProviderKind;
 
 #[test]
-fn all_21_providers_have_remote_specs() {
+fn all_24_providers_have_remote_specs() {
     let spec_ids = all_remote_provider_ids();
     assert_eq!(spec_ids.len(), ProviderKind::ALL.len());
     for kind in ProviderKind::ALL {

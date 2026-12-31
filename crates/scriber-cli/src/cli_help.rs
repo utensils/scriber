@@ -217,7 +217,7 @@ pub fn error_help_for(bin: &str) -> String {
 }
 
 /// Build a concise, targeted parse-error hint based on which flag failed
-/// instead of dumping all 21 providers and 10 examples on every typo.
+/// instead of dumping all 24 providers and 10 examples on every typo.
 pub fn error_help_for_message(bin: &str, err_msg: &str) -> String {
     let mut out = String::new();
     let lower = err_msg.to_ascii_lowercase();

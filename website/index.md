@@ -5,10 +5,11 @@ hero:
   name: scriber
   text: Precision telemetry for your AI coding sessions
   tagline:
-    One fast Rust CLI & MCP server indexing local transcripts across 21 coding-agent
-    harnesses — Claude Code, Codex, Antigravity, Cursor, Copilot, Goose, Zed, Pi, OMP,
-    Gemini CLI, OpenCode, Cline, Roo, Kilo, Droid, Kiro, Vibe, Crush, OpenHands, and
-    OpenClaw — with git worktree rollups and zstd-compressed FTS5 search.
+    One fast Rust CLI & MCP server indexing local transcripts across 24 coding-agent
+    harnesses — Claude Code, Codex, Antigravity, Cursor (IDE & CLI), Copilot, Goose,
+    Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo, Kilo, Droid, Kiro / Amazon Q, Vibe,
+    Crush, OpenHands, OpenClaw, Qwen Code, Continue, and Aider — with git worktree
+    rollups and zstd-compressed FTS5 search.
   image:
     src: /logo.svg
     alt: scriber logo
@@ -27,11 +28,12 @@ hero:
       link: https://github.com/utensils/scriber
 
 features:
-  - title: 21 harnesses, one index
+  - title: 24 harnesses, one index
     details:
-      Claude Code, Codex, Antigravity, Cursor, Copilot (CLI & VS Code), Goose,
-      Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo, Kilo, Droid, Kiro, Vibe,
-      Crush, OpenHands, and OpenClaw are all first-class. Narrow anytime with --provider.
+      Claude Code, Codex, Antigravity, Cursor (IDE & CLI), Copilot (CLI & VS Code),
+      Goose, Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo, Kilo, Droid,
+      Kiro / Amazon Q, Vibe, Crush, OpenHands, OpenClaw, Qwen Code, Continue, and Aider
+      are all first-class. Narrow anytime with --provider.
   - title: Git-first worktree rollups
     details:
       Linked git worktrees, subdirectories, and deleted ephemeral worktrees
@@ -51,7 +53,8 @@ features:
       Merge multi-machine databases read-only with scriber sync --merge <other-index.db>.
   - title: Honest & customizable pricing
     details:
-      Up-to-date Claude, OpenAI, Gemini, Grok, DeepSeek, and Mistral rate cards
+      Up-to-date Claude (with 1h cache writes), OpenAI, Gemini (with Helium & effective-date
+      promo schedules), Grok, DeepSeek, Kimi, GLM, MiniMax, and Mistral rate cards
       plus custom pricing_overrides in config.json and budget alert hooks in scriber watch.
   - title: Cross-harness canonical telemetry
     details:
@@ -65,7 +68,7 @@ features:
 
 <div class="scriber-metrics">
   <div class="scriber-metric">
-    <div class="scriber-metric-value">21</div>
+    <div class="scriber-metric-value">24</div>
     <div class="scriber-metric-label">Coding-agent harnesses</div>
   </div>
   <div class="scriber-metric">
@@ -110,7 +113,7 @@ features:
 <span class="prompt">$</span> scriber cost --by provider --since 30d<br>
 <span class="prompt">$</span> scriber cost --budget 250<br>
 <br>
-<span class="comment"># Full-text search across all 21 harnesses (including deleted/retained transcripts)</span><br>
+<span class="comment"># Full-text search across all 24 harnesses (including deleted/retained transcripts)</span><br>
 <span class="prompt">$</span> scriber search "migration" --context 1<br>
 <br>
 <span class="comment"># Merge another workstation's index or expose native MCP tools</span><br>

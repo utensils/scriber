@@ -30,9 +30,10 @@ impl KiroProvider {
             return Ok(Self::at(expand_home(v.trim())?));
         }
         let home = dirs::home_dir().context("could not find home directory")?;
-        let mut roots = vec![home.join(".kiro/sessions/cli")];
+        let mut roots = vec![home.join(".kiro/sessions/cli"), home.join(".aws/amazonq")];
         if cfg!(target_os = "macos") {
             roots.push(home.join("Library/Application Support/kiro-cli"));
+            roots.push(home.join("Library/Application Support/amazon-q"));
         } else {
             let data = std::env::var("XDG_DATA_HOME")
                 .ok()
@@ -41,6 +42,7 @@ impl KiroProvider {
                 .transpose()?
                 .unwrap_or_else(|| home.join(".local/share"));
             roots.push(data.join("kiro-cli"));
+            roots.push(data.join("amazon-q"));
         }
         Ok(Self {
             roots,

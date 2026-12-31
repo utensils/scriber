@@ -34,6 +34,9 @@ pub enum ProviderKind {
     Crush,
     #[serde(rename = "openhands")]
     OpenHands,
+    Qwen,
+    Continue,
+    Aider,
 }
 
 impl ProviderKind {
@@ -59,6 +62,9 @@ impl ProviderKind {
         Self::Vibe,
         Self::Crush,
         Self::OpenHands,
+        Self::Qwen,
+        Self::Continue,
+        Self::Aider,
     ];
     pub fn id(self) -> &'static str {
         match self {
@@ -83,6 +89,9 @@ impl ProviderKind {
             ProviderKind::Vibe => "vibe",
             ProviderKind::Crush => "crush",
             ProviderKind::OpenHands => "openhands",
+            ProviderKind::Qwen => "qwen",
+            ProviderKind::Continue => "continue",
+            ProviderKind::Aider => "aider",
         }
     }
 }

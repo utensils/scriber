@@ -6,10 +6,11 @@ use anyhow::Result;
 use super::specs::{REMOTE_PROVIDER_SPECS, RemoteOs, validate_remote_rel_path};
 use crate::filter::ProviderKind;
 use crate::providers::{
-    AntigravityProvider, ClaudeProvider, ClineProvider, CodexProvider, CopilotProvider,
-    CopilotVscodeProvider, CrushProvider, CursorProvider, DroidProvider, GeminiProvider,
-    GooseProvider, KiloProvider, KiroProvider, OmpProvider, OpenClawProvider, OpenCodeProvider,
-    OpenHandsProvider, PiProvider, Provider, RooProvider, VibeProvider, ZedProvider,
+    AiderProvider, AntigravityProvider, ClaudeProvider, ClineProvider, CodexProvider,
+    ContinueProvider, CopilotProvider, CopilotVscodeProvider, CrushProvider, CursorProvider,
+    DroidProvider, GeminiProvider, GooseProvider, KiloProvider, KiroProvider, OmpProvider,
+    OpenClawProvider, OpenCodeProvider, OpenHandsProvider, PiProvider, Provider, QwenProvider,
+    RooProvider, VibeProvider, ZedProvider,
 };
 use crate::store::SessionStore;
 
@@ -120,6 +121,21 @@ pub fn build_mirror_providers(
         ".openhands/conversations",
         ".openhands/agent-canvas/dev_conversations",
         |r| Provider::OpenHands(OpenHandsProvider::at(r)),
+    );
+    b.push_single(ProviderKind::Qwen, "qwen", ".qwen/tmp", |r| {
+        Provider::Qwen(QwenProvider::at(r))
+    });
+    b.push_single(
+        ProviderKind::Continue,
+        "continue",
+        ".continue/sessions",
+        |r| Provider::Continue(ContinueProvider::at(r)),
+    );
+    b.push_single(
+        ProviderKind::Aider,
+        "aider",
+        ".aider.chat.history.md",
+        |r| Provider::Aider(AiderProvider::at(r)),
     );
 
     Ok(b.out)

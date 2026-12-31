@@ -12,6 +12,66 @@ use super::helpers::{
 use super::migrate::v14_backfill_sql;
 use super::{IndexLockGuard, IndexStore};
 
+const EXPECTED_TRIGGERS: &[&str] = &[
+    "trg_messages_ad",
+    "trg_tu_ai",
+    "trg_tu_au",
+    "trg_tu_ad",
+    "trg_sessions_lsk_ai",
+    "trg_sessions_lsk_au",
+];
+
+fn count_expected_triggers(conn: &Connection) -> i64 {
+    let placeholders = vec!["?"; EXPECTED_TRIGGERS.len()].join(", ");
+    let sql = format!(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ({placeholders})"
+    );
+    conn.query_row(
+        &sql,
+        rusqlite::params_from_iter(EXPECTED_TRIGGERS.iter().copied()),
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+/// Single source of truth for whether a SQLite index is fully up-to-date
+/// (schema version, columns, covering indexes, triggers, pricing, and one-off
+/// revisions). Shared by `IndexStore::schema_is_current` and `needs_upgrade_at`.
+fn is_schema_current_on(conn: &Connection) -> bool {
+    let get = |k: &str| -> Option<String> {
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", params![k], |r| {
+            r.get(0)
+        })
+        .ok()
+    };
+    let get_i64 = |k: &str| get(k).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let has_logical_key = conn
+        .prepare("PRAGMA table_info(sessions)")
+        .and_then(|mut s| {
+            let found = s
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .any(|name| name == "logical_session_key");
+            Ok(found)
+        })
+        .unwrap_or(false);
+
+    get_i64("schema_version") == SCHEMA_VERSION
+        && has_logical_key
+        && all_v14_covering_indexes_present(conn)
+        && count_expected_triggers(conn) == EXPECTED_TRIGGERS.len() as i64
+        && get_i64("trigger_revision") >= TRIGGER_REVISION
+        && get_i64("pricing_revision") >= PRICING_REVISION
+        && get("pricing_overrides_fp").unwrap_or_default()
+            == crate::types::active_pricing_overrides_fingerprint()
+        && get("codex_identity_revision").as_deref() == Some("1")
+        && get_i64("codex_fork_model_revision") >= CODEX_FORK_MODEL_REVISION
+        && get_i64("project_normalization_revision") >= PROJECT_NORMALIZATION_REVISION
+        && get("claudex_path_migration").as_deref() == Some("1")
+        && get_i64("claudex_twin_dedup_revision") >= CLAUDEX_TWIN_DEDUP_REVISION
+        && get_i64("cursor_corrupt_turn_cleanup_revision") >= CURSOR_CORRUPT_TURN_CLEANUP_REVISION
+}
+
 impl IndexStore {
     pub(super) fn is_wal_mode(&self) -> bool {
         self.conn
@@ -21,68 +81,7 @@ impl IndexStore {
     }
 
     pub(super) fn schema_is_current(&self) -> bool {
-        let stored_version: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-            .and_then(|s| s.parse().ok());
-
-        let triggers_present: bool = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'trigger'
-                   AND name IN ('trg_messages_ad', 'trg_tu_ai', 'trg_tu_au', 'trg_tu_ad',
-                                'trg_sessions_lsk_ai', 'trg_sessions_lsk_au')",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            == 6;
-        let trigger_rev_ok = self
-            .meta_get("trigger_revision")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
-            >= TRIGGER_REVISION;
-        let has_logical_key = self
-            .column_exists("sessions", "logical_session_key")
-            .unwrap_or(false);
-        let indexes_present = all_v14_covering_indexes_present(&self.conn);
-
-        stored_version == Some(SCHEMA_VERSION)
-            && triggers_present
-            && trigger_rev_ok
-            && has_logical_key
-            && indexes_present
-            && self
-                .meta_get("pricing_revision")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-                >= PRICING_REVISION
-            && self.meta_get("pricing_overrides_fp").unwrap_or_default()
-                == crate::types::active_pricing_overrides_fingerprint()
-            && self.meta_get("codex_identity_revision").as_deref() == Some("1")
-            && !self.codex_fork_model_revision_is_stale()
-            && self
-                .meta_get("project_normalization_revision")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-                >= PROJECT_NORMALIZATION_REVISION
-            && self.meta_get("claudex_path_migration").as_deref() == Some("1")
-            && self
-                .meta_get("claudex_twin_dedup_revision")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-                >= CLAUDEX_TWIN_DEDUP_REVISION
-            && self
-                .meta_get("cursor_corrupt_turn_cleanup_revision")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-                >= CURSOR_CORRUPT_TURN_CLEANUP_REVISION
+        is_schema_current_on(&self.conn)
     }
 
     pub(super) fn ensure_wal_and_schema(&self, held_lock: Option<IndexLockGuard>) -> Result<()> {
@@ -178,20 +177,11 @@ impl IndexStore {
             .meta_get("trigger_revision")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
-        let trigger_count: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'trigger'
-                   AND name IN ('trg_messages_ad', 'trg_tu_ai', 'trg_tu_au', 'trg_tu_ad',
-                                'trg_sessions_lsk_ai', 'trg_sessions_lsk_au')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let trigger_count = count_expected_triggers(&self.conn);
         let triggers_need_backfill = has_existing_sessions_table
             && !backfilled_v14
-            && (stored_trigger_rev < TRIGGER_REVISION || trigger_count < 6);
+            && (stored_trigger_rev < TRIGGER_REVISION
+                || trigger_count < EXPECTED_TRIGGERS.len() as i64);
         self.install_rollup_triggers(triggers_need_backfill)?;
 
         if stored_version != Some(SCHEMA_VERSION) {
@@ -266,63 +256,7 @@ impl IndexStore {
         ) else {
             return false;
         };
-        let get = |k: &str| -> Option<String> {
-            conn.query_row("SELECT value FROM meta WHERE key = ?1", params![k], |r| {
-                r.get(0)
-            })
-            .ok()
-        };
-        let schema_ok = get("schema_version").and_then(|s| s.parse::<i64>().ok())
-            == Some(SCHEMA_VERSION)
-            && all_v14_covering_indexes_present(&conn);
-        let triggers_ok = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'trigger'
-                   AND name IN ('trg_messages_ad', 'trg_tu_ai', 'trg_tu_au', 'trg_tu_ad',
-                                'trg_sessions_lsk_ai', 'trg_sessions_lsk_au')",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            == 6
-            && get("trigger_revision")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-                >= TRIGGER_REVISION;
-        let pricing_ok = get("pricing_revision")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
-            >= PRICING_REVISION
-            && get("pricing_overrides_fp").unwrap_or_default()
-                == crate::types::active_pricing_overrides_fingerprint();
-        let codex_id_ok = get("codex_identity_revision").as_deref() == Some("1");
-        let codex_fork_ok = get("codex_fork_model_revision")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
-            >= CODEX_FORK_MODEL_REVISION;
-        let norm_ok = get("project_normalization_revision")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
-            >= PROJECT_NORMALIZATION_REVISION;
-        let path_ok = get("claudex_path_migration").as_deref() == Some("1");
-        let twin_ok = get("claudex_twin_dedup_revision")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
-            >= CLAUDEX_TWIN_DEDUP_REVISION;
-        let cursor_turn_ok = get("cursor_corrupt_turn_cleanup_revision")
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0)
-            >= CURSOR_CORRUPT_TURN_CLEANUP_REVISION;
-        !(schema_ok
-            && triggers_ok
-            && pricing_ok
-            && codex_id_ok
-            && codex_fork_ok
-            && norm_ok
-            && path_ok
-            && twin_ok
-            && cursor_turn_ok)
+        !is_schema_current_on(&conn)
     }
 
     pub(super) fn install_rollup_triggers(&self, backfill_existing: bool) -> Result<()> {

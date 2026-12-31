@@ -84,6 +84,23 @@ pub fn detect_os_hostname() -> String {
         .clone()
 }
 
+/// Read only the optional `local_host` field from `remotes.json` without
+/// depending on `crate::remote` (keeps `index` → crate root → `remote` acyclic).
+fn configured_local_host_from_remotes_file() -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct LocalHostOnly {
+        local_host: Option<String>,
+    }
+    let path = std::env::var_os("SCRIBER_REMOTES_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| scriber_dir().ok().map(|d| d.join("remotes.json")))?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed: LocalHostOnly = serde_json::from_str(&text).ok()?;
+    let raw = parsed.local_host?;
+    normalize_host_name(&raw).ok()
+}
+
 /// Resolve the display label for the local machine.
 ///
 /// Priority: `SCRIBER_HOST` env var -> `remotes.json` `local_host` -> OS hostname.
@@ -96,9 +113,7 @@ pub fn local_host_name() -> String {
     {
         return norm;
     }
-    if let Ok(cfg) = remote::remotes_config()
-        && let Some(host) = cfg.local_host
-    {
+    if let Some(host) = configured_local_host_from_remotes_file() {
         return host;
     }
     detect_os_hostname()

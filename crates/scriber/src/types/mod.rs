@@ -223,7 +223,14 @@ impl TokenUsage {
     /// Usage may be aggregated across requests. Request-level context bands,
     /// service tiers, cache TTLs, and regional surcharges are not inferred.
     pub fn cost_for_model(&self, model: Option<&str>) -> f64 {
-        let p = ModelPricing::for_model(model);
+        self.cost_for_model_at(model, None)
+    }
+
+    /// Date-aware variant of [`Self::cost_for_model`] that respects scheduled
+    /// promotional-to-standard rate transitions (e.g. Gemini 3.6–3.8 Flash
+    /// moving from $0.75/$3.75 to $1.50/$7.50 on 2027-01-01T00:00:00Z).
+    pub fn cost_for_model_at(&self, model: Option<&str>, timestamp_ms: Option<i64>) -> f64 {
+        let p = ModelPricing::for_model_at(model, timestamp_ms);
         (self.input_tokens as f64 * p.input_per_mtok
             + self.cache_creation_tokens as f64 * p.cache_write_per_mtok
             + self.output_tokens as f64 * p.output_per_mtok
@@ -234,24 +241,52 @@ impl TokenUsage {
     /// Apply verified Claude fast rates only to the explicitly tagged subset.
     /// Unknown/unsupported fast models keep their standard estimate.
     pub fn cost_with_fast_usage(&self, model: Option<&str>, fast: &TokenUsage) -> f64 {
-        let standard = self.cost_for_model(model);
-        if fast.total_tokens() == 0 || standard == 0.0 {
-            return standard;
+        self.cost_with_details(model, fast, 0, None)
+    }
+
+    /// Full cost estimate combining effective-date rates, Claude fast-mode
+    /// token subsets, and Claude 1-hour ephemeral cache-write tokens
+    /// (`ephemeral_1h_input_tokens`, billed at 2.0× input instead of 1.25× 5m
+    /// cache write — a +0.75× input surcharge on the 1h subset).
+    pub fn cost_with_details(
+        &self,
+        model: Option<&str>,
+        fast: &TokenUsage,
+        cache_creation_1h_tokens: u64,
+        timestamp_ms: Option<i64>,
+    ) -> f64 {
+        let standard = self.cost_for_model_at(model, timestamp_ms);
+        if standard == 0.0 {
+            return 0.0;
         }
-        let Some(model) = model else {
-            return standard;
-        };
-        let lower = model.trim().to_ascii_lowercase();
-        if lower.contains("fast")
-            || lower.ends_with(":free")
-            || !(is_claude_fable_5_2(&lower)
-                || is_claude_opus_5_5_or_5_6(&lower)
-                || has_any(&lower, &["opus-5", "opus-4-8", "opus-4.8"]))
-        {
-            return standard;
+        let mut total = standard;
+        if let Some(model_str) = model {
+            let lower = model_str.trim().to_ascii_lowercase();
+            // Add Claude 1h cache-write surcharge (+0.75x input over the 1.25x 5m base).
+            if cache_creation_1h_tokens > 0
+                && !lower.ends_with(":free")
+                && has_any(
+                    &lower,
+                    &["claude", "opus", "sonnet", "haiku", "fable", "mythos"],
+                )
+            {
+                let p = ModelPricing::for_model_at(Some(model_str), timestamp_ms);
+                let billed_1h = cache_creation_1h_tokens.min(self.cache_creation_tokens);
+                total += (billed_1h as f64 * (p.input_per_mtok * 0.75)) / 1_000_000.0;
+            }
+            // Add Claude fast-mode differential on explicitly tagged fast tokens.
+            if fast.total_tokens() > 0
+                && !lower.contains("fast")
+                && !lower.ends_with(":free")
+                && (is_claude_fable_5_2(&lower)
+                    || is_claude_opus_5_5_or_5_6(&lower)
+                    || has_any(&lower, &["opus-5", "opus-4-8", "opus-4.8"]))
+            {
+                total += fast.cost_for_model_at(Some(&format!("{model_str}-fast")), timestamp_ms)
+                    - fast.cost_for_model_at(Some(model_str), timestamp_ms);
+            }
         }
-        standard + fast.cost_for_model(Some(&format!("{model}-fast")))
-            - fast.cost_for_model(Some(model))
+        total
     }
 
     pub fn total_tokens(&self) -> u64 {

@@ -1,34 +1,37 @@
 # Providers & filtering
 
-scriber indexes **21 coding agents** into one database and reports across all of
+scriber indexes **24 coding agents** into one database and reports across all of
 them. Every reporting command spans every provider by default; a shared set of
 filter flags narrows the view.
 
 ## The providers
 
-| Provider                                    | Source                                                            | Notes                                                                                                         |
-| ------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| **Claude Code** (`claude`)                  | `~/.claude/projects/**.jsonl`                                     | Worktrees roll up to the canonical repo; subagent transcripts roll up to their parent session.                |
-| **OpenAI Codex** (`codex`)                  | `~/.codex/sessions/**` and `archived_sessions/**`                 | Extracts `cwd`, git remote, `token_count`, tools, and PR links.                                               |
-| **Antigravity** (`antigravity`)             | `~/.gemini/antigravity-cli` & `~/.gemini/antigravity`             | Reads `conversation_summaries.db` + `brain/*/transcript.jsonl`, effort/tier model suffixes priced accurately. |
-| **Cursor** (`cursor`)                       | Cursor `User/globalStorage/state.vscdb`                           | Read-only `cursorDiskKV` B-tree range scans + `workspaceStorage` repo mapping.                                |
-| **GitHub Copilot CLI** (`copilot`)          | `${SCRIBER_COPILOT_DIR:-~/.copilot}/session-state/*/events.jsonl` | API-equivalent USD estimate; premium request count in `extras`.                                               |
-| **VS Code Copilot Chat** (`copilot-vscode`) | VS Code `User/workspaceStorage/*/chatSessions/**`                 | Chat messages, tools, models, and timing (`$0`, no token counts stored).                                      |
-| **Goose** (`goose`)                         | `~/.local/share/goose/sessions/` (`sessions.db` + `*.jsonl`)      | Both SQLite and legacy JSONL sessions.                                                                        |
-| **Zed** (`zed`)                             | Zed `threads/threads.db`                                          | Read-only SQLite with bounded zstd decompression.                                                             |
-| **Pi** (`pi`)                               | `~/.pi/agent/sessions/**`                                         | Trusts provider-reported per-message cost (`$0` for local models).                                            |
-| **OMP** (`omp`)                             | `~/.omp/agent/sessions/**`                                        | Recursive sessions/subagents and `model_usage` records.                                                       |
-| **Gemini CLI** (`gemini`)                   | `~/.gemini/tmp/**/chats/session-*`                                | JSON sessions and JSONL updates with tools and token usage.                                                   |
-| **OpenCode** (`opencode`)                   | `~/.local/share/opencode/opencode.db` or `storage/`               | Read-only SQLite (WAL-aware) and legacy JSON storage.                                                         |
-| **Cline** (`cline`)                         | `~/.cline/data/sessions/` & editor tasks                          | SDK artifacts and VS Code/Cursor/Windsurf/Antigravity extension tasks.                                        |
-| **Roo Code** (`roo`)                        | Editor `globalStorage/rooveterinaryinc.roo-cline/tasks/`          | API history, UI usage/costs, and model metadata.                                                              |
-| **Kilo Code** (`kilo`)                      | Editor `kilocode.kilo-code/tasks/` & `kilo.db`                    | Both extension tasks and standalone Kilo CLI SQLite.                                                          |
-| **Factory Droid** (`droid`)                 | `~/.factory/sessions/**/*.jsonl`                                  | Transcripts plus `<stem>.settings.json` usage fallback.                                                       |
-| **Kiro** (`kiro`)                           | `~/.kiro/sessions/cli/**/*.jsonl` & `data.sqlite3`                | JSONL and multi-conversation `conversations_v2` SQLite.                                                       |
-| **Mistral Vibe** (`vibe`)                   | `$VIBE_HOME/logs/session/*/`                                      | `messages.jsonl` + `meta.json` tokens & embedded cost.                                                        |
-| **Crush** (`crush`)                         | `~/.local/share/crush/crush.db` or `.crush/crush.db`              | Read-only SQLite with project path inference from `.crush/`.                                                  |
-| **OpenHands** (`openhands`)                 | `~/.openhands/conversations/`                                     | `base_state.json` metrics + `events/*.json` transcripts.                                                      |
-| **OpenClaw** (`openclaw`)                   | `${OPENCLAW_STATE_DIR:-~/.openclaw}/agents/*/sessions/**`         | Classic transcripts + trajectory sidecars.                                                                    |
+| Provider                                    | Source                                                             | Notes                                                                                                                                  |
+| ------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| **Claude Code** (`claude`)                  | `~/.claude/projects/**.jsonl`                                      | Worktrees roll up to the canonical repo; subagent transcripts roll up to their parent session; 1h cache writes and tool edits tracked. |
+| **OpenAI Codex** (`codex`)                  | `~/.codex/sessions/**` and `archived_sessions/**`                  | Extracts `cwd`, git remote, `token_count`, tools, `apply_patch` file edits, and PR links.                                              |
+| **Antigravity** (`antigravity`)             | `~/.gemini/antigravity-cli` & `~/.gemini/antigravity`              | Reads `conversation_summaries.db` + `brain/*/transcript.jsonl`, effort/tier model suffixes priced accurately.                          |
+| **Cursor** (`cursor`)                       | Cursor `state.vscdb` & `~/.cursor/projects/*/agent-transcripts/`   | Read-only `cursorDiskKV` B-tree range scans, `workspaceStorage` repo mapping, and Cursor CLI transcripts.                              |
+| **GitHub Copilot CLI** (`copilot`)          | `${SCRIBER_COPILOT_DIR:-~/.copilot}/session-state/*/events.jsonl`  | API-equivalent USD estimate; premium request count in `extras`.                                                                        |
+| **VS Code Copilot Chat** (`copilot-vscode`) | VS Code `User/workspaceStorage/*/chatSessions/**`                  | Chat messages, tools, models, and timing (`$0`, no token counts stored).                                                               |
+| **Goose** (`goose`)                         | `~/.local/share/goose/sessions/` (`sessions.db` + `*.jsonl`)       | Both SQLite and legacy JSONL sessions.                                                                                                 |
+| **Zed** (`zed`)                             | Zed `threads/threads.db`                                           | Read-only SQLite with bounded zstd decompression.                                                                                      |
+| **Pi** (`pi`)                               | `~/.pi/agent/sessions/**`                                          | Trusts provider-reported per-message cost (`$0` for local models); extracts `write`/`edit` file edits.                                 |
+| **OMP** (`omp`)                             | `~/.omp/agent/sessions/**`                                         | Recursive sessions/subagents, `model_usage` records, and `write`/`edit` file edits.                                                    |
+| **Gemini CLI** (`gemini`)                   | `~/.gemini/tmp/**/chats/session-*`                                 | JSON sessions and JSONL updates with tools and token usage.                                                                            |
+| **OpenCode** (`opencode`)                   | `~/.local/share/opencode/opencode.db` or `storage/`                | Read-only SQLite (WAL-aware) and legacy JSON storage.                                                                                  |
+| **Cline** (`cline`)                         | `~/.cline/data/sessions/` & editor tasks                           | SDK artifacts and VS Code/Cursor/Windsurf/Antigravity extension tasks.                                                                 |
+| **Roo Code** (`roo`)                        | Editor `globalStorage/rooveterinaryinc.roo-cline/tasks/`           | API history, UI usage/costs, and model metadata.                                                                                       |
+| **Kilo Code** (`kilo`)                      | Editor `kilocode.kilo-code/tasks/` & `kilo.db`                     | Both extension tasks and standalone Kilo CLI SQLite.                                                                                   |
+| **Factory Droid** (`droid`)                 | `~/.factory/sessions/**/*.jsonl`                                   | Transcripts plus `<stem>.settings.json` usage fallback.                                                                                |
+| **Kiro / Amazon Q** (`kiro`)                | `~/.kiro/sessions/cli/**`, `data.sqlite3`, `~/.aws/amazonq`        | JSONL and `conversations_v2` SQLite across Kiro CLI and legacy Amazon Q Developer CLI roots.                                           |
+| **Mistral Vibe** (`vibe`)                   | `$VIBE_HOME/logs/session/*/`                                       | `messages.jsonl` + `meta.json` tokens & embedded cost.                                                                                 |
+| **Crush** (`crush`)                         | `~/.local/share/crush/crush.db` or `.crush/crush.db`               | Read-only SQLite with project path inference from `.crush/`.                                                                           |
+| **OpenHands** (`openhands`)                 | `~/.openhands/conversations/`                                      | `base_state.json` metrics + `events/*.json` transcripts.                                                                               |
+| **OpenClaw** (`openclaw`)                   | `${OPENCLAW_STATE_DIR:-~/.openclaw}/agents/*/sessions/**`          | Classic transcripts + trajectory sidecars.                                                                                             |
+| **Qwen Code** (`qwen`)                      | `~/.qwen/tmp/<hash>/{logs.json,chats/session-*.json*,checkpoints}` | Alibaba Qwen Code CLI sessions, checkpoints, tool calls, and token usage.                                                              |
+| **Continue** (`continue`)                   | `~/.continue/sessions/*.json`                                      | Continue IDE & CLI saved session transcripts (`workspaceDirectory`, models, messages).                                                 |
+| **Aider** (`aider`)                         | `~/.aider.chat.history.md` (plus explicit `--session-dir aider=`)  | Markdown chat history sessions; point `--session-dir aider=/path/to/repos` to scan repo-local histories.                               |
 
 A provider is indexed only if its data directory exists, so you never need to
 opt in — install Codex, Copilot, Pi, or OpenClaw and scriber picks them up on the next sync.
@@ -97,15 +100,15 @@ just what's live on disk right now.
 Every reporting command (`sessions`, `cost`, `search`, `tools`, `models`,
 `turns`, `prs`, `files`) accepts the same cross-cutting filters:
 
-| Flag                                                                                                   | Effect                                                                          |
-| ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| `--provider <claude\|codex\|copilot\|copilot-vscode\|pi\|omp\|gemini\|opencode\|cline\|roo\|openclaw>` | Restrict to one or more providers. Repeatable or comma-separated. Default: all. |
-| `--project <substr>`                                                                                   | Filter by project path substring.                                               |
-| `--model <substr>`                                                                                     | Filter by model (e.g. `opus`, `gpt-5`).                                         |
-| `--since <when>`                                                                                       | Only sessions at/after this time.                                               |
-| `--until <when>`                                                                                       | Only sessions at/before this time.                                              |
-| `--on-disk-only`                                                                                       | Exclude retained sessions whose file was archived or deleted.                   |
-| `--json`                                                                                               | Machine-readable output; always includes a `provider` key per row.              |
+| Flag                                                                                                                                                                                                      | Effect                                                                          |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `--provider <claude\|codex\|antigravity\|cursor\|copilot\|copilot-vscode\|goose\|zed\|pi\|omp\|gemini\|opencode\|cline\|roo\|kilo\|droid\|kiro\|vibe\|crush\|openhands\|openclaw\|qwen\|continue\|aider>` | Restrict to one or more providers. Repeatable or comma-separated. Default: all. |
+| `--project <substr>`                                                                                                                                                                                      | Filter by project path substring.                                               |
+| `--model <substr>`                                                                                                                                                                                        | Filter by model (e.g. `opus`, `gpt-5`).                                         |
+| `--since <when>`                                                                                                                                                                                          | Only sessions at/after this time.                                               |
+| `--until <when>`                                                                                                                                                                                          | Only sessions at/before this time.                                              |
+| `--on-disk-only`                                                                                                                                                                                          | Exclude retained sessions whose file was archived or deleted.                   |
+| `--json`                                                                                                                                                                                                  | Machine-readable output; always includes a `provider` key per row.              |
 
 ### Time values
 
@@ -161,6 +164,7 @@ default indexed path for other providers. Additional directories apply to indexe
 
 ## Other harnesses
 
-Cursor, Amp, Windsurf, and Aider are not automatically indexed. Their exported,
-cloud-backed, optional-hook, or Markdown histories need separate format adapters;
-pointing their files at another provider does not make them compatible.
+Cloud-only or encrypted-blob harnesses such as Amp and Windsurf Cascade are not
+automatically indexed because their full transcripts are not stored as local
+readable files. Pointing arbitrary files at another provider does not make them
+compatible.

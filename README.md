@@ -10,9 +10,9 @@
   <a href="https://codecov.io/gh/utensils/scriber"><img src="https://codecov.io/gh/utensils/scriber/graph/badge.svg" alt="codecov" /></a>
 </p>
 
-**Query, search, and analyze coding agent sessions across 21 harnesses from one fast CLI.**
+**Query, search, and analyze coding agent sessions across 24 harnesses from one fast CLI.**
 
-`scriber` indexes local transcripts from **21 coding-agent harnesses** — Claude Code, OpenAI Codex, Antigravity, Cursor, GitHub Copilot CLI, VS Code Copilot Chat, Goose, Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo Code, Kilo Code, Factory Droid, Kiro, Mistral Vibe, Crush, OpenHands, and OpenClaw — into a single zstd-compressed SQLite + FTS5 database at `~/.scriber/index.db`.
+`scriber` indexes local transcripts from **24 coding-agent harnesses** — Claude Code, OpenAI Codex, Antigravity, Cursor (IDE & CLI), GitHub Copilot CLI, VS Code Copilot Chat, Goose, Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo Code, Kilo Code, Factory Droid, Kiro / Amazon Q, Mistral Vibe, Crush, OpenHands, OpenClaw, Qwen Code, Continue, and Aider — into a single zstd-compressed SQLite + FTS5 database at `~/.scriber/index.db`.
 
 - **Git-first worktree normalization**: Automatically rolls up linked git worktrees, subdirectories, and deleted worktree paths into their canonical base repository (`scriber projects --worktrees`).
 - **Additive & retentive**: Sessions archived or deleted from disk stay indexed and exportable (`present_on_disk=0`).
@@ -29,7 +29,7 @@
 scriber                                      # instant 7-day executive dashboard
 scriber projects --worktrees                 # canonical repos with rolled-up worktrees
 scriber cost --by model --since 30d          # spend & tokens grouped by model
-scriber cost --by provider --since 30d       # compare spend across all 21 harnesses
+scriber cost --by provider --since 30d       # compare spend across all 24 harnesses
 scriber cost --budget 250                    # monthly budget burn and projection
 scriber sessions --provider claude,codex,antigravity -l 10
 scriber show 3f2a1b --messages               # inspect one session in full (with transcript)
@@ -143,7 +143,7 @@ Source builds require Rust 1.95+. Prebuilt binaries have no runtime dependencies
 | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `scriber`                                                                 | Instant 7-day executive dashboard (totals, top canonical projects, recent sessions)       |
 | [`projects`](https://utensils.io/scriber/commands/projects)               | Canonical project rollup across worktrees, subdirectories, and providers (`--worktrees`)  |
-| [`sessions`](https://utensils.io/scriber/commands/sessions)               | Browse and filter coding sessions across all 21 providers                                 |
+| [`sessions`](https://utensils.io/scriber/commands/sessions)               | Browse and filter coding sessions across all 24 providers                                 |
 | [`show <selector>`](https://utensils.io/scriber/commands/show)            | Inspect one session in full: cost, models, tools, files, PRs, turns, `--messages`         |
 | [`search <query>`](https://utensils.io/scriber/commands/search)           | Full-text search (FTS5) + cross-provider `--case-sensitive`, facets, and `--context`      |
 | [`cost`](https://utensils.io/scriber/commands/cost)                       | Unified spend analytics: `--by project\|model\|provider\|session\|day\|week`, `--budget`  |

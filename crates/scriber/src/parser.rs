@@ -15,6 +15,9 @@ pub struct ModelSessionStats {
     pub cache_write_coverage: crate::types::CacheWriteCoverage,
     /// Subset explicitly recorded as speed="fast"; preserved for repricing.
     pub fast_usage: TokenUsage,
+    /// Subset of `usage.cache_creation_tokens` explicitly recorded as Claude
+    /// 1-hour ephemeral cache writes (`ephemeral_1h_input_tokens`, 2.0× input).
+    pub cache_creation_1h_tokens: u64,
     pub assistant_message_count: u64,
     pub inference_geos: BTreeSet<String>,
     pub service_tiers: BTreeSet<String>,
@@ -66,8 +69,9 @@ pub struct SessionStats {
 
 impl SessionStats {
     pub fn cost_usd(&self) -> f64 {
+        let ts_ms = self.first_timestamp.map(|dt| dt.timestamp_millis());
         if self.model_usage.is_empty() {
-            return self.usage.cost_for_model(self.model.as_deref());
+            return self.usage.cost_for_model_at(self.model.as_deref(), ts_ms);
         }
         self.model_usage
             .iter()
@@ -77,7 +81,12 @@ impl SessionStats {
                 } else {
                     Some(model.as_str())
                 };
-                stats.usage.cost_with_fast_usage(model, &stats.fast_usage)
+                stats.usage.cost_with_details(
+                    model,
+                    &stats.fast_usage,
+                    stats.cache_creation_1h_tokens,
+                    ts_ms,
+                )
             })
             .sum()
     }
@@ -152,6 +161,7 @@ impl SessionStats {
             entry.inference_geos.extend(stats.inference_geos);
             entry.service_tiers.extend(stats.service_tiers);
             entry.fast_usage.add(&stats.fast_usage);
+            entry.cache_creation_1h_tokens += stats.cache_creation_1h_tokens;
             entry.speed_sum += stats.speed_sum;
             entry.speed_samples += stats.speed_samples;
             entry.iterations += stats.iterations;

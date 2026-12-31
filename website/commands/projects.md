@@ -1,6 +1,6 @@
 # `scriber projects`
 
-Canonical project rollup across git worktrees, subdirectories, deleted ephemeral worktrees, and all 21 providers.
+Canonical project rollup across git worktrees, subdirectories, deleted ephemeral worktrees, and all 24 providers.
 
 ## Usage
 

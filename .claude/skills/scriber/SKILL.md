@@ -1,6 +1,6 @@
 ---
 name: scriber
-description: Query, search, and analyze local coding-agent sessions across 21 harnesses (Claude Code, OpenAI Codex, Antigravity, Cursor, GitHub Copilot, VS Code Copilot, Goose, Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo Code, Kilo Code, Factory Droid, Kiro, Mistral Vibe, Crush, OpenHands, and OpenClaw) using the scriber CLI. Use whenever asked about past sessions, token or USD spend, monthly budgets, model or provider breakdowns, worktree-rolled-up project activity, searching past conversations, linked GitHub PRs, frequently modified files, tool usage, or exporting transcripts.
+description: Query, search, and analyze local coding-agent sessions across 24 harnesses (Claude Code, OpenAI Codex, Antigravity, Cursor, GitHub Copilot, VS Code Copilot, Goose, Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo Code, Kilo Code, Factory Droid, Kiro, Mistral Vibe, Crush, OpenHands, Qwen Code, Continue, Aider, and OpenClaw) using the scriber CLI. Use whenever asked about past sessions, token or USD spend, monthly budgets, model or provider breakdowns, worktree-rolled-up project activity, searching past conversations, linked GitHub PRs, frequently modified files, tool usage, or exporting transcripts.
 argument-hint: [subcommand or query]
 allowed-tools: Bash(scriber:*), Read, Glob, Grep
 license: MIT
@@ -8,15 +8,16 @@ license: MIT
 
 # scriber — Multi-Provider Coding Agent Analytics
 
-`scriber` indexes local transcripts from **21 coding-agent harnesses** into an
+`scriber` indexes local transcripts from **24 coding-agent harnesses** into an
 additive, zstd-compressed SQLite + FTS5 index at `~/.scriber/index.db` and
 normalizes git worktrees, subdirectories, and remotes into canonical projects.
 
-## Supported Providers (21)
+## Supported Providers (24)
 
 `claude`, `codex`, `copilot`, `copilot-vscode`, `openclaw`, `pi`, `omp`,
 `gemini`, `opencode`, `cline`, `roo`, `antigravity`, `cursor`, `goose`, `zed`,
-`kilo`, `droid`, `kiro`, `vibe`, `crush`, `openhands`.
+`kilo`, `droid`, `kiro`, `vibe`, `crush`, `openhands`, `qwen`, `continue`,
+`aider`.
 
 Every reporting command spans all enabled providers by default. Sessions
 deleted or archived on disk are **retained** in the index (`present_on_disk=0`).
@@ -65,7 +66,7 @@ Run `scriber <command> --help` for full flags.
 
 | Flag | Effect |
 | --- | --- |
-| `--provider <id[,id...]>` | Restrict to one or more of the 21 provider IDs (repeatable or comma-separated). |
+| `--provider <id[,id...]>` | Restrict to one or more of the 24 provider IDs (repeatable or comma-separated). |
 | `--host <host[,host...]>` | Restrict to one or more hosts (e.g. `hal9000`, `plato`, `local`; repeatable or comma-separated). |
 | `--model <substr>` | Substring match on model ID (e.g. `opus`, `sonnet`, `gpt-6`, `gemini-4`). |
 | `--since <when>` / `--until <when>` | Accepts `YYYY-MM-DD`, RFC3339, `today`, `yesterday`, `mtd`, or spans (`7d`, `12h`, `2w`, `1mo`). |

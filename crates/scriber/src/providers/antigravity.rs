@@ -154,6 +154,7 @@ impl SessionProvider for AntigravityProvider {
         {
             entry.duration_ms = last.signed_duration_since(first).num_milliseconds().max(0) as u64;
         }
+        super::telemetry::derive_turn_durations_if_empty(&mut entry);
 
         Ok(entry)
     }
@@ -291,6 +292,17 @@ fn apply_antigravity_model_record(
         .is_some_and(|t| !t.trim().is_empty())
     {
         entry.thinking_block_count += 1;
+    }
+
+    if let Some(stop) = record["stop_reason"]
+        .as_str()
+        .or_else(|| record["finish_reason"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        *entry
+            .stop_reason_counts
+            .entry(stop.to_string())
+            .or_insert(0) += 1;
     }
 
     if let Some(calls) = record["tool_calls"].as_array() {

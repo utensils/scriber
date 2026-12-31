@@ -14,7 +14,7 @@ fn claude_code_frontmatter_has_allowed_tools_and_hint() {
     assert!(md.contains("license: MIT"));
     assert!(md.contains(CL), "body carries the command list");
     assert!(md.contains("Agent Guardrails"));
-    assert!(md.contains("21 coding-agent harnesses"));
+    assert!(md.contains("24 coding-agent harnesses"));
 }
 
 #[test]

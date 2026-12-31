@@ -169,7 +169,7 @@ pub fn print_empty_filtered_with_index(
             }
         } else {
             let head = format!("No {what} indexed yet.");
-            let hint = "Checked default transcript directories (~/.claude, ~/.codex, ~/.copilot, ~/.gemini, ...). Run 'scriber sync --status --deep' to inspect all 21 providers, or pass '--session-dir <provider>=<path>'.";
+            let hint = "Checked default transcript directories (~/.claude, ~/.codex, ~/.copilot, ~/.gemini, ...). Run 'scriber sync --status --deep' to inspect all 24 providers, or pass '--session-dir <provider>=<path>'.";
             if is_piped() {
                 eprintln!("{head}");
                 eprintln!("{hint}");

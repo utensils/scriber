@@ -8,7 +8,7 @@ use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CODEX_FORK_MODEL_REVISION, CODEX_INHERIT_WRAPPER_MODEL_SQL,
     CODEX_TOKEN_USAGE_REVISION, CURSOR_TURN_DURATION_REVISION, PR_LINK_DERIVATION_REVISION,
     PRICING_REVISION, STALE_SECS, codex_forked_from_id_from_file, now_unix_secs,
-    parse_fast_usage_json,
+    parse_usage_modifiers_json,
 };
 use super::pr_backfill::{backfill_codex_pr_links, backfill_pi_pr_links};
 use crate::providers::Provider;
@@ -284,12 +284,25 @@ impl IndexStore {
     /// gone). Returns the number of rows updated.
     pub(super) fn reprice_computed_costs(&self) -> Result<usize> {
         let tx = self.conn.unchecked_transaction()?;
-        type RepriceRow = (i64, Option<String>, i64, i64, i64, i64, f64, Option<String>);
+        type RepriceRow = (
+            i64,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            i64,
+            f64,
+            Option<String>,
+            Option<i64>,
+        );
         let rows: Vec<RepriceRow> = {
             let mut stmt = tx.prepare(
-                "SELECT rowid, model, input_tokens, output_tokens,
-                        cache_creation_tokens, cache_read_tokens, cost_usd, fast_usage
-                 FROM token_usage WHERE cost_source = 'computed'",
+                "SELECT t.rowid, t.model, t.input_tokens, t.output_tokens,
+                        t.cache_creation_tokens, t.cache_read_tokens, t.cost_usd,
+                        t.fast_usage, s.first_timestamp
+                 FROM token_usage t
+                 JOIN sessions s ON s.id = t.session_id
+                 WHERE t.cost_source = 'computed'",
             )?;
             let mapped = stmt.query_map([], |r| {
                 Ok((
@@ -301,6 +314,7 @@ impl IndexStore {
                     r.get::<_, i64>(5)?,
                     r.get::<_, f64>(6)?,
                     r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
                 ))
             })?;
             mapped.collect::<std::result::Result<Vec<_>, _>>()?
@@ -309,15 +323,17 @@ impl IndexStore {
         {
             let mut upd =
                 tx.prepare_cached("UPDATE token_usage SET cost_usd = ? WHERE rowid = ?")?;
-            for (rowid, model, input, output, cache_w, cache_r, old_cost, fast_json) in &rows {
+            for (rowid, model, input, output, cache_w, cache_r, old_cost, fast_json, first_ts) in
+                &rows
+            {
                 let usage = crate::types::TokenUsage {
                     input_tokens: *input as u64,
                     output_tokens: *output as u64,
                     cache_creation_tokens: *cache_w as u64,
                     cache_read_tokens: *cache_r as u64,
                 };
-                let fast = parse_fast_usage_json(fast_json.as_deref())?;
-                let cost = usage.cost_with_fast_usage(model.as_deref(), &fast);
+                let (fast, cache_1h) = parse_usage_modifiers_json(fast_json.as_deref())?;
+                let cost = usage.cost_with_details(model.as_deref(), &fast, cache_1h, *first_ts);
                 if !old_cost.is_finite() || (cost - *old_cost).abs() > 1e-12 {
                     upd.execute(params![cost, rowid])?;
                     updated += 1;

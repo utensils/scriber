@@ -462,7 +462,7 @@ pub(super) fn tool_definitions() -> Value {
     json!([
         {
             "name": "scriber_search",
-            "description": "Full-text search across local coding-agent session transcripts (all 21 harnesses).",
+            "description": "Full-text search across local coding-agent session transcripts (all 24 harnesses).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -4,7 +4,7 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   title: 'scriber',
   description:
-    'Query, search, and analyze coding agent sessions across 21 harnesses (Claude Code, Codex, Antigravity, Cursor, Copilot, Goose, Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo, Kilo, Droid, Kiro, Vibe, Crush, OpenHands, OpenClaw) from one fast Rust CLI.',
+    'Query, search, and analyze coding agent sessions across 24 harnesses (Claude Code, Codex, Antigravity, Cursor, Copilot, Goose, Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo, Kilo, Droid, Kiro, Vibe, Crush, OpenHands, OpenClaw, Qwen Code, Continue, Aider) from one fast Rust CLI.',
   base: '/scriber/',
   appearance: 'dark',
 
@@ -32,7 +32,7 @@ export default defineConfig({
       {
         property: 'og:description',
         content:
-          'Query, search, and analyze coding agent sessions across 21 harnesses with git worktree rollup and zstd-compressed SQLite + FTS5.',
+          'Query, search, and analyze coding agent sessions across 24 harnesses with git worktree rollup and zstd-compressed SQLite + FTS5.',
       },
     ],
   ],

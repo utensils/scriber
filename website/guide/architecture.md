@@ -66,7 +66,7 @@ Force a full rebuild: `scriber sync --rebuild`
 
 ### Providers are first-class; filtering happens at query time
 
-All 21 providers flow through the same `IndexStore` pipeline. `ensure_fresh`
+All 24 providers flow through the same `IndexStore` pipeline. `ensure_fresh`
 / `sync` / `force_rebuild` take `&[Provider]`, and reports span every provider
 whose data root exists. `--provider` narrows at query time — the index always
 holds everything available, so switching providers never re-syncs.

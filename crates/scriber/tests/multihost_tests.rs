@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use rusqlite::{Connection, params};
 use scriber::api::{Filter, Scriber, ScriberConfig};
@@ -10,6 +12,36 @@ use scriber::providers::{ClaudeProvider, CodexProvider, OmpProvider, Provider};
 use scriber::remote::{RemoteOs, RemotesConfig, build_mirror_providers};
 use scriber::store::SessionStore;
 use tempfile::TempDir;
+
+fn env_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct HomeGuard {
+    prev: Option<OsString>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl HomeGuard {
+    fn set(path: &Path) -> Self {
+        let lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("HOME", path);
+        }
+        Self { prev, _lock: lock }
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
+}
 
 fn write_claude_jsonl(dir: &Path, project_key: &str, sid: &str, cwd: &str, text: &str) {
     let pdir = dir.join(project_key);
@@ -434,11 +466,9 @@ fn scriber_api_exposes_multihost_queries_and_remotes_config() {
     fs::create_dir_all(&state_dir).unwrap();
 
     // Point `HOME` at an empty temp dir while constructing `Scriber` so
-    // `ensure_fresh` never scans the developer's real `$HOME`.
-    let prev_home = std::env::var_os("HOME");
-    unsafe {
-        std::env::set_var("HOME", dir.path());
-    }
+    // `ensure_fresh` never scans the developer's real `$HOME`, serialized via
+    // `HomeGuard` so parallel tests never race on `HOME`.
+    let _home = HomeGuard::set(dir.path());
     let result = (|| -> anyhow::Result<()> {
         let mut cx = Scriber::with_config(ScriberConfig {
             state_dir: Some(state_dir.clone()),
@@ -552,10 +582,7 @@ fn scriber_api_exposes_multihost_queries_and_remotes_config() {
 
         Ok(())
     })();
-    match prev_home {
-        Some(v) => unsafe { std::env::set_var("HOME", v) },
-        None => unsafe { std::env::remove_var("HOME") },
-    }
+    drop(_home);
     result.unwrap();
 }
 
@@ -755,10 +782,7 @@ fn ssh_option_whitespace_injection_and_claudex_cycle_and_remotes_reassign_guards
     // H9: If `.scriber/` row was previously superseded by its `.claudex/` twin,
     // dedup_legacy_claudex_twins must promote `.scriber/` and supersede `.claudex/`
     // without creating a mutual cycle.
-    let prev_home = std::env::var_os("HOME");
-    unsafe {
-        std::env::set_var("HOME", dir.path());
-    }
+    let _home = HomeGuard::set(dir.path());
     let cycle_check = (|| -> anyhow::Result<()> {
         let cyc_db = dir.path().join("cycle.db");
         {
@@ -794,9 +818,6 @@ fn ssh_option_whitespace_injection_and_claudex_cycle_and_remotes_reassign_guards
         assert_eq!(active[0].file_path, modern);
         Ok(())
     })();
-    match prev_home {
-        Some(v) => unsafe { std::env::set_var("HOME", v) },
-        None => unsafe { std::env::remove_var("HOME") },
-    }
+    drop(_home);
     cycle_check.unwrap();
 }

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are managed by [release-plz](https://release-plz.dev/),
 which prepends each new version below from the Conventional Commits landed on `main`.
 
+## [0.22.1](https://github.com/utensils/scriber/compare/v0.22.0...v0.22.1) - 2026-12-31
+
+### Fixed
+
+- filter virtual URI file edits and tool-dump/code-fence PR noise ([#130](https://github.com/utensils/scriber/pull/130))
+
 ## [0.22.0](https://github.com/utensils/scriber/compare/v0.21.0...v0.22.0) - 2026-12-31
 
 ### Added

@@ -207,7 +207,7 @@ fn enumerate_sqlite_table(
     let conv_id_expr = if cols.contains("conversation_id") {
         "COALESCE(conversation_id, '')"
     } else {
-        "COALESCE(json_extract(CAST(value AS TEXT), '$.conversation_id'), '')"
+        "CASE WHEN json_valid(CAST(value AS TEXT)) THEN COALESCE(json_extract(CAST(value AS TEXT), '$.conversation_id'), '') ELSE '' END"
     };
     let ts_expr = if cols.contains("updated_at") && cols.contains("created_at") {
         "COALESCE(updated_at, created_at, 0)"

@@ -447,9 +447,12 @@ fn seed_qwen_continue_aider_fixtures(
         r#"{"sessionId":"cont-s2","chatModelTitle":"Claude Opus 4.5","usage":{"totalCost":0.42},"history":[{"message":{"role":"user","content":"check"}},{"message":{"role":"assistant","content":"ok"}}]}"#,
     )
     .unwrap();
+    // Continue CLI realistic fixture: integer-rounded `cost_cents: 0` with exact
+    // session `usage.totalCost: 0.004` (must preserve $0.004, not $0.00!), plus
+    // OpenRouter `anthropic/claude-sonnet-5-6` cache-inclusive `prompt_tokens`.
     fs::write(
         cont_root.join("cont-s3.json"),
-        r#"{"sessionId":"cont-s3","history":[{"message":{"role":"user","content":"cli test"}},{"message":{"role":"assistant","content":"done","usage":{"model":"claude-sonnet-5-6","prompt_tokens":1000,"completion_tokens":100,"prompt_tokens_details":{"cache_read_tokens":4000,"cache_write_tokens":500},"cost_cents":1.5}}}]}"#,
+        r#"{"sessionId":"cont-s3","usage":{"totalCost":0.004},"history":[{"message":{"role":"user","content":"cli test"}},{"message":{"role":"assistant","content":"done","usage":{"model":"anthropic/claude-sonnet-5-6","prompt_tokens":5500,"completion_tokens":100,"prompt_tokens_details":{"cache_read_tokens":4000,"cache_write_tokens":500},"cost_cents":0}}}]}"#,
     )
     .unwrap();
 
@@ -544,8 +547,9 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
         .unwrap();
     assert_eq!(qwen_cost[0].output_tokens, 400);
 
-    // Continue: cont-s1 Anthropic uncached input=3000 (M1) + cont-s2 $0.42 (#5) +
-    // cont-s3 CLI snake_case model/cache/cost_cents (M2).
+    // Continue: cont-s1 direct Anthropic uncached input=3000 ($0.0575) + cont-s2 $0.42 +
+    // cont-s3 CLI exact `totalCost: 0.004` (not clobbered by rounded `cost_cents: 0`!)
+    // with OpenRouter cache-inclusive `prompt_tokens` (5500 - 4000 - 500 = 1000 uncached).
     let cont_cost = client
         .costs_by_provider(
             None,
@@ -558,7 +562,7 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
         .unwrap();
     assert_eq!(cont_cost[0].session_count, 3);
     assert!(
-        (cont_cost[0].cost_usd - 0.4925).abs() < 1e-6,
+        (cont_cost[0].cost_usd - 0.4815).abs() < 1e-6,
         "got {}",
         cont_cost[0].cost_usd
     );
@@ -574,7 +578,11 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
             },
         )
         .unwrap();
-    assert!(cont_models.iter().any(|m| m.model == "claude-sonnet-5-6"));
+    assert!(
+        cont_models
+            .iter()
+            .any(|m| m.model == "anthropic/claude-sonnet-5-6")
+    );
 
     // Aider: two-line `Cost: $0.09` parsed ($0.10 total) and `sent` not double-counted (#3).
     let aider_cost = client

@@ -105,7 +105,20 @@ impl SessionProvider for AdditionalProvider {
             }
         }
         let mut seen = BTreeSet::new();
-        files.retain(|file| seen.insert(canonical_key(&file.path)));
+        let mut seen_kiro_keys = BTreeSet::new();
+        let dedup_source_key = self.id() == "kiro";
+        files.retain(|file| {
+            if !seen.insert(canonical_key(&file.path)) {
+                return false;
+            }
+            if dedup_source_key
+                && let Some(ref key) = file.source_key
+                && !key.is_empty()
+            {
+                return seen_kiro_keys.insert(key.clone());
+            }
+            true
+        });
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(files)
     }

@@ -482,7 +482,7 @@ impl IndexStore {
             };
             if exhausted
                 || candidate_limit >= 16_384
-                || kth_count.is_some_and(|k| k >= min_unseen_upper_bound)
+                || kth_count.is_some_and(|k| k > min_unseen_upper_bound)
             {
                 break;
             }

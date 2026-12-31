@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 
-use super::pr::{append_github_pr_links, looks_like_final_pr_text};
+use super::pr::append_final_pr_links;
 use super::{DiscoveredFile, MessageForFts, ProviderRecord, SessionProvider, expand_home};
 
 pub struct CursorProvider {
@@ -473,8 +473,8 @@ fn apply_cursor_bubble(
             content: text.to_string(),
             timestamp_ms: ts_ms,
         });
-        if role == "assistant" && looks_like_final_pr_text(text) {
-            append_github_pr_links(entry, pr_links_seen, text, ts_str);
+        if role == "assistant" {
+            append_final_pr_links(entry, pr_links_seen, text, ts_str);
         }
     }
 }

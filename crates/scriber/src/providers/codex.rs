@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use super::pr::{append_github_pr_links, looks_like_final_pr_text, looks_like_gh_pr_command};
+use super::pr::{append_final_pr_links, append_github_pr_links, looks_like_gh_pr_command};
 use super::{DiscoveredFile, MessageForFts, ProviderRecord, SessionProvider};
 use crate::parser::stream_records;
 
@@ -422,8 +422,8 @@ fn handle_payload(
                         content: text.clone(),
                         timestamp_ms,
                     });
-                    if role == "assistant" && looks_like_final_pr_text(&text) {
-                        append_github_pr_links(entry, pr_links_seen, &text, timestamp);
+                    if role == "assistant" {
+                        append_final_pr_links(entry, pr_links_seen, &text, timestamp);
                     }
                 }
             }
@@ -464,9 +464,7 @@ fn handle_payload(
                     content: text.to_string(),
                     timestamp_ms,
                 });
-                if looks_like_final_pr_text(text) {
-                    append_github_pr_links(entry, pr_links_seen, text, timestamp);
-                }
+                append_final_pr_links(entry, pr_links_seen, text, timestamp);
             }
         }
         Some("reasoning") | Some("agent_reasoning") => entry.thinking_block_count += 1,

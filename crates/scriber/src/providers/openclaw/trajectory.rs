@@ -8,7 +8,7 @@ use super::classic::{ParseState, update_timestamps};
 use super::{SessionStoreMeta, parse_ts, safe_session_file_name};
 use crate::parser::stream_records;
 use crate::providers::pr::{
-    append_github_pr_links, looks_like_final_pr_text, looks_like_gh_pr_command,
+    append_final_pr_links, append_github_pr_links, looks_like_gh_pr_command,
 };
 use crate::providers::{MessageForFts, ProviderRecord};
 
@@ -117,9 +117,7 @@ fn handle_trajectory_completion(
     if let Some(text) = text_from_fields(data, &["assistantText", "assistant_text", "text"]) {
         entry.message_count += 1;
         push_message(entry, "assistant", Some(text.clone()), ts_ms);
-        if looks_like_final_pr_text(&text) {
-            append_github_pr_links(entry, &mut state.pr_links_seen, &text, event["ts"].as_str());
-        }
+        append_final_pr_links(entry, &mut state.pr_links_seen, &text, event["ts"].as_str());
     } else if let Some(parts) = data["assistantTexts"].as_array() {
         let text = parts
             .iter()
@@ -130,14 +128,7 @@ fn handle_trajectory_completion(
         if !text.is_empty() {
             entry.message_count += 1;
             push_message(entry, "assistant", Some(text.clone()), ts_ms);
-            if looks_like_final_pr_text(&text) {
-                append_github_pr_links(
-                    entry,
-                    &mut state.pr_links_seen,
-                    &text,
-                    event["ts"].as_str(),
-                );
-            }
+            append_final_pr_links(entry, &mut state.pr_links_seen, &text, event["ts"].as_str());
         }
     }
 

@@ -11,7 +11,7 @@ use super::trajectory::{
 };
 use crate::parser::stream_records;
 use crate::providers::ProviderRecord;
-use crate::providers::pr::{append_github_pr_links, looks_like_final_pr_text};
+use crate::providers::pr::{append_final_pr_links, append_github_pr_links};
 
 #[derive(Default)]
 pub(super) struct ParseState {
@@ -158,9 +158,7 @@ fn accumulate_assistant(
         if !text_parts.is_empty() {
             let text = text_parts.join(" ");
             push_message(entry, "assistant", Some(text.clone()), ts_ms);
-            if looks_like_final_pr_text(&text) {
-                append_github_pr_links(entry, &mut state.pr_links_seen, &text, timestamp);
-            }
+            append_final_pr_links(entry, &mut state.pr_links_seen, &text, timestamp);
         }
     }
 

@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::providers::pr::{
-    extract_github_pr_links, looks_like_final_pr_text, looks_like_gh_pr_command,
+    extract_final_pr_links, extract_github_pr_links, looks_like_gh_pr_command,
 };
 
 pub(super) fn backfill_codex_pr_links(path: &Path) -> Result<Vec<(i64, String, String, String)>> {
@@ -64,17 +64,13 @@ pub(super) fn backfill_codex_pr_links(path: &Path) -> Result<Vec<(i64, String, S
                 }
             }
             Some("agent_message") => {
-                if let Some(text) = payload["message"].as_str()
-                    && looks_like_final_pr_text(text)
-                {
-                    append_links_from_text(&mut links, &mut seen, text, timestamp);
+                if let Some(text) = payload["message"].as_str() {
+                    append_final_links_from_text(&mut links, &mut seen, text, timestamp);
                 }
             }
             Some("message") if payload["role"].as_str() == Some("assistant") => {
-                if let Some(text) = codex_message_text(payload)
-                    && looks_like_final_pr_text(&text)
-                {
-                    append_links_from_text(&mut links, &mut seen, &text, timestamp);
+                if let Some(text) = codex_message_text(payload) {
+                    append_final_links_from_text(&mut links, &mut seen, &text, timestamp);
                 }
             }
             _ => {}
@@ -118,10 +114,10 @@ pub(super) fn backfill_pi_pr_links(path: &Path) -> Result<Vec<(i64, String, Stri
                                 }
                             }
                             Some("text") => {
-                                if let Some(text) = block["text"].as_str()
-                                    && looks_like_final_pr_text(text)
-                                {
-                                    append_links_from_text(&mut links, &mut seen, text, timestamp);
+                                if let Some(text) = block["text"].as_str() {
+                                    append_final_links_from_text(
+                                        &mut links, &mut seen, text, timestamp,
+                                    );
                                 }
                             }
                             _ => {}
@@ -184,6 +180,19 @@ pub(super) fn append_links_from_text(
     timestamp: &str,
 ) {
     for link in extract_github_pr_links(text, timestamp) {
+        if seen.insert(link.1.clone()) {
+            links.push(link);
+        }
+    }
+}
+
+fn append_final_links_from_text(
+    links: &mut Vec<(i64, String, String, String)>,
+    seen: &mut BTreeSet<String>,
+    text: &str,
+    timestamp: &str,
+) {
+    for link in extract_final_pr_links(text, timestamp) {
         if seen.insert(link.1.clone()) {
             links.push(link);
         }

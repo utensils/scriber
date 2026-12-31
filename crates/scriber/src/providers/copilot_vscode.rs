@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use super::pr::{append_github_pr_links, looks_like_final_pr_text};
+use super::pr::append_final_pr_links;
 use super::{DiscoveredFile, MessageForFts, ProviderRecord, SessionProvider, expand_home};
 use crate::parser::ModelSessionStats;
 
@@ -423,14 +423,12 @@ fn extract_session(session: &Value, format: &str) -> ProviderRecord {
             }
         }
         if !text.is_empty() {
-            if looks_like_final_pr_text(&text) {
-                append_github_pr_links(
-                    &mut entry,
-                    &mut pr_links_seen,
-                    &text,
-                    timestamp_str.as_deref(),
-                );
-            }
+            append_final_pr_links(
+                &mut entry,
+                &mut pr_links_seen,
+                &text,
+                timestamp_str.as_deref(),
+            );
             entry.messages.push(MessageForFts {
                 msg_type: "assistant".to_string(),
                 content: text,

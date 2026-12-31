@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use super::pr::{append_github_pr_links, looks_like_final_pr_text};
+use super::pr::append_final_pr_links;
 use super::{DiscoveredFile, MessageForFts, ProviderRecord, SessionProvider, expand_home};
 use crate::parser::{ModelSessionStats, stream_records};
 use crate::types::TokenUsage;
@@ -187,9 +187,7 @@ fn apply_copilot_event(entry: &mut ProviderRecord, state: &mut CopilotEventState
                     content: text.to_string(),
                     timestamp_ms,
                 });
-                if looks_like_final_pr_text(text) {
-                    append_github_pr_links(entry, &mut state.pr_links_seen, text, timestamp);
-                }
+                append_final_pr_links(entry, &mut state.pr_links_seen, text, timestamp);
             }
             if data["reasoningText"]
                 .as_str()

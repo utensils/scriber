@@ -251,9 +251,10 @@ pub(super) const CLAUDE_USAGE_REVISION: i64 = 1;
 
 /// Revision for non-Claude telemetry derivation (Codex `apply_patch` edits &
 /// whole-turn durations, Pi/OMP `write`/`edit` files & turns, Antigravity
-/// `stop_reason` & turns, and cwd-normalized file paths). Bumping this reparses
-/// on-disk transcripts once per affected provider.
-pub(super) const PROVIDER_TELEMETRY_REVISION: i64 = 1;
+/// `stop_reason` & turns, virtual-URI file-edit filtering, and code-fence-aware
+/// PR extraction). Bumping this reparses on-disk transcripts once per affected
+/// provider.
+pub(super) const PROVIDER_TELEMETRY_REVISION: i64 = 2;
 
 /// Revision for Cursor turn-duration derivation. Earlier builds subtracted
 /// `performance.now()` (`clientStartTime`) from epoch milliseconds

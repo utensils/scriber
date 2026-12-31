@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are managed by [release-plz](https://release-plz.dev/),
 which prepends each new version below from the Conventional Commits landed on `main`.
 
+## [0.21.0](https://github.com/utensils/scriber/compare/v0.20.0...v0.21.0) - 2026-12-31
+
+### Added
+
+- overhaul CLI UI/UX, decompose god files with enforced guardrails, and optimize SQLite v14 ([#126](https://github.com/utensils/scriber/pull/126))
+
 ## [0.20.0](https://github.com/utensils/scriber/compare/v0.19.0...v0.20.0) - 2026-12-31
 
 ### Added

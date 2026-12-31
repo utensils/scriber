@@ -89,10 +89,14 @@ fn assert_plans_for_filter(store: &IndexStore, filter: &ResolvedFilter, label: &
             "tools_aggregate",
             "file_mods",
         ] {
-            let (sql, _) = &map[q];
+            let (sql, plan) = &map[q];
             assert!(
                 !sql.contains("JOIN sessions") && sql.contains("superseded_by IS NOT NULL"),
                 "[{label}] unfiltered `{q}` must use NOT IN superseded fast path, got: {sql}"
+            );
+            assert!(
+                !plan.contains("SCAN sessions") && plan.contains("COVERING INDEX"),
+                "[{label}] unfiltered `{q}` must resolve superseded IDs via covering index without scanning sessions: {plan}"
             );
         }
     } else {

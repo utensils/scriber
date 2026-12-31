@@ -9,18 +9,27 @@ use tempfile::TempDir;
 
 use crate::seed_store_with_sessions;
 
-fn sqlite_objects(conn: &Connection, kind: &str) -> BTreeSet<String> {
+fn normalize_ddl(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sqlite_objects(conn: &Connection, kind: &str) -> BTreeSet<(String, String)> {
     let mut stmt = conn
         .prepare(
-            "SELECT name FROM sqlite_master
+            "SELECT name, COALESCE(sql, '') FROM sqlite_master
              WHERE type = ? AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'messages_fts_%'
              ORDER BY name",
         )
         .unwrap();
-    stmt.query_map([kind], |r| r.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<BTreeSet<_>>>()
-        .unwrap()
+    stmt.query_map([kind], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            normalize_ddl(&r.get::<_, String>(1)?),
+        ))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<BTreeSet<_>>>()
+    .unwrap()
 }
 
 #[test]
@@ -44,9 +53,12 @@ fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(trig_rev, "1");
+    assert_eq!(trig_rev, "2");
 
-    let indexes = sqlite_objects(&conn, "index");
+    let indexes: BTreeSet<String> = sqlite_objects(&conn, "index")
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
     for idx in [
         "idx_sessions_active_primary",
         "idx_sessions_active_ts",
@@ -81,7 +93,8 @@ fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
         );
     }
 
-    let triggers = sqlite_objects(&conn, "trigger");
+    let triggers_map: std::collections::BTreeMap<String, String> =
+        sqlite_objects(&conn, "trigger").into_iter().collect();
     for trg in [
         "trg_messages_ad",
         "trg_tu_ai",
@@ -90,8 +103,19 @@ fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
         "trg_sessions_lsk_ai",
         "trg_sessions_lsk_au",
     ] {
-        assert!(triggers.contains(trg), "missing Schema v14 trigger `{trg}`");
+        assert!(
+            triggers_map.contains_key(trg),
+            "missing Schema v14 trigger `{trg}`"
+        );
     }
+    // Fingerprint `trg_tu_ai` body so any trigger rewrite is verified and
+    // cannot silently regress back to an O(M^2) correlated subquery on insert.
+    let ai_sql = &triggers_map["trg_tu_ai"];
+    assert!(
+        ai_sql.contains("total_cost_usd = total_cost_usd + COALESCE(NEW.cost_usd, 0.0)")
+            && !ai_sql.contains("FROM token_usage"),
+        "trg_tu_ai must stay O(1) incremental without re-scanning token_usage: {ai_sql}"
+    );
 }
 
 #[test]
@@ -291,7 +315,7 @@ fn v13_migration_preserves_retained_rows_and_matches_fresh_v14_schema() {
                  host TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX idx_sessions_project ON sessions(project_name);
-             CREATE INDEX idx_sessions_timestamp ON sessions(first_timestamp);
+             CREATE INDEX idx_sessions_timestamp ON sessions(first_timestamp DESC);
              CREATE INDEX idx_sessions_parent ON sessions(parent_session_id);
              CREATE INDEX idx_sessions_provider ON sessions(provider);
              CREATE INDEX idx_sessions_present ON sessions(present_on_disk);
@@ -473,5 +497,88 @@ fn is_usage_primary_zero_is_excluded_consistently_and_refreshes_on_normalize() {
         store.check_rollup_drift().unwrap(),
         0,
         "superseded Codex rows must not poison expected_primary ranking"
+    );
+}
+
+#[test]
+fn missing_covering_index_heals_on_open_and_repair() {
+    let (_tmp, db_path, store) = seed_store_with_sessions(2);
+    drop(store);
+
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch("DROP INDEX idx_token_usage_covering;")
+        .unwrap();
+    drop(conn);
+
+    assert!(IndexStore::needs_upgrade_at(&db_path));
+    let mut reopened = IndexStore::open_at(&db_path).unwrap();
+    assert!(!IndexStore::needs_upgrade_at(&db_path));
+    let conn = Connection::open(&db_path).unwrap();
+    let healed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_token_usage_covering'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(healed, 1, "open_at must heal dropped covering index");
+
+    conn.execute_batch("DROP INDEX idx_file_mods_session_covering;")
+        .unwrap();
+    drop(conn);
+    reopened.repair_rollups().unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let repaired: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_file_mods_session_covering'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        repaired, 1,
+        "repair_rollups must heal dropped covering index"
+    );
+}
+
+#[test]
+fn prune_retained_removes_superseded_aliases_without_resurrection() {
+    let (_tmp, db_path, mut store) = seed_store_with_sessions(2);
+    let conn = Connection::open(&db_path).unwrap();
+    let sids: Vec<i64> = {
+        let mut st = conn.prepare("SELECT id FROM sessions ORDER BY id").unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let (canonical_id, alias_id) = (sids[0], sids[1]);
+    // Both canonical and superseded alias are retained and older than 30d.
+    conn.execute(
+        "UPDATE sessions SET present_on_disk = 0, archived_at = 1000000 WHERE id = ?",
+        [canonical_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE sessions SET present_on_disk = 0, archived_at = 1000000, superseded_by = ?, is_usage_primary = 0 WHERE id = ?",
+        params![canonical_id, alias_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let pruned = store
+        .prune_retained(86_400 * 30, &ResolvedFilter::default())
+        .unwrap();
+    assert_eq!(
+        pruned, 2,
+        "prune_retained must prune both canonical and superseded retained aliases"
+    );
+    let conn = Connection::open(&db_path).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "pruning must not resurrect superseded aliases"
     );
 }

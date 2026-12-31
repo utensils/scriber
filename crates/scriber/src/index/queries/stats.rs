@@ -145,7 +145,7 @@ impl IndexStore {
                JOIN tool_calls tc ON tc.session_id = s.id
                WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                GROUP BY group_key, s.project_name, display_session_id, tc.tool_name
-               ORDER BY MIN(s.first_timestamp) DESC"#
+               ORDER BY MIN(s.first_timestamp) DESC, group_key ASC"#
         );
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);

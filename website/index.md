@@ -43,8 +43,8 @@ features:
       Claude Code, Cursor, Antigravity, Codex, and Zed — zero shell-escaping needed.
   - title: Millisecond queries, -40% disk
     details: Schema v14 materialized session rollups, zstd-compressed messages,
-      contentless FTS5, covering indexes, and fast read-only opens deliver
-      2×–10× faster warm reports on multi-GB histories.
+      contentless FTS5, covering indexes, and fast read-only opens deliver up to
+      10× faster warm dashboards and 2.3× faster multi-GB report suites.
   - title: Additive, retentive & mergeable
     details:
       Archived or deleted transcripts stay searchable and exportable forever.
@@ -77,8 +77,8 @@ features:
     <div class="scriber-metric-label">Single native Rust binary</div>
   </div>
   <div class="scriber-metric">
-    <div class="scriber-metric-value">&lt;10 ms</div>
-    <div class="scriber-metric-label">Warm budget &amp; session queries</div>
+    <div class="scriber-metric-value">~43 ms</div>
+    <div class="scriber-metric-label">Warm dashboard on 52k sessions</div>
   </div>
   <div class="scriber-metric">
     <div class="scriber-metric-value">MCP</div>

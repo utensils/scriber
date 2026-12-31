@@ -102,7 +102,7 @@ fn run_indexed_per_session(
         let sid = idx.unique_short_session_id(r.session_id.as_deref());
         let total: i64 = r.tools.values().sum();
         let mut sorted: Vec<_> = r.tools.iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(a.1));
+        sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         let date = r
             .first_timestamp_ms
             .map(ui::fmt_date_local)
@@ -276,7 +276,7 @@ fn run_aggregate(
     }
 
     let mut rows: Vec<(String, u64)> = counts.into_iter().collect();
-    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let total_calls: u64 = rows.iter().map(|(_, c)| *c).sum();
     rows.truncate(limit);
 
@@ -403,7 +403,7 @@ fn run_per_session(
             .unwrap_or_else(|| "-".to_string());
         let total: u64 = counts.values().sum();
         let mut sorted: Vec<_> = counts.iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(a.1));
+        sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         let top: Vec<_> = sorted
             .iter()
             .take(3)

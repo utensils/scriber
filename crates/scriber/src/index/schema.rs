@@ -6,8 +6,8 @@ use rusqlite::{Connection, params};
 use super::helpers::{
     CLAUDEX_TWIN_DEDUP_REVISION, CODEX_FORK_MODEL_REVISION, CORRUPT_EPOCH_DURATION_THRESHOLD_MS,
     CURSOR_CORRUPT_TURN_CLEANUP_REVISION, PRICING_REVISION, PROJECT_NORMALIZATION_REVISION,
-    SCHEMA_VERSION, TRIGGER_REVISION, V14_COVERING_INDEXES_SQL, logical_key_expr_sql,
-    refresh_usage_primary, session_rollup_update_sql,
+    SCHEMA_VERSION, TRIGGER_REVISION, V14_COVERING_INDEXES_SQL, all_v14_covering_indexes_present,
+    logical_key_expr_sql, refresh_usage_primary, session_rollup_update_sql,
 };
 use super::migrate::v14_backfill_sql;
 use super::{IndexLockGuard, IndexStore};
@@ -51,11 +51,13 @@ impl IndexStore {
         let has_logical_key = self
             .column_exists("sessions", "logical_session_key")
             .unwrap_or(false);
+        let indexes_present = all_v14_covering_indexes_present(&self.conn);
 
         stored_version == Some(SCHEMA_VERSION)
             && triggers_present
             && trigger_rev_ok
             && has_logical_key
+            && indexes_present
             && self
                 .meta_get("pricing_revision")
                 .and_then(|s| s.parse::<i64>().ok())
@@ -163,6 +165,11 @@ impl IndexStore {
                 (false, false)
             };
 
+        // Heal any dropped covering indexes on existing v14 databases.
+        if !all_v14_covering_indexes_present(&self.conn) {
+            self.conn.execute_batch(V14_COVERING_INDEXES_SQL)?;
+        }
+
         // Ensure FTS, per-session token rollups, and logical_session_key stay
         // transactionally in sync. If triggers were missing or upgraded on an
         // existing DB that didn't just run v14 backfill, recompute rollups in
@@ -265,8 +272,9 @@ impl IndexStore {
             })
             .ok()
         };
-        let schema_ok =
-            get("schema_version").and_then(|s| s.parse::<i64>().ok()) == Some(SCHEMA_VERSION);
+        let schema_ok = get("schema_version").and_then(|s| s.parse::<i64>().ok())
+            == Some(SCHEMA_VERSION)
+            && all_v14_covering_indexes_present(&conn);
         let triggers_ok = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master

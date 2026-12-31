@@ -222,9 +222,10 @@ pub fn rollup_projects(rows: Vec<ProjectSummaryRow>) -> Vec<RolledProject> {
     let mut out: Vec<RolledProject> = merged.into_values().map(RollupAcc::into_rolled).collect();
     out.sort_by(|a, b| {
         b.cost_usd
-            .partial_cmp(&a.cost_usd)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.cost_usd)
             .then_with(|| b.session_count.cmp(&a.session_count))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.project.cmp(&b.project))
     });
     out
 }

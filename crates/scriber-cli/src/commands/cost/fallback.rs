@@ -77,8 +77,8 @@ pub(super) fn run_by_project(
     let mut rows: Vec<ProjectCost> = projects.into_values().collect();
     rows.sort_by(|a, b| {
         b.total_cost
-            .partial_cmp(&a.total_cost)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.total_cost)
+            .then_with(|| a.project.cmp(&b.project))
     });
 
     let project_count = rows.len();
@@ -191,7 +191,11 @@ pub(super) fn run_per_session(
             cost,
         ));
     }
-    rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    rows.sort_by(|a, b| {
+        b.2.total_cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.session_id.cmp(&b.1.session_id))
+    });
 
     let session_count = rows.len();
     let mut grand_cost = 0.0f64;

@@ -134,7 +134,12 @@ fn production_sources_have_zero_allow_attributes_and_acyclic_index_remote() {
         let content = fs::read_to_string(path).unwrap();
         for (idx, line) in content.lines().enumerate() {
             let trimmed = line.trim_start();
-            if trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow(") {
+            if trimmed.starts_with("#[allow(")
+                || trimmed.starts_with("#![allow(")
+                || trimmed.starts_with("#[expect(")
+                || trimmed.starts_with("#![expect(")
+                || (trimmed.starts_with("#[cfg_attr(") && trimmed.contains("allow("))
+            {
                 let rel = path.strip_prefix(&root).unwrap_or(path);
                 allow_hits.push(format!("{}:{}: {trimmed}", rel.display(), idx + 1));
             }

@@ -469,3 +469,40 @@ fn sync_repair_rollups_fixes_drift_non_destructively_via_cli() {
         Some(1)
     );
 }
+
+#[test]
+fn tied_projects_and_cost_no_index_order_deterministically() {
+    let home = tempfile::TempDir::new().unwrap();
+    let projects = home.path().join(".claude").join("projects");
+    // Four projects with identical $0 cost and 1 session each.
+    for proj in ["zeta", "alpha", "mu", "beta"] {
+        write_session(
+            &projects,
+            &format!("-Users-test-Projects-{proj}"),
+            &format!("sess-{proj}"),
+            &[&format!(
+                r#"{{"type":"user","sessionId":"sess-{proj}","timestamp":"2026-04-13T00:00:00Z","message":{{"content":"hi"}}}}"#
+            )],
+        );
+    }
+    let first_proj = stdout_of(&run(home.path(), &["projects", "-l", "3", "--json"]));
+    let first_cost = stdout_of(&run(
+        home.path(),
+        &["cost", "--no-index", "-l", "3", "--json"],
+    ));
+    for _ in 0..5 {
+        assert_eq!(
+            stdout_of(&run(home.path(), &["projects", "-l", "3", "--json"])),
+            first_proj,
+            "scriber projects --json must be deterministic across ties"
+        );
+        assert_eq!(
+            stdout_of(&run(
+                home.path(),
+                &["cost", "--no-index", "-l", "3", "--json"]
+            )),
+            first_cost,
+            "scriber cost --no-index --json must be deterministic across ties"
+        );
+    }
+}

@@ -377,6 +377,7 @@ impl IndexStore {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(V14_COVERING_INDEXES_SQL)?;
         tx.execute_batch(&v14_backfill_sql())?;
         refresh_usage_primary(&tx)?;
         tx.commit()?;

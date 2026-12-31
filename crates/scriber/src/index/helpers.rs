@@ -27,7 +27,7 @@ pub(super) const STALE_SECS: u64 = 300;
 pub(super) const SCHEMA_VERSION: i64 = 14;
 /// Bump whenever any trigger body changes so `ensure_wal_and_schema` drops and
 /// recreates triggers cleanly on existing databases.
-pub(super) const TRIGGER_REVISION: i64 = 1;
+pub(super) const TRIGGER_REVISION: i64 = 2;
 pub(super) const CLAUDEX_TWIN_DEDUP_REVISION: i64 = 1;
 
 /// Single source of truth for the materialized `sessions` rollup column list
@@ -66,6 +66,45 @@ pub(super) fn session_rollup_update_sql(target_expr: &str, extra_where: &str) ->
          ({SESSION_ROLLUP_SELECT_SQL} WHERE session_id = {target_expr}) \
          WHERE id = {target_expr}{extra_where};"
     )
+}
+
+/// Names of all 10 Schema v14 covering indexes (used to detect and auto-heal
+/// missing indexes in `schema_is_current`, `needs_upgrade_at`, and `repair_rollups`).
+pub(super) const V14_COVERING_INDEX_NAMES: &[&str] = &[
+    "idx_sessions_active_primary",
+    "idx_sessions_active_ts",
+    "idx_sessions_active_sid",
+    "idx_token_usage_covering",
+    "idx_tool_calls_session_covering",
+    "idx_stop_reasons_session_covering",
+    "idx_file_mods_session_covering",
+    "idx_pr_links_session_covering",
+    "idx_thinking_session_covering",
+    "idx_turn_durations_session_covering",
+];
+
+pub(super) fn all_v14_covering_indexes_present(conn: &rusqlite::Connection) -> bool {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index'
+               AND name IN (
+                   'idx_sessions_active_primary',
+                   'idx_sessions_active_ts',
+                   'idx_sessions_active_sid',
+                   'idx_token_usage_covering',
+                   'idx_tool_calls_session_covering',
+                   'idx_stop_reasons_session_covering',
+                   'idx_file_mods_session_covering',
+                   'idx_pr_links_session_covering',
+                   'idx_thinking_session_covering',
+                   'idx_turn_durations_session_covering'
+               )",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    count == V14_COVERING_INDEX_NAMES.len() as i64
 }
 
 /// Single source of truth for Schema v14 covering indexes shared by fresh

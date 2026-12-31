@@ -7,8 +7,12 @@ use anyhow::{Context, Result, bail};
 use super::config::{RemoteProbe, RemoteTarget};
 use super::specs::{REMOTE_PROVIDER_SPECS, RemoteOs, validate_remote_rel_path};
 use super::ssh::{build_ssh_command, sh_single_quote};
-use super::{MANIFEST_BEGIN, MANIFEST_END, PROBE_BEGIN, PROBE_END};
 use crate::filter::ProviderKind;
+
+pub(super) const PROBE_BEGIN: &str = "___SCRIBER_PROBE_BEGIN___";
+pub(super) const PROBE_END: &str = "___SCRIBER_PROBE_END___";
+pub(super) const MANIFEST_BEGIN: &str = "___SCRIBER_MANIFEST_BEGIN___";
+pub(super) const MANIFEST_END: &str = "___SCRIBER_MANIFEST_END___";
 
 /// Run a single-RTT POSIX `sh` probe over SSH to collect remote OS, hostname,
 /// machine ID, `$HOME`, tool availability, and the exact NUL-delimited file

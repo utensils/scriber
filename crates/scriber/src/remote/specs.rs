@@ -208,13 +208,7 @@ pub const REMOTE_PROVIDER_SPECS: &[RemoteProviderSpec] = &[
     },
 ];
 
-pub fn normalize_remote_host_label(raw: &str) -> Result<String> {
-    let norm = crate::normalize_host_name(raw)?;
-    if matches!(norm.as_str(), "local" | "all") {
-        bail!("remote host label cannot be {norm:?}");
-    }
-    Ok(norm)
-}
+pub use crate::normalize_remote_host_label;
 
 pub fn derive_host_label_from_ssh_target(ssh_target: &str) -> Result<String> {
     let without_user = ssh_target

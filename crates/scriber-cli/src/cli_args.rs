@@ -310,6 +310,9 @@ pub(crate) enum Commands {
         /// Run SQLite VACUUM after index maintenance
         #[arg(long)]
         vacuum: bool,
+        /// Non-destructively recompute materialized token/cost rollups from token_usage (preserves retained history)
+        #[arg(long)]
+        repair_rollups: bool,
         /// Output as JSON
         #[arg(long)]
         json: bool,

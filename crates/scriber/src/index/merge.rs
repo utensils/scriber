@@ -76,7 +76,7 @@ impl IndexStore {
         source_db: &Path,
         host: &str,
     ) -> Result<MergeReport> {
-        let host = crate::remote::normalize_remote_host_label(host)?;
+        let host = crate::normalize_remote_host_label(host)?;
         self.merge_from_host_with_options(source_db, Some(&host), Some(&host))
     }
 
@@ -176,7 +176,7 @@ impl IndexStore {
                 if h.eq_ignore_ascii_case("local") || h.eq_ignore_ascii_case(&self.local_host) {
                     Ok(Some(String::new()))
                 } else {
-                    Ok(Some(crate::remote::normalize_remote_host_label(h)?))
+                    Ok(Some(crate::normalize_remote_host_label(h)?))
                 }
             }
             _ => Ok(None),

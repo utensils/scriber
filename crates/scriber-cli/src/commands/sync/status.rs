@@ -16,6 +16,7 @@ pub(super) struct FinishPayload<'a> {
     pub(super) remote_reports: &'a [RemoteSyncReport],
     pub(super) remote_outcomes: &'a [RemoteSyncOutcome],
     pub(super) vacuumed: bool,
+    pub(super) repaired_rollups: Option<usize>,
 }
 
 pub(super) fn finish_sync(
@@ -202,6 +203,9 @@ fn insert_write_fields(
     if data.vacuumed {
         payload.insert("vacuumed".to_string(), serde_json::json!(true));
     }
+    if let Some(n) = data.repaired_rollups {
+        payload.insert("repaired_rollups".to_string(), serde_json::json!(n));
+    }
 }
 
 fn print_write_only_json(count_key: &str, data: &FinishPayload<'_>) -> Result<()> {
@@ -365,7 +369,7 @@ fn print_local_providers_section(
             ui::print_advisory_note("Rollup integrity: OK (0 drifted sessions).");
         } else {
             ui::print_advisory_note(&format!(
-                "Rollup integrity: {drifted} drifted {} detected — run `scriber sync --rebuild` to repair.",
+                "Rollup integrity: {drifted} drifted {} detected — run `scriber sync --repair-rollups` to recompute non-destructively (preserves retained history).",
                 ui::plural(drifted as u64, "session", "sessions"),
             ));
         }

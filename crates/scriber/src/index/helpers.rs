@@ -25,7 +25,48 @@ pub(super) fn looks_like_session_id_prefix(selector: &str) -> bool {
 
 pub(super) const STALE_SECS: u64 = 300;
 pub(super) const SCHEMA_VERSION: i64 = 14;
+/// Bump whenever any trigger body changes so `ensure_wal_and_schema` drops and
+/// recreates triggers cleanly on existing databases.
+pub(super) const TRIGGER_REVISION: i64 = 1;
 pub(super) const CLAUDEX_TWIN_DEDUP_REVISION: i64 = 1;
+
+/// Single source of truth for the materialized `sessions` rollup column list
+/// and aggregate `SELECT` body shared by triggers, v14 migration backfill, and
+/// non-destructive rollup repair.
+pub(super) const SESSION_ROLLUP_COLS_SQL: &str =
+    "(total_cost_usd, total_input_tokens, total_output_tokens,
+     total_cache_creation_tokens, total_cache_read_tokens,
+     cw_reported, cw_unreported, cw_unknown, models_summary)";
+
+pub(super) const SESSION_ROLLUP_SELECT_SQL: &str = "SELECT COALESCE(SUM(cost_usd), 0.0),
+       COALESCE(SUM(input_tokens), 0),
+       COALESCE(SUM(output_tokens), 0),
+       COALESCE(SUM(cache_creation_tokens), 0),
+       COALESCE(SUM(cache_read_tokens), 0),
+       COALESCE(SUM(cache_write_reported), 0),
+       COALESCE(SUM(cache_write_unreported), 0),
+       COUNT(*) - COUNT(cache_write_reported),
+       GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
+FROM token_usage";
+
+/// Build the canonical SQL expression for `logical_session_key` given a row
+/// qualifier prefix (`""`, `"NEW."`, `"s."`).
+pub(super) fn logical_key_expr_sql(prefix: &str) -> String {
+    format!(
+        "{p}provider || char(31) || COALESCE(CASE WHEN {p}provider <> 'codex' THEN {p}parent_session_id END, {p}session_id, {p}file_path)",
+        p = prefix
+    )
+}
+
+/// Build the `UPDATE sessions SET ... = (SELECT ... WHERE session_id = <target>) WHERE id = <target>`
+/// statement for triggers, using the single canonical rollup aggregate.
+pub(super) fn session_rollup_update_sql(target_expr: &str, extra_where: &str) -> String {
+    format!(
+        "UPDATE sessions SET {SESSION_ROLLUP_COLS_SQL} = \
+         ({SESSION_ROLLUP_SELECT_SQL} WHERE session_id = {target_expr}) \
+         WHERE id = {target_expr}{extra_where};"
+    )
+}
 
 // Count legacy usage rows only, excluding the empty side of LEFT JOINs.
 pub(super) const COVERAGE_SQL: &str = "SUM(t.cache_write_reported), SUM(t.cache_write_unreported),

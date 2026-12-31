@@ -32,11 +32,6 @@ pub use specs::{
 };
 pub use sync::sync_remote;
 
-pub(super) const PROBE_BEGIN: &str = "___SCRIBER_PROBE_BEGIN___";
-pub(super) const PROBE_END: &str = "___SCRIBER_PROBE_END___";
-pub(super) const MANIFEST_BEGIN: &str = "___SCRIBER_MANIFEST_BEGIN___";
-pub(super) const MANIFEST_END: &str = "___SCRIBER_MANIFEST_END___";
-
 /// Sync all given targets sequentially, collecting per-host outcomes so one
 /// unreachable host does not abort the rest (used by bare `scriber sync`).
 pub fn sync_remote_targets_best_effort(

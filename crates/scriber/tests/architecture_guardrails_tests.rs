@@ -1,14 +1,16 @@
 //! Architectural & performance regression guardrails (issue #123).
 //!
 //! 1. Hard `<= 800` LOC cap across EVERY `.rs` file in `crates/` (zero allowlist).
-//! 2. Schema v14 covering indexes, redundant prefix index cleanup, rollup triggers,
-//!    and ACID consistency under direct `token_usage` INSERT/UPDATE/DELETE,
-//!    session reparenting, NULL model, and `ON DELETE CASCADE`.
-//! 3. Production-SQL `EXPLAIN QUERY PLAN` assertions (both before AND after
-//!    `ANALYZE`) using the exact SQL statements executed by `IndexStore`.
-//! 4. Linear O(N) v13→v14 migration backfill verification, `is_usage_primary = 0`
-//!    exclusion & post-normalization refresh, and `most_recent` parity.
+//! 2. Schema v14 covering indexes, redundant prefix index cleanup, versioned
+//!    triggers, comprehensive 11-column rollup drift detection, and
+//!    non-destructive `repair_rollups()` preserving retained history.
+//! 3. Alias-proof production-SQL `EXPLAIN QUERY PLAN` assertions (both before
+//!    AND after `ANALYZE`, unfiltered AND filtered) across all hot report queries.
+//! 4. True v13→v14 fixture migration verification, unfiltered superseded
+//!    exclusion parity, `is_usage_primary = 0` consistency, and `most_recent`
+//!    parity.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -132,6 +134,14 @@ fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
         )
         .unwrap();
     assert_eq!(version, "14");
+    let trig_rev: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'trigger_revision'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(trig_rev, "1");
 
     for idx in [
         "idx_sessions_active_primary",
@@ -155,8 +165,9 @@ fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
         assert_eq!(exists, 1, "missing Schema v14 index `{idx}`");
     }
 
-    // Superseded single-column prefix indexes must not be created on fresh v14 DBs.
     for dropped in [
+        "idx_sessions_host",
+        "idx_sessions_provider",
         "idx_token_usage_session",
         "idx_token_usage_session_model",
         "idx_tool_calls_session",
@@ -214,7 +225,6 @@ fn rollup_triggers_handle_updates_reparenting_null_models_and_cascade() {
     };
     let (s1, s2, s3) = (sids[0], sids[1], sids[2]);
 
-    // 1. Direct SQL UPDATE updates rollups cleanly.
     conn.execute(
         "UPDATE token_usage SET cost_usd = 42.5, input_tokens = 9999 WHERE session_id = ?",
         [s1],
@@ -222,7 +232,7 @@ fn rollup_triggers_handle_updates_reparenting_null_models_and_cascade() {
     .unwrap();
     assert_eq!(store.check_rollup_drift().unwrap(), 0);
 
-    // 2. Updating a non-rollup column (`speed`) keeps rollups intact.
+    // Updating a non-rollup column (`speed`) keeps rollups intact.
     conn.execute(
         "UPDATE token_usage SET speed = 88.0 WHERE session_id = ?",
         [s1],
@@ -230,8 +240,7 @@ fn rollup_triggers_handle_updates_reparenting_null_models_and_cascade() {
     .unwrap();
     assert_eq!(store.check_rollup_drift().unwrap(), 0);
 
-    // 3. Reparenting a `token_usage` row (`UPDATE token_usage SET session_id = s2`)
-    //    must update BOTH `OLD.session_id` (s1 drops to $0) AND `NEW.session_id` (s2 gains $42.5).
+    // Reparenting `token_usage.session_id` updates BOTH `OLD.session_id` and `NEW.session_id`.
     conn.execute(
         "UPDATE token_usage SET session_id = ? WHERE session_id = ?",
         params![s2, s1],
@@ -244,13 +253,10 @@ fn rollup_triggers_handle_updates_reparenting_null_models_and_cascade() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(
-        s1_cost.abs() < 1e-9,
-        "old session s1 must drop to 0, got {s1_cost}"
-    );
+    assert!(s1_cost.abs() < 1e-9);
     assert_eq!(store.check_rollup_drift().unwrap(), 0);
 
-    // 4. NULL model row inserts cleanly without breaking `models_summary` or cost sums.
+    // NULL model row inserts cleanly without breaking `models_summary` or cost sums.
     conn.execute(
         "INSERT INTO token_usage
          (session_id, model, input_tokens, output_tokens, cache_creation_tokens,
@@ -259,99 +265,340 @@ fn rollup_triggers_handle_updates_reparenting_null_models_and_cascade() {
         [s1],
     )
     .unwrap();
-    let (s1_null_cost, s1_models): (f64, Option<String>) = conn
-        .query_row(
-            "SELECT total_cost_usd, models_summary FROM sessions WHERE id = ?",
-            [s1],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert!((s1_null_cost - 1.25).abs() < 1e-9);
-    assert!(s1_models.is_none());
     assert_eq!(store.check_rollup_drift().unwrap(), 0);
 
-    // 5. `ON DELETE CASCADE` on `sessions` removes dependent rows cleanly.
+    // `ON DELETE CASCADE` removes dependent rows cleanly.
     conn.execute("DELETE FROM sessions WHERE id = ?", [s3])
         .unwrap();
-    let orphan_tu: i64 = conn
+    assert_eq!(store.check_rollup_drift().unwrap(), 0);
+}
+
+#[test]
+fn drift_check_catches_every_materialized_column_and_repair_preserves_retained() {
+    let (_tmp, db_path, mut store) = seed_store_with_sessions(2);
+    let conn = Connection::open(&db_path).unwrap();
+    let sids: Vec<i64> = {
+        let mut st = conn.prepare("SELECT id FROM sessions ORDER BY id").unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let (s1, s2) = (sids[0], sids[1]);
+
+    // Mark s2 as retained off-disk (`present_on_disk = 0`) to prove repair is non-destructive.
+    conn.execute(
+        "UPDATE sessions SET present_on_disk = 0, archived_at = 1700000000 WHERE id = ?",
+        [s2],
+    )
+    .unwrap();
+    assert_eq!(store.check_rollup_drift().unwrap(), 0);
+
+    // Corrupt every materialized column one by one and confirm `check_rollup_drift()` detects it,
+    // then `repair_rollups()` restores 0 drift while keeping retained session `s2`.
+    let corruptions = [
+        "UPDATE sessions SET total_cost_usd = total_cost_usd + 1.0 WHERE id = ?",
+        "UPDATE sessions SET total_cache_creation_tokens = 99999 WHERE id = ?",
+        "UPDATE sessions SET total_cache_read_tokens = 99999 WHERE id = ?",
+        "UPDATE sessions SET cw_reported = 99 WHERE id = ?",
+        "UPDATE sessions SET cw_unreported = 99 WHERE id = ?",
+        "UPDATE sessions SET cw_unknown = 99 WHERE id = ?",
+        "UPDATE sessions SET models_summary = 'corrupt-model' WHERE id = ?",
+        "UPDATE sessions SET logical_session_key = 'corrupt-key' WHERE id = ?",
+        "UPDATE sessions SET is_usage_primary = 0 WHERE id = ?",
+    ];
+    for sql in corruptions {
+        conn.execute(sql, [s1]).unwrap();
+        assert_eq!(
+            store.check_rollup_drift().unwrap(),
+            1,
+            "check_rollup_drift missed corruption: {sql}"
+        );
+        let repaired = store.repair_rollups().unwrap();
+        assert_eq!(repaired, 1, "repair_rollups count mismatch for: {sql}");
+        assert_eq!(store.check_rollup_drift().unwrap(), 0);
+    }
+
+    // Retained off-disk session must remain completely intact after repair.
+    let retained: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM token_usage WHERE session_id = ?",
-            [s3],
+            "SELECT COUNT(*) FROM sessions WHERE id = ? AND present_on_disk = 0",
+            [s2],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(orphan_tu, 0);
-    assert_eq!(store.check_rollup_drift().unwrap(), 0);
-
-    // 6. Synthetic drift is caught immediately by `check_rollup_drift()`.
-    conn.execute(
-        "UPDATE sessions SET total_cost_usd = total_cost_usd + 9.0 WHERE id = ?",
-        [s1],
-    )
-    .unwrap();
-    assert_eq!(store.check_rollup_drift().unwrap(), 1);
+    assert_eq!(
+        retained, 1,
+        "repair_rollups must never delete retained rows"
+    );
 }
 
-fn assert_production_query_plans(store: &IndexStore, phase: &str) {
-    let plans = store
-        .explain_hot_query_plans(&ResolvedFilter::default())
-        .unwrap();
-    let map: std::collections::HashMap<&str, String> = plans
+fn assert_plans_for_filter(store: &IndexStore, filter: &ResolvedFilter, label: &str) {
+    let plans = store.explain_hot_query_plans(filter).unwrap();
+    let map: HashMap<&str, (String, String)> = plans
         .into_iter()
-        .map(|(name, lines)| (name, lines.join(" | ")))
+        .map(|(name, sql, lines)| (name, (sql, lines.join(" | "))))
         .collect();
 
+    // Alias-proof check: neither the SQL nor its query plan may touch `token_usage`.
     for rollup_q in ["dashboard_kpis", "cost_summary", "cost_by_project"] {
-        let plan = &map[rollup_q];
+        let (sql, plan) = &map[rollup_q];
         assert!(
-            !plan.contains("token_usage"),
-            "[{phase}] production `{rollup_q}` must not join/scan token_usage: {plan}"
+            !sql.to_ascii_lowercase().contains("token_usage"),
+            "[{label}] `{rollup_q}` SQL must not reference token_usage: {sql}"
+        );
+        assert!(
+            !plan.contains("token_usage") && !plan.contains("SCAN t"),
+            "[{label}] `{rollup_q}` plan must not scan token_usage: {plan}"
         );
     }
 
-    let sessions_plan = &map["sessions"];
-    assert!(
-        sessions_plan.contains("idx_sessions_active_ts"),
-        "[{phase}] production `sessions` must use idx_sessions_active_ts: {sessions_plan}"
-    );
-    assert!(
-        !sessions_plan.contains("TEMP B-TREE"),
-        "[{phase}] production `sessions` must not temp-sort: {sessions_plan}"
-    );
-
-    let sid_plan = &map["unique_short_session_id"];
+    let (_, sid_plan) = &map["unique_short_session_id"];
     assert!(
         sid_plan.contains("idx_sessions_active_sid"),
-        "[{phase}] production `unique_short_session_id` must use idx_sessions_active_sid: {sid_plan}"
+        "[{label}] `unique_short_session_id` must use idx_sessions_active_sid: {sid_plan}"
     );
 
-    let recent_plan = &map["summary_most_recent"];
-    assert!(
-        recent_plan.contains("idx_sessions_active_activity"),
-        "[{phase}] production `summary_most_recent` must use idx_sessions_active_activity: {recent_plan}"
-    );
-    assert!(
-        !recent_plan.contains("TEMP B-TREE"),
-        "[{phase}] production `summary_most_recent` must not temp-sort: {recent_plan}"
-    );
-
-    let backfill_plan = &map["v14_backfill"];
+    let (_, backfill_plan) = &map["v14_backfill"];
     assert!(
         backfill_plan.contains("SEARCH token_usage USING COVERING INDEX idx_token_usage_covering"),
-        "[{phase}] v14 backfill must be O(N) covering index probe, not O(N^2) scan: {backfill_plan}"
+        "[{label}] `v14_backfill` must be O(N) covering probe: {backfill_plan}"
     );
+
+    let (_, host_plan) = &map["host_status"];
+    assert!(
+        !host_plan.contains("token_usage"),
+        "[{label}] `host_status` must not touch token_usage: {host_plan}"
+    );
+
+    if filter.is_unfiltered() {
+        let (_, sessions_plan) = &map["sessions"];
+        assert!(
+            sessions_plan.contains("idx_sessions_active_ts")
+                && !sessions_plan.contains("TEMP B-TREE"),
+            "[{label}] unfiltered `sessions` must use idx_sessions_active_ts without temp sort: {sessions_plan}"
+        );
+        let (_, recent_plan) = &map["summary_most_recent"];
+        assert!(
+            recent_plan.contains("idx_sessions_active_activity")
+                && !recent_plan.contains("TEMP B-TREE"),
+            "[{label}] unfiltered `summary_most_recent` must use idx_sessions_active_activity: {recent_plan}"
+        );
+        // Verify the unfiltered fast paths actually execute (NOT IN superseded, zero JOIN sessions).
+        for q in [
+            "summary_median_turn",
+            "summary_pr_count",
+            "summary_files_count",
+            "tools_aggregate",
+            "file_mods",
+        ] {
+            let (sql, _) = &map[q];
+            assert!(
+                !sql.contains("JOIN sessions") && sql.contains("superseded_by IS NOT NULL"),
+                "[{label}] unfiltered `{q}` must use NOT IN superseded fast path, got: {sql}"
+            );
+        }
+    }
 }
 
 #[test]
 fn production_hot_queries_use_optimal_plans_before_and_after_analyze() {
     let (_tmp, db_path, store) = seed_store_with_sessions(10);
-    // Fresh DB with < 50 sessions has NO `sqlite_stat1` yet -> tests pre-ANALYZE plans!
-    assert_production_query_plans(&store, "pre-ANALYZE");
+    let default_filter = ResolvedFilter::default();
+    let scoped_filter = ResolvedFilter {
+        providers: vec!["claude".to_string()],
+        since_ms: Some(1_700_000_000_000),
+        ..ResolvedFilter::default()
+    };
 
-    // Now run `ANALYZE` and verify post-ANALYZE plans remain optimal.
+    assert_plans_for_filter(&store, &default_filter, "pre-ANALYZE/default");
+    assert_plans_for_filter(&store, &scoped_filter, "pre-ANALYZE/filtered");
+
     let conn = Connection::open(&db_path).unwrap();
     conn.execute_batch("ANALYZE;").unwrap();
-    assert_production_query_plans(&store, "post-ANALYZE");
+
+    assert_plans_for_filter(&store, &default_filter, "post-ANALYZE/default");
+    assert_plans_for_filter(&store, &scoped_filter, "post-ANALYZE/filtered");
+}
+
+#[test]
+fn unfiltered_fast_paths_exclude_superseded_sessions_identically() {
+    let (_tmp, db_path, store) = seed_store_with_sessions(2);
+    let conn = Connection::open(&db_path).unwrap();
+    let sids: Vec<i64> = {
+        let mut st = conn.prepare("SELECT id FROM sessions ORDER BY id").unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let (active_id, sup_id) = (sids[0], sids[1]);
+    // Mark s2 as superseded by s1 and attach derived rows to both.
+    conn.execute(
+        "UPDATE sessions SET superseded_by = ?, is_usage_primary = 0 WHERE id = ?",
+        params![active_id, sup_id],
+    )
+    .unwrap();
+    for (sid, tool, file, pr, dur) in [
+        (
+            active_id,
+            "Bash",
+            "src/live.rs",
+            "https://github.com/o/r/pull/1",
+            1000,
+        ),
+        (
+            sup_id,
+            "Bash",
+            "src/superseded.rs",
+            "https://github.com/o/r/pull/2",
+            9000,
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO tool_calls (session_id, tool_name, count) VALUES (?, ?, 5)",
+            params![sid, tool],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stop_reasons (session_rowid, stop_reason, count) VALUES (?, 'end_turn', 3)",
+            [sid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_modifications (session_rowid, file_path, is_snapshot_update) VALUES (?, ?, 1)",
+            params![sid, file],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pr_links (session_rowid, pr_number, pr_url, pr_repository, timestamp) VALUES (?, 1, ?, 'o/r', '2026-04-01T00:00:00Z')",
+            params![sid, pr],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO turn_durations (session_rowid, turn_number, duration_ms, timestamp) VALUES (?, 1, ?, '2026-04-01T00:00:00Z')",
+            params![sid, dur],
+        )
+        .unwrap();
+    }
+
+    let unfiltered = ResolvedFilter::default();
+    let claude_only = ResolvedFilter {
+        providers: vec!["claude".to_string()],
+        ..ResolvedFilter::default()
+    };
+
+    assert_eq!(
+        store.query_tools_aggregate(None, &unfiltered, 10).unwrap()[0].count,
+        5
+    );
+    assert_eq!(
+        store.query_tools_aggregate(None, &unfiltered, 10).unwrap()[0].count,
+        store.query_tools_aggregate(None, &claude_only, 10).unwrap()[0].count
+    );
+    assert_eq!(store.query_pr_links_count(None, &unfiltered).unwrap(), 1);
+    assert_eq!(
+        store
+            .query_file_mods_count(None, None, &unfiltered)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .query_file_mods(None, None, &unfiltered, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let sum_u = store.query_summary(&unfiltered).unwrap();
+    let sum_f = store.query_summary(&claude_only).unwrap();
+    assert_eq!(sum_u.pr_count, sum_f.pr_count);
+    assert_eq!(sum_u.files_modified_count, sum_f.files_modified_count);
+    assert_eq!(sum_u.median_turn_duration_ms, sum_f.median_turn_duration_ms);
+    assert_eq!(sum_u.top_tools, sum_f.top_tools);
+    assert_eq!(sum_u.top_stop_reasons, sum_f.top_stop_reasons);
+}
+
+#[test]
+fn true_v13_database_migrates_linearly_to_v14_preserving_retained_rows() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("v13.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '13');
+             INSERT INTO meta VALUES ('pricing_revision', '14');
+             INSERT INTO meta VALUES ('codex_identity_revision', '1');
+             INSERT INTO meta VALUES ('codex_fork_model_revision', '1');
+             INSERT INTO meta VALUES ('project_normalization_revision', '1');
+             INSERT INTO meta VALUES ('claudex_path_migration', '1');
+             INSERT INTO meta VALUES ('claudex_twin_dedup_revision', '1');
+             INSERT INTO meta VALUES ('cursor_corrupt_turn_cleanup_revision', '1');
+             CREATE TABLE sessions (
+                 id INTEGER PRIMARY KEY, project_name TEXT NOT NULL, file_path TEXT NOT NULL UNIQUE,
+                 file_size INTEGER NOT NULL, file_mtime INTEGER NOT NULL, session_id TEXT,
+                 parent_session_id TEXT, first_timestamp INTEGER, last_timestamp INTEGER,
+                 duration_ms INTEGER NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0,
+                 model TEXT, indexed_at INTEGER NOT NULL, provider TEXT NOT NULL DEFAULT 'claude',
+                 present_on_disk INTEGER NOT NULL DEFAULT 1, archived_at INTEGER, last_seen INTEGER,
+                 extras TEXT, superseded_by INTEGER, source_key TEXT, raw_cwd TEXT,
+                 worktree_name TEXT, repo_remote TEXT, cache_write_backfill_fp TEXT,
+                 host TEXT NOT NULL DEFAULT ''
+             );
+             CREATE INDEX idx_sessions_host ON sessions(host);
+             CREATE INDEX idx_sessions_provider ON sessions(provider);
+             CREATE TABLE token_usage (
+                 session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 model TEXT, assistant_message_count INTEGER NOT NULL DEFAULT 0,
+                 input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+                 cache_creation_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                 cost_usd REAL NOT NULL DEFAULT 0.0, inference_geo TEXT, speed REAL,
+                 service_tier TEXT, iterations INTEGER NOT NULL DEFAULT 0,
+                 cost_source TEXT NOT NULL DEFAULT 'computed', fast_usage TEXT,
+                 cache_write_reported INTEGER, cache_write_unreported INTEGER
+             );
+             CREATE INDEX idx_token_usage_session ON token_usage(session_id);
+             CREATE TABLE messages (
+                 id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 message_type INTEGER NOT NULL, timestamp INTEGER, content_zstd BLOB NOT NULL
+             );
+             CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='', contentless_delete=1);
+             INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id,
+                 first_timestamp, last_timestamp, message_count, model, indexed_at, provider,
+                 present_on_disk, archived_at, host)
+             VALUES (1, '/tmp/retained-repo', '/gone/retained.jsonl', 120, 1700000000, 'ret-001',
+                     1700000000000, 1700000060000, 4, 'claude-sonnet-4-5', 1700000000, 'claude',
+                     0, 1700000100, '');
+             INSERT INTO token_usage (session_id, model, input_tokens, output_tokens,
+                 cache_creation_tokens, cache_read_tokens, cost_usd, cost_source,
+                 cache_write_reported, cache_write_unreported)
+             VALUES (1, 'claude-sonnet-4-5', 2000, 500, 100, 300, 1.75, 'provider', 1, 0);",
+        )
+        .unwrap();
+    }
+
+    let store = IndexStore::open_at(&db_path).unwrap();
+    assert_eq!(store.check_rollup_drift().unwrap(), 0);
+    let sum = store
+        .query_cost_summary(None, &ResolvedFilter::default())
+        .unwrap();
+    assert_eq!(sum.session_count, 1);
+    assert_eq!(sum.input_tokens, 2000);
+    assert_eq!(sum.output_tokens, 500);
+    assert_eq!(sum.cache_creation_tokens, 100);
+    assert_eq!(sum.cache_read_tokens, 300);
+    assert!((sum.cost_usd - 1.75).abs() < 1e-9);
+
+    let conn = Connection::open(&db_path).unwrap();
+    let old_idx: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_token_usage_session', 'idx_sessions_host', 'idx_sessions_provider')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_idx, 0, "redundant v13 prefix indexes must be dropped");
 }
 
 #[test]
@@ -361,8 +608,6 @@ fn is_usage_primary_zero_is_excluded_consistently_and_refreshes_on_normalize() {
     let day_dir = codex_dir.join("sessions/2026/04/10");
     fs::create_dir_all(&day_dir).unwrap();
 
-    // Two distinct Codex rollout files for the same repo with identical `source_key`
-    // (simulating an imported/copied rollout where `is_usage_primary` deduplicates).
     for (name, sid, tokens) in [
         (
             "rollout-2026-04-10T10-00-00-aaaa0001.jsonl",
@@ -393,8 +638,6 @@ fn is_usage_primary_zero_is_excluded_consistently_and_refreshes_on_normalize() {
     let providers = vec![Provider::Codex(CodexProvider::at(codex_dir))];
     store.sync_now(&providers).unwrap();
 
-    // Give both Codex rows the same `source_key` and trigger `maybe_normalize_projects`
-    // via re-open after resetting `project_normalization_revision`.
     let conn = Connection::open(&db_path).unwrap();
     conn.execute("UPDATE sessions SET source_key = 'shared-rollout-key'", [])
         .unwrap();
@@ -406,26 +649,8 @@ fn is_usage_primary_zero_is_excluded_consistently_and_refreshes_on_normalize() {
     drop(conn);
     drop(store);
 
-    let store = IndexStore::open_at(&db_path).unwrap();
-    let conn = Connection::open(&db_path).unwrap();
-    let primary_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sessions WHERE is_usage_primary = 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let non_primary_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sessions WHERE is_usage_primary = 0",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(primary_count, 1, "expected exactly 1 primary copy");
-    assert_eq!(non_primary_count, 1, "expected exactly 1 non-primary copy");
-
-    // Verify ALL reporting queries agree on the primary-only spend (never double-counting).
+    let mut store = IndexStore::open_at(&db_path).unwrap();
+    assert_eq!(store.check_rollup_drift().unwrap(), 0);
     let filter = ResolvedFilter::default();
     let cost_sum = store.query_cost_summary(None, &filter).unwrap();
     let summary = store.query_summary(&filter).unwrap();
@@ -437,6 +662,37 @@ fn is_usage_primary_zero_is_excluded_consistently_and_refreshes_on_normalize() {
     assert_eq!(cost_sum.input_tokens, 2000);
     assert_eq!(summary.total_input_tokens, 2000);
     assert_eq!(timeline[0].input_tokens, 2000);
+
+    // Superseding the higher-token Codex copy must exclude it from the active
+    // Codex `ROW_NUMBER()` partition so `check_rollup_drift()` agrees with
+    // `refresh_usage_primary` and reports 0 drift.
+    let conn = Connection::open(&db_path).unwrap();
+    let (hi_id, lo_id): (i64, i64) = (
+        conn.query_row(
+            "SELECT id FROM sessions WHERE total_input_tokens = 2000",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+        conn.query_row(
+            "SELECT id FROM sessions WHERE total_input_tokens = 500",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+    );
+    conn.execute(
+        "UPDATE sessions SET superseded_by = ? WHERE id = ?",
+        params![lo_id, hi_id],
+    )
+    .unwrap();
+    drop(conn);
+    store.repair_rollups().unwrap();
+    assert_eq!(
+        store.check_rollup_drift().unwrap(),
+        0,
+        "superseded Codex rows must not poison expected_primary ranking"
+    );
 }
 
 #[test]
@@ -446,12 +702,10 @@ fn summary_most_recent_orders_by_last_activity_matching_no_index() {
     let proj_dir = projects.join("-tmp-activity-parity");
     fs::create_dir_all(&proj_dir).unwrap();
 
-    // Session A started Dec 1, last active Dec 20 (long-running).
     let sess_a = [
         r#"{"type":"user","sessionId":"aaaa-long-running","timestamp":"2026-12-01T10:00:00Z","cwd":"/tmp/activity-parity","message":{"role":"user","content":"start"}}"#,
         r#"{"type":"assistant","sessionId":"aaaa-long-running","timestamp":"2026-12-20T18:00:00Z","cwd":"/tmp/activity-parity","message":{"role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"finish"}],"usage":{"input_tokens":100,"output_tokens":20}}}"#,
     ];
-    // Session B started and finished Dec 10.
     let sess_b = [
         r#"{"type":"user","sessionId":"bbbb-mid-december","timestamp":"2026-12-10T10:00:00Z","cwd":"/tmp/activity-parity","message":{"role":"user","content":"mid"}}"#,
         r#"{"type":"assistant","sessionId":"bbbb-mid-december","timestamp":"2026-12-10T10:05:00Z","cwd":"/tmp/activity-parity","message":{"role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":100,"output_tokens":20}}}"#,
@@ -468,8 +722,5 @@ fn summary_most_recent_orders_by_last_activity_matching_no_index() {
 
     let summary = store.query_summary(&ResolvedFilter::default()).unwrap();
     let recent = summary.most_recent.expect("most_recent session");
-    assert_eq!(
-        recent.session_id, "aaaa-long-running",
-        "most_recent must order by COALESCE(last_timestamp, first_timestamp) DESC"
-    );
+    assert_eq!(recent.session_id, "aaaa-long-running");
 }

@@ -237,11 +237,7 @@ fn parse_codex_session(path: &Path) -> Result<ProviderRecord> {
     let mut forked_from_id: Option<String> = None;
     let mut subagent_parent_id: Option<String> = None;
     let mut git_branch: Option<String> = None;
-    let mut tokens = CodexTokenTracker::default();
-    let mut pr_links_seen = BTreeSet::new();
-    let mut gh_pr_call_ids = BTreeSet::new();
-    let mut seen_files = BTreeSet::new();
-    let mut last_msg: Option<(String, String)> = None;
+    let mut ctx = CodexPayloadCtx::default();
 
     stream_records(path, |record| {
         let timestamp = record["timestamp"].as_str();
@@ -301,33 +297,19 @@ fn parse_codex_session(path: &Path) -> Result<ProviderRecord> {
                 // in a separate fallback slot so we never double-count when
                 // `token_count` is present, while still recovering usage if a
                 // rollout lacks `token_count`.
-                tokens.observe_usage_record(&record["payload"]);
+                ctx.tokens.observe_usage_record(&record["payload"]);
             }
             Some("response_item") | Some("event_msg") => {
                 handle_payload(
                     &mut entry,
-                    &mut tokens,
-                    &mut pr_links_seen,
-                    &mut gh_pr_call_ids,
-                    &mut seen_files,
-                    &mut last_msg,
+                    &mut ctx,
                     &record["payload"],
                     timestamp,
                     timestamp_ms,
                 );
             }
             Some("message") => {
-                handle_payload(
-                    &mut entry,
-                    &mut tokens,
-                    &mut pr_links_seen,
-                    &mut gh_pr_call_ids,
-                    &mut seen_files,
-                    &mut last_msg,
-                    record,
-                    timestamp,
-                    timestamp_ms,
-                );
+                handle_payload(&mut entry, &mut ctx, record, timestamp, timestamp_ms);
             }
             Some("compacted") => {
                 *entry
@@ -353,7 +335,7 @@ fn parse_codex_session(path: &Path) -> Result<ProviderRecord> {
     // Modern Codex transcripts expose `last_token_usage`, the per-turn delta.
     // Summing those values keeps resumed/forked rollout files additive. Falling
     // back to the last cumulative total preserves support for older transcripts.
-    if let Some(t) = tokens.into_usage() {
+    if let Some(t) = ctx.tokens.into_usage() {
         entry.usage.input_tokens = t
             .input
             .saturating_sub(t.cached_input)
@@ -393,18 +375,29 @@ fn parse_codex_session(path: &Path) -> Result<ProviderRecord> {
     Ok(entry)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct CodexPayloadCtx {
+    tokens: CodexTokenTracker,
+    pr_links_seen: BTreeSet<String>,
+    gh_pr_call_ids: BTreeSet<String>,
+    seen_files: BTreeSet<String>,
+    last_msg: Option<(String, String)>,
+}
+
 fn handle_payload(
     entry: &mut ProviderRecord,
-    tokens: &mut CodexTokenTracker,
-    pr_links_seen: &mut BTreeSet<String>,
-    gh_pr_call_ids: &mut BTreeSet<String>,
-    seen_files: &mut BTreeSet<String>,
-    last_msg: &mut Option<(String, String)>,
+    ctx: &mut CodexPayloadCtx,
     payload: &Value,
     timestamp: Option<&str>,
     timestamp_ms: Option<i64>,
 ) {
+    let CodexPayloadCtx {
+        tokens,
+        pr_links_seen,
+        gh_pr_call_ids,
+        seen_files,
+        last_msg,
+    } = ctx;
     match payload["type"].as_str() {
         Some("token_count") => {
             tokens.observe(&payload["info"]);

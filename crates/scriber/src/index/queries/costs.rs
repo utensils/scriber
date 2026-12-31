@@ -307,7 +307,7 @@ impl IndexStore {
     pub(crate) fn sql_cost_summary(pred: &str) -> String {
         format!(
             r#"SELECT COUNT(DISTINCT s.logical_session_key),
-                      COUNT(DISTINCT CASE WHEN (s.total_input_tokens + s.total_output_tokens + s.total_cache_creation_tokens + s.total_cache_read_tokens) > 0 THEN s.logical_session_key END),
+                      COUNT(DISTINCT CASE WHEN (s.total_input_tokens + s.total_output_tokens + s.total_cache_creation_tokens + s.total_cache_read_tokens) > 0 THEN s.host || char(31) || s.project_name || char(31) || s.logical_session_key END),
                       COUNT(DISTINCT s.project_name),
                       COALESCE(SUM(s.total_input_tokens), 0),
                       COALESCE(SUM(s.total_output_tokens), 0),

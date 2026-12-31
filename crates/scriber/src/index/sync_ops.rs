@@ -66,7 +66,7 @@ impl IndexStore {
     /// other remote hosts, AND any providers on `host` that are not in
     /// `providers` (C1). Uses exact `meta` key matching (never `LIKE` with `_`, L6).
     pub fn force_rebuild_host(&mut self, providers: &[Provider], host: &str) -> Result<usize> {
-        let host = crate::remote::normalize_remote_host_label(host)?;
+        let host = crate::normalize_remote_host_label(host)?;
         if providers.is_empty() {
             return Ok(0);
         }
@@ -198,7 +198,7 @@ impl IndexStore {
         host: &str,
         allow_soft_delete: bool,
     ) -> Result<usize> {
-        let host = crate::remote::normalize_remote_host_label(host)?;
+        let host = crate::normalize_remote_host_label(host)?;
         let _lock = self.acquire_write_lock()?;
         self.sync_locked_for_host(providers, &host, allow_soft_delete)
     }
@@ -233,7 +233,7 @@ impl IndexStore {
         {
             String::new()
         } else {
-            crate::remote::normalize_remote_host_label(new_host)?
+            crate::normalize_remote_host_label(new_host)?
         };
         let expanded = crate::providers::expand_home(path_prefix.trim())?;
         let mut prefixes: Vec<String> = Vec::new();

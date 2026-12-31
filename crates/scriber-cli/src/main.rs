@@ -240,6 +240,7 @@ fn dispatch_remaining_command(
             reassign_host,
             path_prefix,
             vacuum,
+            repair_rollups,
             json,
             filter,
         } => filter.resolve().and_then(|f| {
@@ -257,6 +258,7 @@ fn dispatch_remaining_command(
                 reassign_host: reassign_host.as_deref(),
                 path_prefix: path_prefix.as_deref(),
                 vacuum,
+                repair_rollups,
                 json,
                 filter: &f,
             })

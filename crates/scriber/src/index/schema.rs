@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 use super::helpers::{
     CLAUDEX_TWIN_DEDUP_REVISION, CODEX_FORK_MODEL_REVISION, CORRUPT_EPOCH_DURATION_THRESHOLD_MS,
     CURSOR_CORRUPT_TURN_CLEANUP_REVISION, PRICING_REVISION, PROJECT_NORMALIZATION_REVISION,
-    SCHEMA_VERSION,
+    SCHEMA_VERSION, TRIGGER_REVISION, logical_key_expr_sql, session_rollup_update_sql,
 };
 use super::{IndexLockGuard, IndexStore};
 
@@ -41,12 +41,18 @@ impl IndexStore {
             )
             .unwrap_or(0)
             == 6;
+        let trigger_rev_ok = self
+            .meta_get("trigger_revision")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            >= TRIGGER_REVISION;
         let has_logical_key = self
             .column_exists("sessions", "logical_session_key")
             .unwrap_or(false);
 
         stored_version == Some(SCHEMA_VERSION)
             && triggers_present
+            && trigger_rev_ok
             && has_logical_key
             && self
                 .meta_get("pricing_revision")
@@ -247,7 +253,11 @@ impl IndexStore {
                 |r| r.get::<_, i64>(0),
             )
             .unwrap_or(0)
-            == 6;
+            == 6
+            && get("trigger_revision")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+                >= TRIGGER_REVISION;
         let pricing_ok = get("pricing_revision")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0)
@@ -284,99 +294,49 @@ impl IndexStore {
     }
 
     pub(super) fn install_rollup_triggers(&self) -> Result<()> {
-        self.conn.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS trg_messages_ad AFTER DELETE ON messages BEGIN
+        let upd_new = session_rollup_update_sql("NEW.session_id", "");
+        let upd_old_moved =
+            session_rollup_update_sql("OLD.session_id", " AND OLD.session_id <> NEW.session_id");
+        let upd_old = session_rollup_update_sql("OLD.session_id", "");
+        let lsk_new = logical_key_expr_sql("NEW.");
+
+        // Always drop and recreate all triggers when installing/upgrading so
+        // trigger body fixes (tracked by `TRIGGER_REVISION`) reach existing DBs.
+        let ddl = format!(
+            "DROP TRIGGER IF EXISTS trg_messages_ad;
+             CREATE TRIGGER trg_messages_ad AFTER DELETE ON messages BEGIN
                  DELETE FROM messages_fts WHERE rowid = old.id;
              END;
-             CREATE TRIGGER IF NOT EXISTS trg_tu_ai AFTER INSERT ON token_usage BEGIN
-                 UPDATE sessions SET
-                     (total_cost_usd, total_input_tokens, total_output_tokens,
-                      total_cache_creation_tokens, total_cache_read_tokens,
-                      cw_reported, cw_unreported, cw_unknown, models_summary) = (
-                         SELECT COALESCE(SUM(cost_usd), 0.0),
-                                COALESCE(SUM(input_tokens), 0),
-                                COALESCE(SUM(output_tokens), 0),
-                                COALESCE(SUM(cache_creation_tokens), 0),
-                                COALESCE(SUM(cache_read_tokens), 0),
-                                COALESCE(SUM(cache_write_reported), 0),
-                                COALESCE(SUM(cache_write_unreported), 0),
-                                COUNT(*) - COUNT(cache_write_reported),
-                                GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
-                         FROM token_usage WHERE session_id = NEW.session_id
-                     )
-                 WHERE id = NEW.session_id;
+             DROP TRIGGER IF EXISTS trg_tu_ai;
+             CREATE TRIGGER trg_tu_ai AFTER INSERT ON token_usage BEGIN
+                 {upd_new}
              END;
              DROP TRIGGER IF EXISTS trg_tu_au;
              CREATE TRIGGER trg_tu_au AFTER UPDATE OF session_id, model, input_tokens,
                  output_tokens, cache_creation_tokens, cache_read_tokens, cost_usd,
                  cache_write_reported, cache_write_unreported ON token_usage BEGIN
-                 UPDATE sessions SET
-                     (total_cost_usd, total_input_tokens, total_output_tokens,
-                      total_cache_creation_tokens, total_cache_read_tokens,
-                      cw_reported, cw_unreported, cw_unknown, models_summary) = (
-                         SELECT COALESCE(SUM(cost_usd), 0.0),
-                                COALESCE(SUM(input_tokens), 0),
-                                COALESCE(SUM(output_tokens), 0),
-                                COALESCE(SUM(cache_creation_tokens), 0),
-                                COALESCE(SUM(cache_read_tokens), 0),
-                                COALESCE(SUM(cache_write_reported), 0),
-                                COALESCE(SUM(cache_write_unreported), 0),
-                                COUNT(*) - COUNT(cache_write_reported),
-                                GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
-                         FROM token_usage WHERE session_id = NEW.session_id
-                     )
-                 WHERE id = NEW.session_id;
-                 UPDATE sessions SET
-                     (total_cost_usd, total_input_tokens, total_output_tokens,
-                      total_cache_creation_tokens, total_cache_read_tokens,
-                      cw_reported, cw_unreported, cw_unknown, models_summary) = (
-                         SELECT COALESCE(SUM(cost_usd), 0.0),
-                                COALESCE(SUM(input_tokens), 0),
-                                COALESCE(SUM(output_tokens), 0),
-                                COALESCE(SUM(cache_creation_tokens), 0),
-                                COALESCE(SUM(cache_read_tokens), 0),
-                                COALESCE(SUM(cache_write_reported), 0),
-                                COALESCE(SUM(cache_write_unreported), 0),
-                                COUNT(*) - COUNT(cache_write_reported),
-                                GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
-                         FROM token_usage WHERE session_id = OLD.session_id
-                     )
-                 WHERE id = OLD.session_id AND OLD.session_id <> NEW.session_id;
+                 {upd_new}
+                 {upd_old_moved}
              END;
-             CREATE TRIGGER IF NOT EXISTS trg_tu_ad AFTER DELETE ON token_usage BEGIN
-                 UPDATE sessions SET
-                     (total_cost_usd, total_input_tokens, total_output_tokens,
-                      total_cache_creation_tokens, total_cache_read_tokens,
-                      cw_reported, cw_unreported, cw_unknown, models_summary) = (
-                         SELECT COALESCE(SUM(cost_usd), 0.0),
-                                COALESCE(SUM(input_tokens), 0),
-                                COALESCE(SUM(output_tokens), 0),
-                                COALESCE(SUM(cache_creation_tokens), 0),
-                                COALESCE(SUM(cache_read_tokens), 0),
-                                COALESCE(SUM(cache_write_reported), 0),
-                                COALESCE(SUM(cache_write_unreported), 0),
-                                COUNT(*) - COUNT(cache_write_reported),
-                                GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
-                         FROM token_usage WHERE session_id = OLD.session_id
-                     )
-                 WHERE id = OLD.session_id;
+             DROP TRIGGER IF EXISTS trg_tu_ad;
+             CREATE TRIGGER trg_tu_ad AFTER DELETE ON token_usage BEGIN
+                 {upd_old}
              END;
-             CREATE TRIGGER IF NOT EXISTS trg_sessions_lsk_ai AFTER INSERT ON sessions
+             DROP TRIGGER IF EXISTS trg_sessions_lsk_ai;
+             CREATE TRIGGER trg_sessions_lsk_ai AFTER INSERT ON sessions
              WHEN NEW.logical_session_key = '' BEGIN
-                 UPDATE sessions
-                 SET logical_session_key = NEW.provider || char(31)
-                     || COALESCE(CASE WHEN NEW.provider <> 'codex' THEN NEW.parent_session_id END,
-                                 NEW.session_id, NEW.file_path)
-                 WHERE id = NEW.id;
+                 UPDATE sessions SET logical_session_key = {lsk_new} WHERE id = NEW.id;
              END;
-             CREATE TRIGGER IF NOT EXISTS trg_sessions_lsk_au
+             DROP TRIGGER IF EXISTS trg_sessions_lsk_au;
+             CREATE TRIGGER trg_sessions_lsk_au
              AFTER UPDATE OF provider, parent_session_id, session_id, file_path ON sessions BEGIN
-                 UPDATE sessions
-                 SET logical_session_key = NEW.provider || char(31)
-                     || COALESCE(CASE WHEN NEW.provider <> 'codex' THEN NEW.parent_session_id END,
-                                 NEW.session_id, NEW.file_path)
-                 WHERE id = NEW.id;
-             END;",
+                 UPDATE sessions SET logical_session_key = {lsk_new} WHERE id = NEW.id;
+             END;"
+        );
+        self.conn.execute_batch(&ddl)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('trigger_revision', ?)",
+            params![TRIGGER_REVISION.to_string()],
         )?;
         Ok(())
     }
@@ -511,10 +471,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     contentless_delete = 1,
     tokenize = 'porter unicode61'
 );
-CREATE INDEX IF NOT EXISTS idx_sessions_provider ON sessions(provider);
 CREATE INDEX IF NOT EXISTS idx_sessions_present  ON sessions(present_on_disk);
 CREATE INDEX IF NOT EXISTS idx_sessions_source   ON sessions(provider, source_key);
-CREATE INDEX IF NOT EXISTS idx_sessions_host     ON sessions(host);
 CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);
 CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
     ON sessions(superseded_by, is_usage_primary, provider, host);

@@ -28,7 +28,7 @@ impl IndexStore {
                       s.total_cost_usd
                FROM sessions s
                WHERE s.superseded_by IS NULL{proj_clause}{file_clause}{pred}
-               ORDER BY s.first_timestamp DESC
+               ORDER BY s.first_timestamp DESC, s.id ASC
                LIMIT ?"#
         )
     }

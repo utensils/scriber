@@ -5,7 +5,9 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter};
 
 use super::super::IndexStore;
-use super::super::helpers::{delete_session_derived, now_unix_secs, reconcile_codex_copies};
+use super::super::helpers::{
+    delete_session_derived, logical_key_expr_sql, now_unix_secs, reconcile_codex_copies,
+};
 use super::super::types::{HostStatusRow, ProviderStatusRow, RetentionStats};
 use crate::filter::ResolvedFilter;
 use crate::providers::Provider;
@@ -86,17 +88,47 @@ impl IndexStore {
         Ok(rows)
     }
 
-    /// Count active sessions whose materialized rollup columns disagree with
-    /// live `token_usage` sums (used by `sync --status --deep` and guardrail tests).
+    /// Count sessions whose materialized state disagrees with authoritative
+    /// `token_usage` / Codex primary-rank / logical-key state. Verifies ALL 11
+    /// materialized columns: `total_cost_usd`, `total_input_tokens`,
+    /// `total_output_tokens`, `total_cache_creation_tokens`,
+    /// `total_cache_read_tokens`, `cw_reported`, `cw_unreported`, `cw_unknown`,
+    /// `models_summary`, `logical_session_key`, and `is_usage_primary`.
     pub fn check_rollup_drift(&self) -> Result<usize> {
-        let drifted: i64 = self.conn.query_row(
-            r#"SELECT COUNT(*) FROM sessions s
+        let lsk_expr = logical_key_expr_sql("s.");
+        let sql = format!(
+            r#"WITH codex_ranked AS (
+                   SELECT s.id,
+                          CASE WHEN ROW_NUMBER() OVER (
+                              PARTITION BY s.provider, s.project_name,
+                                           COALESCE(s.source_key, s.session_id, s.file_path)
+                              ORDER BY COALESCE((SELECT SUM(t.input_tokens + t.output_tokens + t.cache_creation_tokens + t.cache_read_tokens)
+                                                 FROM token_usage t WHERE t.session_id = s.id), 0) DESC,
+                                       COALESCE(s.last_timestamp, s.first_timestamp, 0) DESC,
+                                       s.id DESC
+                          ) = 1 THEN 1 ELSE 0 END AS exp_prim
+                   FROM sessions s
+                   WHERE s.superseded_by IS NULL AND s.provider = 'codex'
+               )
+               SELECT COUNT(*) FROM sessions s
+               LEFT JOIN codex_ranked cr ON cr.id = s.id
                WHERE ABS(s.total_cost_usd - COALESCE((SELECT SUM(t.cost_usd) FROM token_usage t WHERE t.session_id = s.id), 0.0)) > 1e-6
                   OR s.total_input_tokens != COALESCE((SELECT SUM(t.input_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
-                  OR s.total_output_tokens != COALESCE((SELECT SUM(t.output_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)"#,
-            [],
-            |r| r.get(0),
-        )?;
+                  OR s.total_output_tokens != COALESCE((SELECT SUM(t.output_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
+                  OR s.total_cache_creation_tokens != COALESCE((SELECT SUM(t.cache_creation_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
+                  OR s.total_cache_read_tokens != COALESCE((SELECT SUM(t.cache_read_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
+                  OR s.cw_reported != COALESCE((SELECT SUM(t.cache_write_reported) FROM token_usage t WHERE t.session_id = s.id), 0)
+                  OR s.cw_unreported != COALESCE((SELECT SUM(t.cache_write_unreported) FROM token_usage t WHERE t.session_id = s.id), 0)
+                  OR s.cw_unknown != COALESCE((SELECT COUNT(*) - COUNT(t.cache_write_reported) FROM token_usage t WHERE t.session_id = s.id), 0)
+                  OR COALESCE(s.models_summary, '') != COALESCE((SELECT GROUP_CONCAT(CASE WHEN t.model IS NOT NULL THEN t.model || char(30) || COALESCE(t.cost_usd, 0) END, char(31)) FROM token_usage t WHERE t.session_id = s.id), '')
+                  OR s.logical_session_key != ({lsk_expr})
+                  OR s.is_usage_primary != CASE
+                         WHEN s.superseded_by IS NOT NULL THEN 0
+                         WHEN s.provider <> 'codex' THEN 1
+                         ELSE COALESCE(cr.exp_prim, 0)
+                     END"#
+        );
+        let drifted: i64 = self.conn.query_row(&sql, [], |r| r.get(0))?;
         Ok(drifted.max(0) as usize)
     }
 
@@ -270,20 +302,36 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Return `EXPLAIN QUERY PLAN` output for the actual production SQL
+    /// Return `(name, sql, explain_plan_lines)` for the actual production SQL
     /// statements used by hot queries (consumed by regression guardrail tests).
     #[doc(hidden)]
     pub fn explain_hot_query_plans(
         &self,
         filter: &ResolvedFilter,
-    ) -> Result<Vec<(&'static str, Vec<String>)>> {
+    ) -> Result<Vec<(&'static str, String, Vec<String>)>> {
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let unfiltered = filter.is_unfiltered();
         let mut cost_sum_binds = vec![SqlValue::Null; 3];
         cost_sum_binds.extend(pred_params.clone());
         let mut cost_proj_binds = cost_sum_binds.clone();
         cost_proj_binds.push(SqlValue::Integer(10));
         let mut sessions_binds = pred_params.clone();
         sessions_binds.push(SqlValue::Integer(20));
+        let mut median_binds = pred_params.clone();
+        median_binds.extend([SqlValue::Integer(1), SqlValue::Integer(0)]);
+        let tools_binds = if unfiltered {
+            vec![SqlValue::Integer(10)]
+        } else {
+            cost_proj_binds.clone()
+        };
+        let file_mods_binds = if unfiltered {
+            vec![SqlValue::Null, SqlValue::Null, SqlValue::Integer(10)]
+        } else {
+            let mut b = vec![SqlValue::Null; 5];
+            b.extend(pred_params.clone());
+            b.push(SqlValue::Integer(10));
+            b
+        };
 
         let queries: Vec<(&'static str, String, Vec<SqlValue>)> = vec![
             (
@@ -316,10 +364,35 @@ impl IndexStore {
                 Self::sql_summary_most_recent(&pred),
                 pred_params.clone(),
             ),
+            (
+                "summary_median_turn",
+                Self::sql_summary_median_turn(unfiltered, &pred),
+                median_binds,
+            ),
+            (
+                "summary_pr_count",
+                Self::sql_summary_pr_count(unfiltered, &pred),
+                pred_params.clone(),
+            ),
+            (
+                "summary_files_count",
+                Self::sql_summary_files_count(unfiltered, &pred),
+                pred_params.clone(),
+            ),
+            (
+                "tools_aggregate",
+                Self::sql_tools_aggregate(unfiltered, &pred, true),
+                tools_binds,
+            ),
+            (
+                "file_mods",
+                Self::sql_file_mods_top(unfiltered, &pred),
+                file_mods_binds,
+            ),
             ("host_status", Self::sql_host_status(&pred), pred_params),
             (
                 "v14_backfill",
-                super::super::migrate::V14_BACKFILL_SQL.to_string(),
+                super::super::migrate::v14_backfill_sql(),
                 Vec::new(),
             ),
         ];
@@ -329,7 +402,7 @@ impl IndexStore {
             let plan = stmt
                 .query_map(params_from_iter(binds), |r| r.get::<_, String>(3))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            out.push((name, plan));
+            out.push((name, sql, plan));
         }
         Ok(out)
     }

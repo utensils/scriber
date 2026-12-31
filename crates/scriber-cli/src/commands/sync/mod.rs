@@ -37,6 +37,7 @@ pub struct SyncOptions<'a> {
     pub reassign_host: Option<&'a str>,
     pub path_prefix: Option<&'a str>,
     pub vacuum: bool,
+    pub repair_rollups: bool,
     pub json: bool,
     pub filter: &'a ResolvedFilter,
 }
@@ -67,6 +68,17 @@ fn validate_sync_options(opts: &SyncOptions<'_>, read_only_inspect: bool) -> Res
     }
     if opts.all_hosts && has_remotes {
         bail!("--all-hosts cannot be combined with --remote");
+    }
+    if opts.repair_rollups
+        && (has_remotes
+            || has_reassign
+            || opts.rebuild
+            || opts.merge.is_some()
+            || opts.prune_days.is_some())
+    {
+        bail!(
+            "--repair-rollups cannot be combined with --remote, --reassign-host, --rebuild, --merge, or --prune"
+        );
     }
     if opts.rebuild && opts.prune_days.is_some() {
         bail!("--rebuild and --prune cannot be combined");
@@ -258,6 +270,7 @@ fn run_local_sync(
             remote_reports: &[],
             remote_outcomes: &remote_outcomes,
             vacuumed: false,
+            repaired_rollups: None,
         },
     )
 }
@@ -271,7 +284,8 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
         && !opts.rebuild
         && opts.prune_days.is_none()
         && opts.merge.is_none()
-        && !opts.vacuum;
+        && !opts.vacuum
+        && !opts.repair_rollups;
 
     validate_sync_options(&opts, read_only_inspect)?;
 
@@ -293,6 +307,7 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
     let mut remote_outcomes: Vec<RemoteSyncOutcome> = Vec::new();
     let mut explicit_remote_failures: Vec<String> = Vec::new();
     let mut vacuumed = false;
+    let mut repaired_rollups: Option<usize> = None;
 
     if let (Some(new_host), Some(prefix)) = (opts.reassign_host, opts.path_prefix) {
         // H1 + M1 guard (also enforced inside IndexStore::reassign_host_by_path_prefix).
@@ -354,6 +369,19 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
         if !opts.json {
             println!("Pruned {pruned} retained sessions older than {days} days.");
         }
+    } else if opts.repair_rollups {
+        let spinner = ui::Spinner::start("Recomputing materialized rollups...");
+        let res = idx.repair_rollups();
+        spinner.finish();
+        let repaired = res?;
+        repaired_rollups = Some(repaired);
+        if !opts.json {
+            println!(
+                "Recomputed materialized rollups non-destructively ({} drifted {} repaired; retained history preserved).",
+                ui::fmt_count(repaired as u64),
+                ui::plural(repaired as u64, "session", "sessions"),
+            );
+        }
     } else if !read_only_inspect && !opts.vacuum {
         return run_local_sync(&mut idx, all_providers, &opts);
     }
@@ -385,6 +413,7 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
             remote_reports: &remote_reports,
             remote_outcomes: &remote_outcomes,
             vacuumed,
+            repaired_rollups,
         },
     )?;
     if !explicit_remote_failures.is_empty() {

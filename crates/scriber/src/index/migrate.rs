@@ -6,30 +6,27 @@ use rusqlite::params;
 
 use super::IndexStore;
 use super::helpers::{
-    CLAUDEX_TWIN_DEDUP_REVISION, PROJECT_NORMALIZATION_REVISION, compress_message, encode_msg_type,
+    CLAUDEX_TWIN_DEDUP_REVISION, PROJECT_NORMALIZATION_REVISION, SESSION_ROLLUP_COLS_SQL,
+    SESSION_ROLLUP_SELECT_SQL, compress_message, encode_msg_type, logical_key_expr_sql,
     reconcile_codex_copies, refresh_usage_primary,
 };
 use crate::project::ProjectResolver;
 
-pub(super) const V14_BACKFILL_SQL: &str = "UPDATE sessions
-    SET logical_session_key = provider || char(31)
-        || COALESCE(CASE WHEN provider <> 'codex' THEN parent_session_id END,
-                    session_id, file_path),
-        (total_cost_usd, total_input_tokens, total_output_tokens,
-         total_cache_creation_tokens, total_cache_read_tokens,
-         cw_reported, cw_unreported, cw_unknown, models_summary) = (
-        SELECT COALESCE(SUM(cost_usd), 0.0),
-               COALESCE(SUM(input_tokens), 0),
-               COALESCE(SUM(output_tokens), 0),
-               COALESCE(SUM(cache_creation_tokens), 0),
-               COALESCE(SUM(cache_read_tokens), 0),
-               COALESCE(SUM(cache_write_reported), 0),
-               COALESCE(SUM(cache_write_unreported), 0),
-               COUNT(*) - COUNT(cache_write_reported),
-               GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
-        FROM token_usage
-        WHERE session_id = sessions.id
-    )";
+/// Linear O(N) single-pass SQL statement that backfills `logical_session_key`
+/// and all materialized `sessions` token/cost/coverage/model rollups from
+/// `token_usage` via `idx_token_usage_covering`. Shared by v14 migration,
+/// non-destructive `repair_rollups`, and query-plan guardrails.
+pub(super) fn v14_backfill_sql() -> String {
+    let lsk = logical_key_expr_sql("");
+    format!(
+        "UPDATE sessions
+         SET logical_session_key = {lsk},
+             {SESSION_ROLLUP_COLS_SQL} = (
+                 {SESSION_ROLLUP_SELECT_SQL}
+                 WHERE session_id = sessions.id
+             )"
+    )
+}
 
 impl IndexStore {
     /// Rewrite stored `<home>/.claudex/...` paths in `sessions.file_path` and
@@ -328,39 +325,28 @@ impl IndexStore {
     }
 
     fn migrate_to_v14(&self) -> Result<()> {
-        self.add_column_if_missing("sessions", "is_usage_primary", "INTEGER NOT NULL DEFAULT 1")?;
-        self.add_column_if_missing("sessions", "total_cost_usd", "REAL NOT NULL DEFAULT 0.0")?;
-        self.add_column_if_missing(
-            "sessions",
-            "total_input_tokens",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        self.add_column_if_missing(
-            "sessions",
-            "total_output_tokens",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        self.add_column_if_missing(
-            "sessions",
-            "total_cache_creation_tokens",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        self.add_column_if_missing(
-            "sessions",
-            "total_cache_read_tokens",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        self.add_column_if_missing("sessions", "cw_reported", "INTEGER NOT NULL DEFAULT 0")?;
-        self.add_column_if_missing("sessions", "cw_unreported", "INTEGER NOT NULL DEFAULT 0")?;
-        self.add_column_if_missing("sessions", "cw_unknown", "INTEGER NOT NULL DEFAULT 0")?;
-        self.add_column_if_missing("sessions", "models_summary", "TEXT")?;
-        self.add_column_if_missing(
-            "sessions",
-            "logical_session_key",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        self.conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_token_usage_session;
+        let tx = self.conn.unchecked_transaction()?;
+        for (col, decl) in [
+            ("is_usage_primary", "INTEGER NOT NULL DEFAULT 1"),
+            ("total_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+            ("total_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("total_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("total_cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("total_cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("cw_reported", "INTEGER NOT NULL DEFAULT 0"),
+            ("cw_unreported", "INTEGER NOT NULL DEFAULT 0"),
+            ("cw_unknown", "INTEGER NOT NULL DEFAULT 0"),
+            ("models_summary", "TEXT"),
+            ("logical_session_key", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !self.column_exists("sessions", col)? {
+                tx.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {col} {decl};"))?;
+            }
+        }
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_sessions_host;
+             DROP INDEX IF EXISTS idx_sessions_provider;
+             DROP INDEX IF EXISTS idx_token_usage_session;
              DROP INDEX IF EXISTS idx_token_usage_session_model;
              DROP INDEX IF EXISTS idx_tool_calls_session;
              DROP INDEX IF EXISTS idx_tool_calls_session_name;
@@ -392,10 +378,28 @@ impl IndexStore {
              CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
                  ON turn_durations(session_rowid, duration_ms);",
         )?;
-        self.conn.execute_batch(V14_BACKFILL_SQL)?;
-        refresh_usage_primary(&self.conn)?;
+        tx.execute_batch(&v14_backfill_sql())?;
+        refresh_usage_primary(&tx)?;
+        tx.commit()?;
         let _ = self.conn.execute_batch("ANALYZE;");
         Ok(())
+    }
+
+    /// Non-destructively recompute all materialized `sessions` rollup columns,
+    /// `logical_session_key`, and `is_usage_primary` from `token_usage` in a
+    /// single `IMMEDIATE` transaction. Never deletes retained off-disk history.
+    /// Returns the number of drifted sessions repaired.
+    pub fn repair_rollups(&mut self) -> Result<usize> {
+        let _lock = self.acquire_write_lock()?;
+        let drifted = self.check_rollup_drift()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(&v14_backfill_sql())?;
+        refresh_usage_primary(&tx)?;
+        tx.commit()?;
+        self.install_rollup_triggers()?;
+        Ok(drifted)
     }
 
     /// Migrate legacy v1–v8 `messages_fts(session_id, message_type, content, timestamp)`

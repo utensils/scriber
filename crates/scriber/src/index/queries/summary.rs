@@ -33,6 +33,7 @@ impl IndexStore {
         let today_start_ms = local_day_start_ms(today);
         let week_start_ms = local_day_start_ms(week_start);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let unfiltered = filter.is_unfiltered();
 
         let totals =
             self.query_summary_session_totals(today_start_ms, week_start_ms, &pred, &pred_params)?;
@@ -41,12 +42,20 @@ impl IndexStore {
         } else {
             Vec::new()
         };
-        let top_tools =
-            self.query_summary_top_tools(&pred, &pred_params, canonical_tools_and_stops)?;
-        let top_stop_reasons =
-            self.query_summary_top_stop_reasons(&pred, &pred_params, canonical_tools_and_stops)?;
+        let top_tools = self.query_summary_top_tools(
+            unfiltered,
+            &pred,
+            &pred_params,
+            canonical_tools_and_stops,
+        )?;
+        let top_stop_reasons = self.query_summary_top_stop_reasons(
+            unfiltered,
+            &pred,
+            &pred_params,
+            canonical_tools_and_stops,
+        )?;
         let most_recent = self.query_summary_most_recent(&pred, &pred_params);
-        let ext = self.query_summary_extended_metrics(&pred, &pred_params)?;
+        let ext = self.query_summary_extended_metrics(unfiltered, &pred, &pred_params)?;
         let model_distribution = self.query_summary_model_distribution(&pred, pred_params)?;
 
         Ok(SummaryData {
@@ -147,14 +156,17 @@ impl IndexStore {
 
     fn query_summary_top_tools(
         &self,
+        unfiltered: bool,
         pred: &str,
         pred_params: &[SqlValue],
         canonical: bool,
     ) -> Result<Vec<(String, i64)>> {
-        let unfiltered = pred.is_empty();
         if canonical {
             let sql = if unfiltered {
-                "SELECT tool_name, SUM(count) AS total FROM tool_calls GROUP BY tool_name"
+                "SELECT tool_name, SUM(count) AS total
+                 FROM tool_calls
+                 WHERE session_id NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)
+                 GROUP BY tool_name"
                     .to_string()
             } else {
                 format!(
@@ -187,7 +199,12 @@ impl IndexStore {
         }
 
         let sql = if unfiltered {
-            "SELECT tool_name, SUM(count) AS total FROM tool_calls GROUP BY tool_name ORDER BY total DESC LIMIT 5"
+            "SELECT tool_name, SUM(count) AS total
+             FROM tool_calls
+             WHERE session_id NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)
+             GROUP BY tool_name
+             ORDER BY total DESC
+             LIMIT 5"
                 .to_string()
         } else {
             format!(
@@ -211,14 +228,17 @@ impl IndexStore {
 
     fn query_summary_top_stop_reasons(
         &self,
+        unfiltered: bool,
         pred: &str,
         pred_params: &[SqlValue],
         canonical: bool,
     ) -> Result<Vec<(String, i64)>> {
-        let unfiltered = pred.is_empty();
         if canonical {
             let sql = if unfiltered {
-                "SELECT stop_reason, SUM(count) AS total FROM stop_reasons GROUP BY stop_reason"
+                "SELECT stop_reason, SUM(count) AS total
+                 FROM stop_reasons
+                 WHERE session_rowid NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)
+                 GROUP BY stop_reason"
                     .to_string()
             } else {
                 format!(
@@ -251,7 +271,12 @@ impl IndexStore {
         }
 
         let sql = if unfiltered {
-            "SELECT stop_reason, SUM(count) AS total FROM stop_reasons GROUP BY stop_reason ORDER BY total DESC LIMIT 5"
+            "SELECT stop_reason, SUM(count) AS total
+             FROM stop_reasons
+             WHERE session_rowid NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)
+             GROUP BY stop_reason
+             ORDER BY total DESC
+             LIMIT 5"
                 .to_string()
         } else {
             format!(
@@ -305,15 +330,58 @@ impl IndexStore {
             .ok()
     }
 
+    pub(super) fn sql_summary_median_turn(unfiltered: bool, pred: &str) -> String {
+        if unfiltered {
+            "SELECT CAST(duration_ms AS REAL) FROM turn_durations
+             WHERE session_rowid NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)
+             ORDER BY duration_ms ASC LIMIT ? OFFSET ?"
+                .to_string()
+        } else {
+            format!(
+                "SELECT CAST(td.duration_ms AS REAL)
+                 FROM turn_durations td
+                 JOIN sessions s ON s.id = td.session_rowid
+                 WHERE 1 = 1 {pred}
+                 ORDER BY td.duration_ms ASC
+                 LIMIT ? OFFSET ?"
+            )
+        }
+    }
+
+    pub(super) fn sql_summary_pr_count(unfiltered: bool, pred: &str) -> String {
+        if unfiltered {
+            "SELECT COUNT(DISTINCT pr_url) FROM pr_links
+             WHERE session_rowid NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)"
+                .to_string()
+        } else {
+            format!(
+                "SELECT COUNT(DISTINCT pl.pr_url) FROM pr_links pl JOIN sessions s ON s.id = pl.session_rowid WHERE 1 = 1 {pred}"
+            )
+        }
+    }
+
+    pub(super) fn sql_summary_files_count(unfiltered: bool, pred: &str) -> String {
+        if unfiltered {
+            "SELECT COUNT(DISTINCT file_path) FROM file_modifications
+             WHERE session_rowid NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)"
+                .to_string()
+        } else {
+            format!(
+                "SELECT COUNT(DISTINCT fm.file_path) FROM file_modifications fm JOIN sessions s ON s.id = fm.session_rowid WHERE 1 = 1 {pred}"
+            )
+        }
+    }
+
     fn query_summary_extended_metrics(
         &self,
+        unfiltered: bool,
         pred: &str,
         pred_params: &[SqlValue],
     ) -> Result<SummaryExtendedMetrics> {
-        let unfiltered = pred.is_empty();
-        // Extended metrics (unfiltered reads use covering indexes directly with zero `JOIN sessions`).
         let thinking_sql = if unfiltered {
-            "SELECT COALESCE(SUM(thinking_blocks), 0) FROM thinking_usage".to_string()
+            "SELECT COALESCE(SUM(thinking_blocks), 0) FROM thinking_usage
+             WHERE session_rowid NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)"
+                .to_string()
         } else {
             format!(
                 "SELECT COALESCE(SUM(tu.thinking_blocks), 0) FROM thinking_usage tu JOIN sessions s ON s.id = tu.session_rowid WHERE 1 = 1 {pred}"
@@ -329,7 +397,9 @@ impl IndexStore {
             .unwrap_or(0);
 
         let turn_sql = if unfiltered {
-            "SELECT COUNT(*), AVG(CAST(duration_ms AS REAL)) FROM turn_durations".to_string()
+            "SELECT COUNT(*), AVG(CAST(duration_ms AS REAL)) FROM turn_durations
+             WHERE session_rowid NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)"
+                .to_string()
         } else {
             format!(
                 "SELECT COUNT(*), AVG(CAST(td.duration_ms AS REAL)) FROM turn_durations td JOIN sessions s ON s.id = td.session_rowid WHERE 1 = 1 {pred}"
@@ -350,19 +420,7 @@ impl IndexStore {
             let mut med_binds = pred_params.to_vec();
             med_binds.push(SqlValue::Integer(take));
             med_binds.push(SqlValue::Integer(offset));
-            let med_sql = if unfiltered {
-                "SELECT CAST(duration_ms AS REAL) FROM turn_durations ORDER BY duration_ms ASC LIMIT ? OFFSET ?"
-                    .to_string()
-            } else {
-                format!(
-                    "SELECT CAST(td.duration_ms AS REAL)
-                     FROM turn_durations td
-                     JOIN sessions s ON s.id = td.session_rowid
-                     WHERE 1 = 1 {pred}
-                     ORDER BY td.duration_ms ASC
-                     LIMIT ? OFFSET ?"
-                )
-            };
+            let med_sql = Self::sql_summary_median_turn(unfiltered, pred);
             let mut stmt = self.conn.prepare(&med_sql)?;
             let vals: Vec<f64> = stmt
                 .query_map(params_from_iter(med_binds), |row| row.get(0))?
@@ -376,13 +434,7 @@ impl IndexStore {
             None
         };
 
-        let pr_sql = if unfiltered {
-            "SELECT COUNT(DISTINCT pr_url) FROM pr_links".to_string()
-        } else {
-            format!(
-                "SELECT COUNT(DISTINCT pl.pr_url) FROM pr_links pl JOIN sessions s ON s.id = pl.session_rowid WHERE 1 = 1 {pred}"
-            )
-        };
+        let pr_sql = Self::sql_summary_pr_count(unfiltered, pred);
         let pr_count: i64 = self
             .conn
             .query_row(
@@ -392,13 +444,7 @@ impl IndexStore {
             )
             .unwrap_or(0);
 
-        let files_sql = if unfiltered {
-            "SELECT COUNT(DISTINCT file_path) FROM file_modifications".to_string()
-        } else {
-            format!(
-                "SELECT COUNT(DISTINCT fm.file_path) FROM file_modifications fm JOIN sessions s ON s.id = fm.session_rowid WHERE 1 = 1 {pred}"
-            )
-        };
+        let files_sql = Self::sql_summary_files_count(unfiltered, pred);
         let files_modified_count: i64 = self
             .conn
             .query_row(
@@ -425,7 +471,7 @@ impl IndexStore {
         // Compute model distribution from materialized `sessions.models_summary`
         // (zero `token_usage` scan, consistent with `is_usage_primary = 1`).
         let mut mdist_stmt = self.conn.prepare(&format!(
-            r#"SELECT s.project_name || char(31) || s.logical_session_key,
+            r#"SELECT s.logical_session_key,
                       s.models_summary,
                       s.total_cost_usd
                FROM sessions s
@@ -541,7 +587,7 @@ impl IndexStore {
             r#"WITH filtered_sessions AS (
                    SELECT s.id,
                           {bucket_expr} AS bucket,
-                          s.project_name || char(31) || s.logical_session_key AS logical_key,
+                          s.logical_session_key AS logical_key,
                           CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END AS total_cost_usd,
                           CASE WHEN s.is_usage_primary = 1 THEN s.total_input_tokens ELSE 0 END AS total_input_tokens,
                           CASE WHEN s.is_usage_primary = 1 THEN s.total_output_tokens ELSE 0 END AS total_output_tokens,

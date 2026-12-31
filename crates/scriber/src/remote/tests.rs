@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::probe::{MANIFEST_BEGIN, MANIFEST_END, PROBE_BEGIN, PROBE_END};
 use super::*;
 use crate::filter::ProviderKind;
 

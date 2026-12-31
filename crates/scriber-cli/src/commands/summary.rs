@@ -5,7 +5,7 @@ use chrono::{DateTime, Datelike, Duration, Local, Utc};
 
 use crate::cli::ResolvedFilter;
 use crate::commands::open_fresh_index;
-use crate::ui;
+use crate::ui::{self, Col, SmartCell, SmartTable};
 use scriber::parser::parse_session;
 use scriber::plan::Plan;
 use scriber::providers::enabled_default;
@@ -27,11 +27,407 @@ pub fn run(
     run_indexed(json, canonical, plan, filter)
 }
 
+struct SummaryRenderData {
+    total_sessions: u64,
+    sessions_today: u64,
+    sessions_this_week: u64,
+    total_cost: f64,
+    week_cost: f64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_write_tokens: u64,
+    cache_read_tokens: u64,
+    top_projects: Vec<(String, u64)>,
+    top_tools: Vec<(String, u64)>,
+    top_stop_reasons: Vec<(String, u64)>,
+    model_distribution: Vec<(String, u64, f64)>,
+    thinking_block_count: u64,
+    turn_p50_ms: Option<f64>,
+    pr_count: u64,
+    files_modified_count: u64,
+    most_recent: Option<MostRecentRender>,
+}
+
+struct MostRecentRender {
+    project: String,
+    timestamp_ms: Option<i64>,
+    session_id: String,
+    model: Option<String>,
+    message_count: u64,
+}
+
+fn fmt_kv_line(label: &str, label_width: usize, value: &str) -> String {
+    let pad = label_width.saturating_sub(ui::char_width(label));
+    format!("  {}{}{value}", ui::note(label), " ".repeat(pad))
+}
+
+fn build_overview_block(data: &SummaryRenderData, plan: Plan) -> String {
+    let mut lines = vec![
+        ui::section_title("Sessions & Cost"),
+        fmt_kv_line(
+            "Total:",
+            15,
+            &ui::emphasis(&ui::fmt_count(data.total_sessions)),
+        ),
+        fmt_kv_line("Today:", 15, &ui::fmt_count(data.sessions_today)),
+        fmt_kv_line("Calendar wk:", 15, &ui::fmt_count(data.sessions_this_week)),
+    ];
+    match plan {
+        Plan::Api => {
+            lines.push(fmt_kv_line(
+                "Total spend:",
+                15,
+                &ui::cost_bold(data.total_cost),
+            ));
+            lines.push(fmt_kv_line("Week spend:", 15, &ui::cost(data.week_cost)));
+        }
+        Plan::FlatMonthly { usd_per_month } => {
+            lines.push(fmt_kv_line(
+                "Plan:",
+                22,
+                &format!("flat-monthly  {}/mo", ui::cost(usd_per_month)),
+            ));
+            lines.push(fmt_kv_line(
+                "API equivalent (all):",
+                22,
+                &ui::cost_bold(data.total_cost),
+            ));
+            lines.push(fmt_kv_line(
+                "API equivalent (wk):",
+                22,
+                &ui::cost(data.week_cost),
+            ));
+            match plan.leverage_this_week(data.week_cost) {
+                Some(lev) => lines.push(fmt_kv_line(
+                    "Leverage this week:",
+                    22,
+                    &format!("{lev:.1}x"),
+                )),
+                None => lines.push(fmt_kv_line(
+                    "Leverage this week:",
+                    22,
+                    &ui::note("— (no usage yet)"),
+                )),
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn build_tokens_block(data: &SummaryRenderData) -> String {
+    let total_tokens =
+        data.input_tokens + data.output_tokens + data.cache_write_tokens + data.cache_read_tokens;
+    let tok = |v: u64, bold: bool| -> String {
+        let s = ui::fmt_tokens(v);
+        if bold {
+            ui::emphasis(&format!("{s:>8}"))
+        } else if v == 0 {
+            ui::note(&format!("{s:>8}"))
+        } else {
+            format!("{s:>8}")
+        }
+    };
+    let lines = [
+        ui::section_title("Tokens"),
+        fmt_kv_line("Input:", 14, &tok(data.input_tokens, false)),
+        fmt_kv_line("Output:", 14, &tok(data.output_tokens, false)),
+        fmt_kv_line("Cache write:", 14, &tok(data.cache_write_tokens, false)),
+        fmt_kv_line("Cache read:", 14, &tok(data.cache_read_tokens, false)),
+        fmt_kv_line("Total:", 14, &tok(total_tokens, true)),
+    ];
+    lines.join("\n")
+}
+
+fn build_activity_line(data: &SummaryRenderData) -> Option<String> {
+    let mut extras = Vec::new();
+    if let Some(med) = data.turn_p50_ms {
+        let secs = med / 1000.0;
+        let val = if secs < 60.0 {
+            format!("{secs:.1}s")
+        } else {
+            format!("{:.1}m", secs / 60.0)
+        };
+        extras.push(format!("p50 turn {val}"));
+    }
+    if data.pr_count > 0 {
+        extras.push(format!("{} PRs", ui::fmt_count(data.pr_count)));
+    }
+    if data.files_modified_count > 0 {
+        extras.push(format!(
+            "{} files",
+            ui::fmt_count(data.files_modified_count)
+        ));
+    }
+    if data.thinking_block_count > 0 {
+        extras.push(format!(
+            "{} thinking blocks",
+            ui::fmt_tokens_compact(data.thinking_block_count)
+        ));
+    }
+    if extras.is_empty() {
+        None
+    } else {
+        Some(extras.join(" · "))
+    }
+}
+
+fn render_summary(data: &SummaryRenderData, plan: Plan, canonical: bool, filter: &ResolvedFilter) {
+    if data.total_sessions == 0 {
+        ui::print_empty_filtered("sessions", None, None, filter);
+        return;
+    }
+
+    let width = ui::term_width();
+    let overview_block = build_overview_block(data, plan);
+    let tokens_block = build_tokens_block(data);
+
+    let left_w = overview_block
+        .lines()
+        .map(ui::visible_width)
+        .max()
+        .unwrap_or(0);
+    let right_w = tokens_block
+        .lines()
+        .map(ui::visible_width)
+        .max()
+        .unwrap_or(0);
+    if left_w + right_w + 4 <= width {
+        println!(
+            "{}",
+            ui::render_two_columns(&overview_block, &tokens_block, 4)
+        );
+    } else {
+        println!("{overview_block}");
+        println!();
+        println!("{tokens_block}");
+    }
+    if let Some(act) = build_activity_line(data) {
+        println!("  {} {}", ui::note("Activity:"), ui::note(&act));
+    }
+
+    let show_bars = !ui::is_piped();
+
+    if !data.top_projects.is_empty() {
+        ui::print_section_header("Top Projects", false);
+        let max_c = data.top_projects.iter().map(|(_, c)| *c).max().unwrap_or(1) as f64;
+        let denom = data.total_sessions.max(1) as f64;
+        let mut cols = vec![
+            Col::flex_project("Project", 18),
+            Col::fixed_right("Sessions"),
+            Col::fixed_right("Sess %").priority(1),
+        ];
+        if show_bars {
+            cols.push(Col::fixed("").priority(2));
+        }
+        let mut table = SmartTable::new(cols);
+        for (proj, count) in &data.top_projects {
+            let pct = *count as f64 / denom * 100.0;
+            let mut cells = vec![
+                SmartCell::project(proj),
+                SmartCell::count(*count),
+                SmartCell::dim(format!("{pct:.1}%")),
+            ];
+            if show_bars {
+                cells.push(SmartCell::pre_styled(
+                    ui::proportion_bar(*count as f64, max_c, 12),
+                    12,
+                ));
+            }
+            table.add_row(cells);
+        }
+        println!("{table}");
+    }
+
+    if !data.model_distribution.is_empty() {
+        ui::print_section_header("Model Distribution", false);
+        let max_cost = data
+            .model_distribution
+            .iter()
+            .map(|(_, _, c)| *c)
+            .fold(0.0f64, f64::max);
+        let denom_cost = data.total_cost.max(1e-9);
+        let mut cols = vec![
+            Col::flex_end("Model", 12).max_width(22),
+            Col::fixed_right("Sessions"),
+            Col::fixed_right("Cost"),
+            Col::fixed_right("Cost %").priority(1),
+        ];
+        if show_bars {
+            cols.push(Col::fixed("").priority(2));
+        }
+        let mut table = SmartTable::new(cols);
+        for (model, sessions, c) in &data.model_distribution {
+            let pct = *c / denom_cost * 100.0;
+            let mut cells = vec![
+                SmartCell::model(model),
+                SmartCell::count(*sessions),
+                SmartCell::cost(*c),
+                SmartCell::dim(format!("{pct:.1}%")),
+            ];
+            if show_bars {
+                cells.push(SmartCell::pre_styled(
+                    ui::proportion_bar(*c, max_cost, 12),
+                    12,
+                ));
+            }
+            table.add_row(cells);
+        }
+        println!("{table}");
+    }
+
+    let tools_block = if !data.top_tools.is_empty() {
+        let max_c = data.top_tools.iter().map(|(_, c)| *c).max().unwrap_or(1) as f64;
+        let mut cols = vec![
+            Col::flex_end("Tool", 12).max_width(24),
+            Col::fixed_right("Calls"),
+        ];
+        if show_bars {
+            cols.push(Col::fixed("").priority(1));
+        }
+        let mut table = SmartTable::new(cols);
+        for (tool, count) in &data.top_tools {
+            let mut cells = vec![SmartCell::tool(tool), SmartCell::count(*count)];
+            if show_bars {
+                cells.push(SmartCell::pre_styled(
+                    ui::proportion_bar(*count as f64, max_c, 10),
+                    10,
+                ));
+            }
+            table.add_row(cells);
+        }
+        Some(format!(
+            "{}\n{}",
+            ui::section_title("Top Tools"),
+            table.render_width(if ui::is_piped() {
+                usize::MAX
+            } else {
+                width.min(44)
+            })
+        ))
+    } else {
+        None
+    };
+
+    let stops_block = if !data.top_stop_reasons.is_empty() {
+        let max_c = data
+            .top_stop_reasons
+            .iter()
+            .map(|(_, c)| *c)
+            .max()
+            .unwrap_or(1) as f64;
+        let mut cols = vec![
+            Col::flex_end("Reason", 12).max_width(22),
+            Col::fixed_right("Count"),
+        ];
+        if show_bars {
+            cols.push(Col::fixed("").priority(1));
+        }
+        let mut table = SmartTable::new(cols);
+        for (reason, count) in &data.top_stop_reasons {
+            let mut cells = vec![
+                SmartCell::styled(reason.clone(), ui::Style::Role),
+                SmartCell::count(*count),
+            ];
+            if show_bars {
+                cells.push(SmartCell::pre_styled(
+                    ui::proportion_bar(*count as f64, max_c, 10),
+                    10,
+                ));
+            }
+            table.add_row(cells);
+        }
+        Some(format!(
+            "{}\n{}",
+            ui::section_title("Top Stop Reasons"),
+            table.render_width(if ui::is_piped() {
+                usize::MAX
+            } else {
+                width.min(44)
+            })
+        ))
+    } else {
+        None
+    };
+
+    match (tools_block, stops_block) {
+        (Some(tb), Some(sb)) => {
+            let tw = tb.lines().map(ui::visible_width).max().unwrap_or(0);
+            let sw = sb.lines().map(ui::visible_width).max().unwrap_or(0);
+            println!();
+            if width >= 92 && tw + sw + 4 <= width {
+                println!("{}", ui::render_two_columns(&tb, &sb, 4));
+            } else {
+                println!("{tb}\n\n{sb}");
+            }
+            if !canonical && has_tool_aliases(&data.top_tools) {
+                ui::print_note_wrapped(
+                    "Tip: use --canonical to merge equivalent tools & stop reasons across harnesses.",
+                );
+            }
+        }
+        (Some(tb), None) => {
+            println!("\n{tb}");
+            if !canonical && has_tool_aliases(&data.top_tools) {
+                ui::print_note_wrapped(
+                    "Tip: use --canonical to merge equivalent tools & stop reasons across harnesses.",
+                );
+            }
+        }
+        (None, Some(sb)) => println!("\n{sb}"),
+        (None, None) => {}
+    }
+
+    if let Some(r) = &data.most_recent {
+        let model = r
+            .model
+            .as_deref()
+            .map(ui::fmt_model_short)
+            .unwrap_or_else(|| "-".to_string());
+        let when = r
+            .timestamp_ms
+            .map(|ms| ui::fmt_timestamp_compact(ms, width))
+            .unwrap_or_else(|| "-".to_string());
+        let line = format!(
+            "{}  {}  {}  {}  {}  {}",
+            ui::section_title("Most Recent:"),
+            ui::project(&r.project),
+            ui::session_id(&r.session_id),
+            ui::model_name(&model),
+            ui::note(&format!("{} msgs", ui::fmt_count(r.message_count))),
+            ui::note(&when),
+        );
+        println!();
+        if ui::visible_width(&line) <= width {
+            println!("{line}");
+        } else {
+            ui::print_section_header("Most Recent Session", true);
+            ui::print_kv("Project:", 12, &ui::project(&r.project));
+            ui::print_kv("Started:", 12, &ui::note(&when));
+            ui::print_kv("Session:", 12, &ui::session_id(&r.session_id));
+            ui::print_kv("Model:", 12, &ui::model_name(&model));
+            ui::print_kv("Messages:", 12, &ui::fmt_count(r.message_count));
+        }
+    }
+}
+
+fn has_tool_aliases(tools: &[(String, u64)]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    for (name, _) in tools {
+        if !seen.insert(canonical_tool_name(name)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_indexed(json: bool, canonical: bool, plan: Plan, filter: &ResolvedFilter) -> Result<()> {
     let providers = enabled_default()?;
     let idx = open_fresh_index(&providers)?;
     let mut data = idx.query_summary(filter)?;
-    if canonical {
+    // Canonicalize tools and stop reasons for human display by default so
+    // `Bash`/`bash`/`exec` and `tool_use`/`toolUse` don't duplicate top-5 slots.
+    let effective_canonical = canonical || !json;
+    if effective_canonical {
         let all_tools = idx.query_all_tools_aggregate(None, filter)?;
         let mut grouped: HashMap<&'static str, i64> = HashMap::new();
         for row in all_tools {
@@ -111,148 +507,66 @@ fn run_indexed(json: bool, canonical: bool, plan: Plan, filter: &ResolvedFilter)
         return Ok(());
     }
 
-    section("Sessions");
-    println!(
-        "  Total:      {}",
-        ui::emphasis(&ui::fmt_count(data.total_sessions as u64))
-    );
-    println!(
-        "  Today:      {}",
-        ui::fmt_count(data.sessions_today as u64)
-    );
-    println!(
-        "  This week:  {}",
-        ui::fmt_count(data.sessions_this_week as u64)
-    );
+    // Use the exact same canonical cross-host/worktree project rollup as
+    // `scriber projects` so Top Projects always has 5 full rows and session
+    // counts agree identically across `stats`, `projects`, and `cost`.
+    let mut rolled =
+        crate::commands::projects::rollup_projects(idx.query_projects(None, filter, usize::MAX)?);
+    rolled.sort_by(|a, b| {
+        b.session_count
+            .cmp(&a.session_count)
+            .then_with(|| {
+                b.cost_usd
+                    .partial_cmp(&a.cost_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    let top_projects_rolled: Vec<(String, u64)> = rolled
+        .into_iter()
+        .take(5)
+        .map(|p| (p.display_name, p.session_count as u64))
+        .collect();
 
-    print_cost_section(plan, data.total_cost, data.week_cost);
-
-    section("Tokens");
-    println!(
-        "  Input:       {}",
-        ui::count(data.total_input_tokens as u64)
-    );
-    println!(
-        "  Output:      {}",
-        ui::count(data.total_output_tokens as u64)
-    );
-    println!(
-        "  Cache write: {}",
-        ui::count(data.total_cache_creation as u64)
-    );
-    println!("  Cache read:  {}", ui::count(data.total_cache_read as u64));
-    println!(
-        "  Total:       {}",
-        ui::emphasis(&ui::count(
-            (data.total_input_tokens
-                + data.total_output_tokens
-                + data.total_cache_creation
-                + data.total_cache_read) as u64,
-        ))
-    );
-
-    section("Top Projects");
-    if data.top_projects.is_empty() {
-        println!("  (none)");
-    } else {
-        for (i, (proj, count)) in data.top_projects.iter().enumerate() {
-            println!(
-                "  {}. {}  {} sessions",
-                i + 1,
-                ui::project(proj),
-                ui::fmt_count(*count as u64)
-            );
-        }
-    }
-
-    section("Top Tools");
-    if data.top_tools.is_empty() {
-        println!("  (none)");
-    } else {
-        for (i, (tool, count)) in data.top_tools.iter().enumerate() {
-            println!(
-                "  {}. {}  {} calls",
-                i + 1,
-                ui::tool_name(tool),
-                ui::fmt_count(*count as u64)
-            );
-        }
-    }
-
-    section("Top Stop Reasons");
-    if data.top_stop_reasons.is_empty() {
-        println!("  (none)");
-    } else {
-        for (i, (reason, count)) in data.top_stop_reasons.iter().enumerate() {
-            println!(
-                "  {}. {}  {}",
-                i + 1,
-                ui::role(reason),
-                ui::fmt_count(*count as u64)
-            );
-        }
-    }
-
-    section("Model Distribution");
-    if data.model_distribution.is_empty() {
-        println!("  (none)");
-    } else {
-        for (model, sessions, c) in &data.model_distribution {
-            println!(
-                "  {}  {} sessions  {}",
-                ui::model_name(model),
-                ui::fmt_count(*sessions as u64),
-                ui::cost(*c)
-            );
-        }
-    }
-
-    section("Metrics");
-    if data.thinking_block_count > 0 {
-        println!(
-            "  Thinking blocks:    {}",
-            ui::fmt_count(data.thinking_block_count as u64)
-        );
-    }
-    if let Some(med) = data.median_turn_duration_ms.or(data.avg_turn_duration_ms) {
-        let secs = med / 1000.0;
-        if secs < 60.0 {
-            println!("  Median turn (p50):  {secs:.1}s");
-        } else {
-            println!("  Median turn (p50):  {:.1}m", secs / 60.0);
-        }
-    }
-    if data.pr_count > 0 {
-        println!(
-            "  PRs linked:         {}",
-            ui::fmt_count(data.pr_count as u64)
-        );
-    }
-    if data.files_modified_count > 0 {
-        println!(
-            "  Files modified:     {}",
-            ui::fmt_count(data.files_modified_count as u64)
-        );
-    }
-
-    if let Some(r) = &data.most_recent {
-        section("Most Recent Session");
-        println!("  Project:   {}", ui::project(&r.project));
-        if let Some(dt) = DateTime::from_timestamp_millis(r.first_timestamp_ms) {
-            println!("  Date:      {}", dt.format("%Y-%m-%d %H:%M UTC"));
-        }
-        let sid: String = r.session_id.chars().take(8).collect();
-        println!("  Session:   {}", ui::session_id(&sid));
-        let model = r
-            .model
-            .as_deref()
-            .map(|m| m.trim_start_matches("claude-").to_string())
-            .unwrap_or_else(|| "-".to_string());
-        println!("  Model:     {}", model);
-        println!("  Messages:  {}", ui::fmt_count(r.message_count as u64));
-    }
-
-    println!();
+    let render = SummaryRenderData {
+        total_sessions: data.total_sessions as u64,
+        sessions_today: data.sessions_today as u64,
+        sessions_this_week: data.sessions_this_week as u64,
+        total_cost: data.total_cost,
+        week_cost: data.week_cost,
+        input_tokens: data.total_input_tokens as u64,
+        output_tokens: data.total_output_tokens as u64,
+        cache_write_tokens: data.total_cache_creation as u64,
+        cache_read_tokens: data.total_cache_read as u64,
+        top_projects: top_projects_rolled,
+        top_tools: data
+            .top_tools
+            .into_iter()
+            .map(|(t, c)| (t, c as u64))
+            .collect(),
+        top_stop_reasons: data
+            .top_stop_reasons
+            .into_iter()
+            .map(|(r, c)| (r, c as u64))
+            .collect(),
+        model_distribution: data
+            .model_distribution
+            .into_iter()
+            .map(|(m, s, c)| (m, s as u64, c))
+            .collect(),
+        thinking_block_count: data.thinking_block_count as u64,
+        turn_p50_ms: data.median_turn_duration_ms.or(data.avg_turn_duration_ms),
+        pr_count: data.pr_count as u64,
+        files_modified_count: data.files_modified_count as u64,
+        most_recent: data.most_recent.map(|r| MostRecentRender {
+            project: r.project,
+            timestamp_ms: Some(r.first_timestamp_ms),
+            session_id: idx.unique_short_session_id(Some(&r.session_id)),
+            model: r.model,
+            message_count: r.message_count as u64,
+        }),
+    };
+    render_summary(&render, plan, effective_canonical, filter);
     Ok(())
 }
 
@@ -464,164 +778,35 @@ fn run_from_files(json: bool, canonical: bool, plan: Plan, filter: &ResolvedFilt
         return Ok(());
     }
 
-    section("Sessions");
-    println!(
-        "  Total:      {}",
-        ui::emphasis(&ui::fmt_count(total_sessions as u64))
-    );
-    println!("  Today:      {}", ui::fmt_count(sessions_today as u64));
-    println!("  This week:  {}", ui::fmt_count(sessions_this_week as u64));
-
-    print_cost_section(plan, total_cost, week_cost);
-
-    section("Tokens");
-    println!("  Input:       {}", ui::count(total_usage.input_tokens));
-    println!("  Output:      {}", ui::count(total_usage.output_tokens));
-    println!(
-        "  Cache write: {}",
-        ui::count(total_usage.cache_creation_tokens)
-    );
-    println!(
-        "  Cache read:  {}",
-        ui::count(total_usage.cache_read_tokens)
-    );
-    println!(
-        "  Total:       {}",
-        ui::emphasis(&ui::count(total_usage.total_tokens()))
-    );
-
-    section("Top Projects");
-    if top_projects.is_empty() {
-        println!("  (none)");
-    } else {
-        for (i, (proj, count)) in top_projects.iter().enumerate() {
-            println!(
-                "  {}. {}  {} sessions",
-                i + 1,
-                ui::project(proj),
-                ui::fmt_count(*count as u64)
-            );
-        }
-    }
-
-    section("Top Tools");
-    if top_tools.is_empty() {
-        println!("  (none)");
-    } else {
-        for (i, (tool, count)) in top_tools.iter().enumerate() {
-            println!(
-                "  {}. {}  {} calls",
-                i + 1,
-                ui::tool_name(tool),
-                ui::fmt_count(*count)
-            );
-        }
-    }
-
-    section("Top Stop Reasons");
-    if top_stop_reasons.is_empty() {
-        println!("  (none)");
-    } else {
-        for (i, (reason, count)) in top_stop_reasons.iter().enumerate() {
-            println!(
-                "  {}. {}  {}",
-                i + 1,
-                ui::role(reason),
-                ui::fmt_count(*count)
-            );
-        }
-    }
-
-    section("Model Distribution");
-    if model_distribution.is_empty() {
-        println!("  (none)");
-    } else {
-        for (model, sessions, c) in &model_distribution {
-            println!(
-                "  {}  {} sessions  {}",
-                ui::model_name(model),
-                ui::fmt_count(*sessions),
-                ui::cost(*c)
-            );
-        }
-    }
-
-    section("Metrics");
-    if thinking_block_count > 0 {
-        println!(
-            "  Thinking blocks:    {}",
-            ui::fmt_count(thinking_block_count)
-        );
-    }
-    if let Some(med) = median_turn_duration_ms.or(avg_turn_duration_ms) {
-        let secs = med / 1000.0;
-        if secs < 60.0 {
-            println!("  Median turn (p50):  {secs:.1}s");
-        } else {
-            println!("  Median turn (p50):  {:.1}m", secs / 60.0);
-        }
-    }
-    if !pr_urls.is_empty() {
-        println!(
-            "  PRs linked:         {}",
-            ui::fmt_count(pr_urls.len() as u64)
-        );
-    }
-    if !files_modified.is_empty() {
-        println!(
-            "  Files modified:     {}",
-            ui::fmt_count(files_modified.len() as u64)
-        );
-    }
-
-    if let Some(r) = &most_recent {
-        section("Most Recent Session");
-        println!("  Project:   {}", ui::project(&r.project));
-        println!("  Date:      {}", r.date.format("%Y-%m-%d %H:%M UTC"));
-        let sid: String = r.session_id.chars().take(8).collect();
-        println!("  Session:   {}", ui::session_id(&sid));
-        let model = r
-            .model
-            .as_deref()
-            .map(|m| m.trim_start_matches("claude-").to_string())
-            .unwrap_or_else(|| "-".to_string());
-        println!("  Model:     {}", model);
-        println!("  Messages:  {}", ui::fmt_count(r.message_count as u64));
-    }
-
-    println!();
+    let render = SummaryRenderData {
+        total_sessions: total_sessions as u64,
+        sessions_today: sessions_today as u64,
+        sessions_this_week: sessions_this_week as u64,
+        total_cost,
+        week_cost,
+        input_tokens: total_usage.input_tokens,
+        output_tokens: total_usage.output_tokens,
+        cache_write_tokens: total_usage.cache_creation_tokens,
+        cache_read_tokens: total_usage.cache_read_tokens,
+        top_projects: top_projects
+            .into_iter()
+            .map(|(p, c)| (p, c as u64))
+            .collect(),
+        top_tools,
+        top_stop_reasons,
+        model_distribution,
+        thinking_block_count,
+        turn_p50_ms: median_turn_duration_ms.or(avg_turn_duration_ms),
+        pr_count: pr_urls.len() as u64,
+        files_modified_count: files_modified.len() as u64,
+        most_recent: most_recent.map(|r| MostRecentRender {
+            project: r.project,
+            timestamp_ms: Some(r.date.timestamp_millis()),
+            session_id: ui::fmt_short_id(Some(&r.session_id)),
+            model: r.model,
+            message_count: r.message_count as u64,
+        }),
+    };
+    render_summary(&render, plan, canonical, filter);
     Ok(())
-}
-
-fn section(title: &str) {
-    println!("\n{}", ui::section_title(title));
-    println!("{}", "─".repeat(title.len()));
-}
-
-/// Render the human-readable cost section, plan-aware. Under `Plan::Api`
-/// this is the historical "All time / This week" pair. Under
-/// `Plan::FlatMonthly` it adds the user's flat rate, the API-equivalent
-/// figures, and the calendar-week leverage multiple. Leverage math is
-/// delegated to `Plan::leverage_this_week` so the JSON output and this
-/// text output share a single source of truth.
-fn print_cost_section(plan: Plan, total_api: f64, week_api: f64) {
-    section("Cost (estimated)");
-    match plan {
-        Plan::Api => {
-            println!("  All time:   {}", ui::cost(total_api));
-            println!("  This week:  {}", ui::cost(week_api));
-        }
-        Plan::FlatMonthly { usd_per_month } => {
-            println!(
-                "  Plan:                 flat-monthly  {}/mo",
-                ui::cost(usd_per_month)
-            );
-            println!("  API equivalent (all): {}", ui::cost(total_api));
-            println!("  API equivalent (wk):  {}", ui::cost(week_api));
-            match plan.leverage_this_week(week_api) {
-                Some(lev) => println!("  Leverage this week:   {lev:.1}x"),
-                None => println!("  Leverage this week:   —  (no usage yet)"),
-            }
-        }
-    }
 }

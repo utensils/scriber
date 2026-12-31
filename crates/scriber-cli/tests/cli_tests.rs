@@ -1545,10 +1545,10 @@ fn provider_timeline_budget_and_activity_reports_render_text() {
         "Sessions",
         "Cost",
         "Tokens",
-        "Recent sessions",
+        "Recent Sessions",
         "Recent PRs",
-        "Hot files",
-        "Slow projects",
+        "Hot Files",
+        "Slow Projects",
     ] {
         assert!(
             activity_text.contains(label),
@@ -1699,13 +1699,14 @@ fn cost_total_matches_models_and_is_limit_invariant() {
         "TOTAL must be limit-invariant"
     );
 
-    // Truncation caption appears only when rows are limited below the full set.
-    let limited_out = stdout_of(&cost_limited);
+    // Truncation caption appears on stderr when piped (keeping stdout pure tabular data).
+    let limited_err = stderr_of(&cost_limited);
     assert!(
-        limited_out.contains("Showing top 1 of 2 projects"),
-        "expected truncation caption, got:\n{limited_out}"
+        limited_err.contains("Showing top 1 of 2 projects"),
+        "expected truncation caption on stderr, got:\n{limited_err}"
     );
-    assert!(!stdout_of(&cost_full).contains("Showing top"));
+    assert!(!stdout_of(&cost_limited).contains("Showing top"));
+    assert!(!stderr_of(&cost_full).contains("Showing top"));
 }
 
 #[test]
@@ -1745,10 +1746,10 @@ fn cost_caption_counts_zero_usage_projects_in_the_population() {
     // Three projects (alpha, beta paid + gamma at $0); `--limit 2` hides one.
     let out = run(home.path(), &["cost", "--limit", "2"]);
     assert!(out.status.success());
-    let text = stdout_of(&out);
+    let text = stderr_of(&out);
     assert!(
         text.contains("Showing top 2 of 3 projects"),
-        "zero-usage project must be counted in the caption population:\n{text}"
+        "zero-usage project must be counted in the caption population on stderr:\n{text}"
     );
 }
 
@@ -1995,7 +1996,8 @@ fn search_no_matches_is_quiet() {
     let home = fixture_home();
     let out = run(home.path(), &["search", "this-string-does-not-exist-xyz"]);
     assert!(out.status.success());
-    assert!(stdout_of(&out).contains("No matches"));
+    assert!(stdout_of(&out).trim().is_empty());
+    assert!(stderr_of(&out).contains("No matches"));
 }
 
 #[test]
@@ -3719,7 +3721,7 @@ fn cost_empty_budget_and_conflicting_stats_flags_are_rejected() {
     assert!(!conflict_stats.status.success());
     let err = stderr_of(&conflict_stats);
     assert!(
-        err.contains("at most one stats view"),
+        err.contains("cannot be used with") || err.contains("at most one stats view"),
         "expected conflict message, got:\n{err}"
     );
 }

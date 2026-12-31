@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use chrono::DateTime;
 
 use crate::cli::ResolvedFilter;
-use crate::ui;
+use crate::ui::{self, Col, SmartCell, SmartTable};
 use scriber::filter::ProviderKind;
 use scriber::index::MergeReport;
 use scriber::providers::enabled_default;
@@ -109,7 +109,14 @@ pub fn run(opts: SyncOptions<'_>) -> Result<()> {
         );
     }
 
-    let all_providers = enabled_default()?;
+    // For `--deep` inspection, enumerate all 21 configured providers (including
+    // harnesses whose default directory doesn't exist yet) so `--deep` always
+    // shows every checked path instead of returning an empty table.
+    let all_providers = if opts.deep && read_only_inspect {
+        scriber::providers::all_configured(&scriber::config::source_config()?)?
+    } else {
+        enabled_default()?
+    };
     let mut idx = crate::commands::open_index_with_progress()?;
 
     let mut indexed_count: Option<usize> = None;
@@ -557,92 +564,216 @@ fn finish_sync(
             return Ok(());
         }
 
-        let mut ret_table = ui::table();
-        ret_table.set_header(ui::header(["Total", "Live", "Retained", "Archived"]));
-        ui::right_align(&mut ret_table, &[0, 1, 2, 3]);
-        ret_table.add_row([
-            ui::cell_count(retention.total_sessions as u64),
-            ui::cell_count(retention.live_sessions as u64),
-            ui::cell_count(retention.retained_sessions as u64),
-            ui::cell_count(retention.archived_sessions as u64),
+        ui::print_section_header("Index Summary", true);
+        let on_disk_archived = retention
+            .archived_sessions
+            .saturating_sub(retention.retained_sessions);
+        let mut ret_table = SmartTable::new(vec![
+            Col::fixed_right("Total"),
+            Col::fixed_right("Live"),
+            Col::fixed_right("Retained"),
+            Col::fixed_right("Archived"),
+        ]);
+        ret_table.add_row(vec![
+            SmartCell::bold(ui::fmt_count(retention.total_sessions as u64)),
+            SmartCell::good(ui::fmt_count(retention.live_sessions as u64)),
+            SmartCell::count(retention.retained_sessions as u64),
+            SmartCell::count(on_disk_archived as u64),
         ]);
         println!("{ret_table}");
 
-        if host_rows.len() > 1 || host_rows.iter().any(|h| !h.is_local) {
+        if retention.total_sessions == 0 && provider_rows.is_empty() && host_rows.is_empty() {
             println!();
-            let mut htable = ui::table();
-            htable.set_header(ui::header([
-                "Host",
-                "Source",
-                "Providers",
-                "Indexed",
-                "Live",
-                "Retained",
-                "Archived",
-                "Last Sync",
-            ]));
-            ui::right_align(&mut htable, &[3, 4, 5, 6]);
+            ui::print_note_wrapped(
+                "No coding-agent transcripts found in default directories (~/.claude, ~/.codex, ~/.copilot, ~/.gemini, ~/.pi, ~/.omp, ...).",
+            );
+            ui::print_note_wrapped(
+                "Next: run 'scriber sync --status --deep' to inspect all 21 provider paths, or pass '--session-dir <provider>=<path>'.",
+            );
+            return Ok(());
+        }
+
+        if host_rows.len() > 1 || host_rows.iter().any(|h| !h.is_local) {
+            ui::print_section_header("Hosts", false);
+            let show_source = host_rows
+                .iter()
+                .any(|h| !h.is_local && h.ssh_target.as_deref().is_some_and(|t| t != h.host));
+            let mut hcols = vec![Col::fixed("Host")];
+            if show_source {
+                hcols.push(Col::fixed("Source").priority(2));
+            }
+            hcols.extend([
+                Col::flex_list("Providers", 15).max_width(34).priority(1),
+                Col::fixed_right("Indexed"),
+                Col::fixed_right("Live"),
+                Col::fixed_right("Retained").priority(1),
+                Col::fixed_right("Archived").priority(2),
+                Col::fixed_right("Synced").priority(1),
+            ]);
+            let mut htable = SmartTable::new(hcols);
             for h in &host_rows {
+                let host_label = if h.is_local {
+                    format!("{} (local)", h.host)
+                } else {
+                    h.host.clone()
+                };
                 let source = if h.is_local {
                     "local".to_string()
                 } else {
                     h.ssh_target.clone().unwrap_or_else(|| "remote".to_string())
                 };
-                let last_sync = h
+                let synced = h
                     .last_sync
-                    .and_then(|s| DateTime::from_timestamp(s, 0))
-                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                    .map(|s| ui::fmt_relative_age(s * 1_000))
                     .unwrap_or_else(|| "-".to_string());
-                htable.add_row([
-                    ui::cell_host(&h.host),
-                    ui::cell_dim(&source),
-                    ui::cell_plain(h.providers.join(", ")),
-                    ui::cell_count(h.indexed_sessions as u64),
-                    ui::cell_count(h.live_sessions as u64),
-                    ui::cell_count(h.retained_sessions as u64),
-                    ui::cell_count(h.archived_sessions as u64),
-                    ui::cell_dim(&last_sync),
+                let h_superseded = h.archived_sessions.saturating_sub(h.retained_sessions);
+                let mut cells = vec![SmartCell::host(host_label)];
+                if show_source {
+                    cells.push(SmartCell::dim(source));
+                }
+                cells.extend([
+                    SmartCell::provider_list(h.providers.clone()),
+                    SmartCell::count(h.indexed_sessions as u64),
+                    SmartCell::good(ui::fmt_count(h.live_sessions as u64)),
+                    SmartCell::count(h.retained_sessions as u64),
+                    SmartCell::count(h_superseded as u64),
+                    SmartCell::dim(synced),
                 ]);
+                htable.add_row(cells);
             }
             println!("{htable}");
+            htable.print_hidden_hint();
         }
 
         if !provider_rows.is_empty() {
-            println!();
-            let mut table = ui::table();
-            table.set_header(ui::header([
-                "Provider",
-                "Root",
-                "Files",
-                "Indexed",
-                "Live",
-                "Retained",
-                "Archived",
-                "Parse Failures",
-                "Last Sync",
-            ]));
-            ui::right_align(&mut table, &[2, 3, 4, 5, 6, 7]);
+            let show_failures = opts.deep
+                || provider_rows
+                    .iter()
+                    .any(|r| r.parse_failures.unwrap_or(0) > 0);
+            let latest_sync = provider_rows.iter().filter_map(|r| r.last_sync).max();
+            let header_suffix = latest_sync
+                .map(|s| {
+                    format!(
+                        "  {}",
+                        ui::note(&format!("synced {}", ui::fmt_relative_age(s * 1_000)))
+                    )
+                })
+                .unwrap_or_default();
+            println!("\n{}{header_suffix}", ui::section_title("Local Providers"));
+
+            let mut active_rows = Vec::new();
+            let mut empty_names = Vec::new();
             for r in &provider_rows {
-                let last_sync = r
-                    .last_sync
-                    .and_then(|s| DateTime::from_timestamp(s, 0))
-                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-                    .unwrap_or_else(|| "-".to_string());
-                table.add_row([
-                    ui::cell_provider(&r.provider),
-                    ui::cell_dim(&ui::shorten_home(&r.root_dir)),
-                    ui::cell_count(r.discovered_files as u64),
-                    ui::cell_count(r.indexed_sessions as u64),
-                    ui::cell_count(r.live_sessions as u64),
-                    ui::cell_count(r.retained_sessions as u64),
-                    ui::cell_count(r.archived_sessions as u64),
-                    r.parse_failures
-                        .map(|n| ui::cell_count(n as u64))
-                        .unwrap_or_else(|| ui::cell_dim("-")),
-                    ui::cell_dim(&last_sync),
+                if r.discovered_files == 0
+                    && r.indexed_sessions == 0
+                    && r.parse_failures.unwrap_or(0) == 0
+                    && !opts.deep
+                {
+                    empty_names.push(r.provider.clone());
+                } else {
+                    active_rows.push(r);
+                }
+            }
+            if active_rows.is_empty() {
+                active_rows.extend(provider_rows.iter());
+                empty_names.clear();
+            }
+
+            let empty_deep_view = opts.deep
+                && retention.total_sessions == 0
+                && active_rows
+                    .iter()
+                    .all(|r| r.discovered_files == 0 && r.indexed_sessions == 0);
+
+            let mut cols = if empty_deep_view {
+                vec![
+                    Col::fixed("Provider"),
+                    Col::fixed("Status"),
+                    Col::flex_middle("Root", 24).max_width(54),
+                ]
+            } else {
+                let mut c = vec![
+                    Col::fixed("Provider"),
+                    Col::flex_middle("Root", 14).max_width(34).priority(1),
+                ];
+                if opts.deep {
+                    c.push(Col::fixed("Status").priority(1));
+                }
+                c.extend([
+                    Col::fixed_right("Files").priority(1),
+                    Col::fixed_right("Indexed"),
+                    Col::fixed_right("Live"),
+                    Col::fixed_right("Retained").priority(1),
+                    Col::fixed_right("Archived").priority(2),
                 ]);
+                if show_failures {
+                    c.push(Col::fixed_right("Parse Failures"));
+                }
+                c
+            };
+
+            let mut table = SmartTable::new(std::mem::take(&mut cols));
+            for r in &active_rows {
+                let p_superseded = r.archived_sessions.saturating_sub(r.retained_sessions);
+                let mut cells = if empty_deep_view {
+                    vec![
+                        SmartCell::provider(&r.provider),
+                        if r.enabled {
+                            SmartCell::good("found")
+                        } else {
+                            SmartCell::dim("missing")
+                        },
+                        SmartCell::dim(ui::shorten_home(&r.root_dir)),
+                    ]
+                } else {
+                    let mut c = vec![
+                        SmartCell::provider(&r.provider),
+                        SmartCell::dim(ui::shorten_home(&r.root_dir)),
+                    ];
+                    if opts.deep {
+                        c.push(if r.enabled {
+                            SmartCell::good("found")
+                        } else {
+                            SmartCell::dim("missing")
+                        });
+                    }
+                    c.extend([
+                        SmartCell::count(r.discovered_files as u64),
+                        SmartCell::count(r.indexed_sessions as u64),
+                        SmartCell::count(r.live_sessions as u64),
+                        SmartCell::count(r.retained_sessions as u64),
+                        SmartCell::count(p_superseded as u64),
+                    ]);
+                    if show_failures {
+                        c.push(match r.parse_failures {
+                            Some(0) => SmartCell::dim("0"),
+                            Some(n) => SmartCell::bad(ui::fmt_count(n as u64)),
+                            None => SmartCell::dim("-"),
+                        });
+                    }
+                    c
+                };
+                table.add_row(std::mem::take(&mut cells));
             }
             println!("{table}");
+            table.print_hidden_hint();
+            if !opts.deep {
+                let total_known = scriber::filter::ProviderKind::ALL.len();
+                let missing_count = total_known.saturating_sub(provider_rows.len());
+                let hidden_total = empty_names.len() + missing_count;
+                if hidden_total > 0 {
+                    let detail = match (empty_names.len(), missing_count) {
+                        (e, m) if e > 0 && m > 0 => format!("{e} empty, {m} not installed"),
+                        (e, 0) => format!("{e} empty"),
+                        (0, m) => format!("{m} not installed"),
+                        _ => String::new(),
+                    };
+                    ui::print_advisory_note(&format!(
+                        "{hidden_total} inactive {} hidden ({detail}) · --deep for all {total_known}.",
+                        ui::plural(hidden_total as u64, "provider", "providers"),
+                    ));
+                }
+            }
         }
         return Ok(());
     }

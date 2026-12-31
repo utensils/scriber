@@ -20,20 +20,46 @@ use scriber_cli::ui::{self, ColorChoice};
     after_long_help = cli_help::ROOT_EXAMPLES
 )]
 struct Cli {
-    /// Control terminal color output
-    #[arg(long, value_enum, default_value_t = ColorChoice::Auto, global = true)]
+    /// Control terminal color output [auto, always, never]
+    #[arg(
+        long,
+        value_enum,
+        hide_possible_values = true,
+        default_value_t = ColorChoice::Auto,
+        global = true,
+        help_heading = "Global Options"
+    )]
     color: ColorChoice,
 
+    /// Show exact unrounded token counts instead of compact units (K/M/B)
+    #[arg(long, global = true, help_heading = "Global Options")]
+    exact: bool,
+
     /// Read source directories and project overrides from a JSON configuration file
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help_heading = "Global Options"
+    )]
     config: Option<std::path::PathBuf>,
 
     /// Read remote host definitions from a JSON configuration file (default: ~/.scriber/remotes.json)
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help_heading = "Global Options"
+    )]
     remotes_config: Option<std::path::PathBuf>,
 
     /// Add a transcript directory (repeatable, PROVIDER=PATH)
-    #[arg(long, global = true, value_name = "PROVIDER=PATH")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PROVIDER=PATH",
+        help_heading = "Global Options"
+    )]
     session_dir: Vec<String>,
 
     #[command(subcommand)]
@@ -52,7 +78,7 @@ enum Commands {
         #[arg(long)]
         worktrees: bool,
         /// Maximum number of projects to show
-        #[arg(short, long, default_value = "20")]
+        #[arg(short, long, default_value = "20", value_parser = parse_positive_limit)]
         limit: usize,
         /// Output as JSON
         #[arg(long)]
@@ -70,7 +96,7 @@ enum Commands {
         #[arg(long)]
         file: Option<String>,
         /// Maximum number of results to show
-        #[arg(short, long, default_value = "20")]
+        #[arg(short, long, default_value = "20", value_parser = parse_positive_limit)]
         limit: usize,
         /// Output as JSON
         #[arg(long)]
@@ -114,7 +140,7 @@ enum Commands {
         #[arg(short, long)]
         project: Option<String>,
         /// Maximum number of matching messages to show
-        #[arg(short, long, default_value = "20")]
+        #[arg(short, long, default_value = "20", value_parser = parse_positive_limit)]
         limit: usize,
         /// Output as JSON
         #[arg(long)]
@@ -149,7 +175,7 @@ enum Commands {
         /// Filter by project name (substring match on path)
         #[arg(short, long)]
         project: Option<String>,
-        /// Breakdown dimension: project, model, provider, host, session, day, or week
+        /// Breakdown dimension
         #[arg(long, value_enum, default_value_t = CostGroupBy::Project)]
         by: CostGroupBy,
         /// Monthly budget pacing in USD (omit value to use monthly_budget_usd in config.json)
@@ -157,14 +183,15 @@ enum Commands {
             long,
             value_name = "USD",
             num_args = 0..=1,
-            default_missing_value = "__config_budget__"
+            default_missing_value = "__config_budget__",
+            value_parser = validate_budget_arg
         )]
         budget: Option<String>,
         /// Subscription plan (`api` or `flat-monthly:USD`, e.g. `flat-monthly:250`)
         #[arg(long, value_parser = Plan::from_str, default_value = "api")]
         plan: Plan,
         /// Maximum number of results to show
-        #[arg(short, long, default_value = "20")]
+        #[arg(short, long, default_value = "20", value_parser = parse_positive_limit)]
         limit: usize,
         /// Output as JSON
         #[arg(long)]
@@ -182,25 +209,25 @@ enum Commands {
         #[arg(short, long)]
         project: Option<String>,
         /// Show tool call frequency breakdown
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["files", "prs", "turns", "timeline", "activity"])]
         tools: bool,
         /// Show most frequently modified files
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["tools", "prs", "turns", "timeline", "activity"])]
         files: bool,
         /// Show sessions linked to GitHub pull requests
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["tools", "files", "turns", "timeline", "activity"])]
         prs: bool,
         /// Show per-turn duration percentiles (avg, p50, p95, max)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["tools", "files", "prs", "timeline", "activity"])]
         turns: bool,
         /// Show daily usage trend (combine with --weekly for weekly buckets)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["tools", "files", "prs", "turns", "activity"])]
         timeline: bool,
         /// Group timeline buckets by week instead of day
         #[arg(long)]
         weekly: bool,
         /// Show recent sessions, PRs, hot files, and slowest projects
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["tools", "files", "prs", "turns", "timeline"])]
         activity: bool,
         /// Break down --tools per session instead of aggregating
         #[arg(long)]
@@ -215,7 +242,7 @@ enum Commands {
         #[arg(long, value_parser = Plan::from_str, default_value = "api")]
         plan: Plan,
         /// Maximum number of results to show
-        #[arg(short, long, default_value = "20")]
+        #[arg(short, long, default_value = "20", value_parser = parse_positive_limit)]
         limit: usize,
         /// Output as JSON
         #[arg(long)]
@@ -434,12 +461,14 @@ fn main() {
     ui::apply_color_choice(choice);
     let cli = Cli::command()
         .color(clap_color_choice(choice))
+        .term_width(ui::term_width())
         .try_get_matches()
         .and_then(|m| <Cli as clap::FromArgMatches>::from_arg_matches(&m));
     let cli = match cli {
         Ok(cli) => cli,
         Err(e) => render_cli_error(e, choice),
     };
+    ui::set_exact_numbers(cli.exact);
     if let Err(error) = scriber::config::configure_cli(cli.config.as_deref(), &cli.session_dir) {
         eprintln!("error: {error:#}");
         std::process::exit(1);
@@ -659,8 +688,53 @@ fn main() {
         }) => commands::update::run(check, force, version, json, migrated_exe),
     };
     if let Err(e) = result {
-        eprintln!("error: {e:#}");
+        let prefix = if ui::stderr_color_on() {
+            "\x1b[1;31merror:\x1b[0m"
+        } else {
+            "error:"
+        };
+        let msg = format!("{e:#}");
+        let width = ui::term_width();
+        for (idx, para) in msg.split("\n\n").enumerate() {
+            if idx == 0 {
+                eprintln!("{prefix} {para}");
+            } else {
+                eprintln!();
+                for line in para.lines() {
+                    if line.contains('\n') || ui::char_width(line) <= width {
+                        eprintln!("{line}");
+                    } else {
+                        for wrapped in ui::wrap_text(line, width) {
+                            eprintln!("{wrapped}");
+                        }
+                    }
+                }
+            }
+        }
         std::process::exit(1);
+    }
+}
+
+fn parse_positive_limit(raw: &str) -> std::result::Result<usize, String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err("expected an integer >= 1".to_string()),
+    }
+}
+
+fn validate_budget_arg(raw: &str) -> std::result::Result<String, String> {
+    if raw == "__config_budget__" {
+        return Ok(raw.to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("must be a positive USD number".to_string());
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(trimmed.to_string()),
+        Ok(_) => Err("--budget must be greater than 0".to_string()),
+        Err(_) => Err("must be a positive USD number".to_string()),
     }
 }
 
@@ -709,7 +783,9 @@ fn render_cli_error(err: clap::Error, choice: ColorChoice) -> ! {
     }
 
     let code = err.exit_code();
-    let mut cmd = Cli::command().color(clap_color_choice(choice));
+    let mut cmd = Cli::command()
+        .color(clap_color_choice(choice))
+        .term_width(ui::term_width());
     cmd.build();
     let mut scoped = resolve_invoked_command(&cmd).clone();
     let bin = scoped
@@ -718,25 +794,139 @@ fn render_cli_error(err: clap::Error, choice: ColorChoice) -> ! {
         .to_string();
     let usage = scoped.render_usage().to_string();
 
-    let mut out = strip_help_footer(&err.render().to_string());
+    let width = ui::term_width();
+    let plain_err = err.render().to_string();
+    let mut out = if let Some(clean) = format_friendly_clap_error(&err, &plain_err, width) {
+        clean
+    } else {
+        let rendered_err = if ui::stderr_color_on() {
+            err.render().ansi().to_string()
+        } else {
+            plain_err.clone()
+        };
+        strip_help_footer(&rendered_err)
+    };
     if !out.contains("Usage:") {
         out.push_str("\n\n");
         out.push_str(usage.trim_end());
     }
-    out.push_str(&cli_help::error_help_for(&bin));
+    out.push_str(&cli_help::error_help_for_message(&bin, &plain_err));
     out.push_str(&format!("\n\nFor more information, try '{bin} --help'."));
 
     eprintln!("{out}");
     std::process::exit(code);
 }
 
+/// Clean up noisy clap parse errors (`--provider` 184-char possible-values
+/// dumps + bogus fuzzy suggestions, or raw Rust `invalid digit found in string`
+/// on `--limit`) so every error stays <= terminal width and prints values once.
+fn format_friendly_clap_error(err: &clap::Error, plain_err: &str, width: usize) -> Option<String> {
+    use clap::error::{ContextKind, ErrorKind};
+
+    let err_prefix = if ui::stderr_color_on() {
+        "\x1b[1;31merror:\x1b[0m"
+    } else {
+        "error:"
+    };
+
+    if err.kind() == ErrorKind::InvalidValue && plain_err.contains("--provider") {
+        let bad_val = err
+            .get(ContextKind::InvalidValue)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let providers = [
+            "claude",
+            "codex",
+            "copilot",
+            "copilot-vscode",
+            "openclaw",
+            "pi",
+            "omp",
+            "gemini",
+            "opencode",
+            "cline",
+            "roo",
+            "antigravity",
+            "cursor",
+            "goose",
+            "zed",
+            "kilo",
+            "droid",
+            "kiro",
+            "vibe",
+            "crush",
+            "openhands",
+        ];
+        let joined = providers.join(", ");
+        let wrapped = ui::wrap_text(&joined, width.saturating_sub(2).max(40));
+        let mut msg =
+            format!("{err_prefix} invalid provider '{bad_val}' for '--provider <PROVIDER>'");
+        // Suggest a close typo only when edit distance is small (e.g. `clade` -> `claude`,
+        // never `foo` -> `roo`).
+        let bad_lower = bad_val.to_ascii_lowercase();
+        if let Some((&best, dist)) = providers
+            .iter()
+            .map(|p| (p, edit_distance(&bad_lower, p)))
+            .min_by_key(|&(_, d)| d)
+            && dist <= 2
+            && bad_lower.len() >= 4
+        {
+            msg.push_str(&format!("\n\n  tip: did you mean '{best}'?"));
+        }
+        msg.push_str("\n\nAccepted providers:\n");
+        for line in wrapped {
+            msg.push_str("  ");
+            msg.push_str(&line);
+            msg.push('\n');
+        }
+        return Some(msg.trim_end().to_string());
+    }
+
+    if err.kind() == ErrorKind::ValueValidation
+        && plain_err.contains("invalid digit found in string")
+    {
+        let flag = err
+            .get(ContextKind::InvalidArg)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "option".to_string());
+        let bad_val = err
+            .get(ContextKind::InvalidValue)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        return Some(format!(
+            "{err_prefix} invalid value '{bad_val}' for '{flag}': expected an integer >= 1"
+        ));
+    }
+
+    None
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
 /// Walk argv to find the deepest subcommand the user actually invoked, skipping
-/// global flags and their value arguments (`--color`, `--config`, `--session-dir`).
+/// global flags and their value arguments (`--color`, `--config`, `--remotes-config`, `--session-dir`).
 fn resolve_invoked_command(cmd: &clap::Command) -> &clap::Command {
     let mut current = cmd;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if matches!(arg.as_str(), "--color" | "--config" | "--session-dir") {
+        if matches!(
+            arg.as_str(),
+            "--color" | "--config" | "--remotes-config" | "--session-dir"
+        ) {
             let _ = args.next();
             continue;
         }

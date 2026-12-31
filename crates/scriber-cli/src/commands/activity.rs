@@ -2,8 +2,7 @@ use anyhow::Result;
 use chrono::DateTime;
 
 use crate::cli::ResolvedFilter;
-use crate::commands::sessions::format_duration;
-use crate::ui;
+use crate::ui::{self, Col, SmartCell, SmartTable};
 use scriber::providers::enabled_default;
 
 pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
@@ -58,69 +57,113 @@ pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
         return Ok(());
     }
 
-    println!(
-        "Sessions: {}",
-        ui::fmt_count(data.summary.total_sessions as u64)
-    );
-    println!("Cost:     {}", ui::fmt_cost(data.summary.total_cost));
-    println!(
-        "Tokens:   {}",
-        ui::fmt_count(
-            (data.summary.total_input_tokens
-                + data.summary.total_output_tokens
-                + data.summary.total_cache_creation
-                + data.summary.total_cache_read) as u64
-        )
-    );
-    println!();
+    let total_tokens = (data.summary.total_input_tokens
+        + data.summary.total_output_tokens
+        + data.summary.total_cache_creation
+        + data.summary.total_cache_read) as u64;
+    let width = ui::term_width();
 
-    print_sessions(&data.recent_sessions);
-    print_prs(&data.recent_prs);
+    if data.summary.total_sessions == 0
+        && data.recent_sessions.is_empty()
+        && data.recent_prs.is_empty()
+        && data.hot_files.is_empty()
+    {
+        ui::print_empty_filtered("activity", None, None, filter);
+        return Ok(());
+    }
+
+    let mut slow_projects = crate::commands::turns::canonical_turn_stats(&idx, None, filter)?;
+    slow_projects.truncate(limit);
+
+    println!(
+        "{}  Sessions: {}  {}  Cost: {}  {}  Tokens: {}",
+        ui::section_title("Activity"),
+        ui::emphasis(&ui::fmt_count(data.summary.total_sessions as u64)),
+        ui::note("·"),
+        ui::cost_bold(data.summary.total_cost),
+        ui::note("·"),
+        ui::emphasis(&ui::fmt_tokens(total_tokens)),
+    );
+
+    print_sessions(&idx, &data.recent_sessions, width);
+    print_prs(&data.recent_prs, width);
     print_files(&data.hot_files);
-    print_slow(&data.slow_projects);
+    print_slow(&slow_projects);
     Ok(())
 }
 
-fn print_sessions(rows: &[scriber::index::IndexedSession]) {
+fn print_sessions(
+    idx: &scriber::index::IndexStore,
+    rows: &[scriber::index::IndexedSession],
+    width: usize,
+) {
     if rows.is_empty() {
         return;
     }
-    println!("{}", ui::emphasis("Recent sessions"));
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Provider", "Project", "Session", "When", "Model",
-    ]));
+    println!("\n{}", ui::section_title("Recent Sessions"));
+    let show_host = ui::spans_hosts(rows.iter().map(|r| r.host.as_str()));
+    let mut cols = Vec::new();
+    if show_host {
+        cols.push(Col::fixed("Host").priority(2));
+    }
+    cols.push(Col::fixed("Provider"));
+    cols.push(Col::flex_project("Project", 14));
+    cols.push(Col::fixed("Session"));
+    cols.push(Col::fixed("Started").priority(1));
+    cols.push(Col::flex_model("Model", 11).max_width(20).priority(1));
+    cols.push(Col::fixed_right("Cost").priority(1));
+
+    let mut table = SmartTable::new(cols);
     for s in rows {
+        // Display first_timestamp to match sort order (descending) and dashboard/sessions.
         let when = s
-            .last_timestamp_ms
-            .or(s.first_timestamp_ms)
-            .and_then(DateTime::from_timestamp_millis)
-            .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+            .first_timestamp_ms
+            .or(s.last_timestamp_ms)
+            .map(|ms| ui::fmt_timestamp_compact(ms, width))
             .unwrap_or_else(|| "-".to_string());
-        table.add_row([
-            ui::cell_provider(&s.provider),
-            ui::cell_project(&ui::display_project(&s.project_name)),
-            ui::cell_dim(s.session_id.as_deref().unwrap_or("-")),
-            ui::cell_dim(&when),
-            ui::cell_model(s.model.as_deref().unwrap_or("-")),
-        ]);
+        let model = s
+            .model
+            .as_deref()
+            .map(ui::fmt_model_short)
+            .unwrap_or_else(|| "-".to_string());
+        let mut cells = Vec::new();
+        if show_host {
+            cells.push(SmartCell::host(&s.host));
+        }
+        cells.push(SmartCell::provider(&s.provider));
+        cells.push(SmartCell::project(ui::display_project(&s.project_name)));
+        cells.push(SmartCell::session_id(
+            crate::commands::sessions::display_session_selector(
+                idx,
+                s.session_id.as_deref(),
+                &s.file_path,
+            ),
+        ));
+        cells.push(SmartCell::dim(when));
+        cells.push(SmartCell::model(model));
+        cells.push(SmartCell::cost(s.cost_usd));
+        table.add_row(cells);
     }
     println!("{table}");
 }
 
-fn print_prs(rows: &[scriber::index::PrLinkRow]) {
+fn print_prs(rows: &[scriber::index::PrLinkRow], width: usize) {
     if rows.is_empty() {
         return;
     }
-    println!("{}", ui::emphasis("Recent PRs"));
-    let mut table = ui::table();
-    table.set_header(ui::header(["Provider", "Repo", "PR", "When"]));
+    println!("\n{}", ui::section_title("Recent PRs"));
+    let mut table = SmartTable::new(vec![
+        Col::fixed("Provider"),
+        Col::flex_project("Repository", 16),
+        Col::fixed_right("PR"),
+        Col::fixed("Date").priority(1),
+    ]);
     for p in rows {
-        table.add_row([
-            ui::cell_provider(&p.provider),
-            ui::cell_project(&p.pr_repository),
-            ui::cell_dim(&format!("#{}", p.pr_number)),
-            ui::cell_dim(&p.timestamp),
+        table.add_row(vec![
+            SmartCell::provider(&p.provider),
+            SmartCell::project(&p.pr_repository).with_href(&p.pr_url),
+            SmartCell::bold(ui::fmt_pr(p.pr_number)).with_href(&p.pr_url),
+            SmartCell::dim(ui::fmt_rfc3339_compact(&p.timestamp, width)),
         ]);
     }
     println!("{table}");
@@ -130,16 +173,43 @@ fn print_files(rows: &[scriber::index::FileModRow]) {
     if rows.is_empty() {
         return;
     }
-    println!("{}", ui::emphasis("Hot files"));
-    let mut table = ui::table();
-    table.set_header(ui::header(["File", "Edits", "Sessions"]));
-    ui::right_align(&mut table, &[1, 2]);
+    println!("\n{}", ui::section_title("Hot Files"));
+    let show_sessions = rows
+        .iter()
+        .any(|f| f.modification_count != f.distinct_session_count);
+    let mut cols = vec![
+        Col::flex_middle("File Path", 20).max_width(52),
+        Col::fixed_right("Modifications"),
+    ];
+    if show_sessions {
+        cols.push(Col::fixed_right("Sessions"));
+    }
+    cols.push(
+        Col::flex_project("Top Project", 14)
+            .max_width(28)
+            .priority(1),
+    );
+
+    let mut table = SmartTable::new(cols);
     for f in rows {
-        table.add_row([
-            ui::cell_project(&ui::display_project(&f.file_path)),
-            ui::cell_count(f.modification_count as u64),
-            ui::cell_count(f.distinct_session_count as u64),
-        ]);
+        let display_file = crate::commands::files::shorten_file_for_project(
+            &f.file_path,
+            f.top_project.as_deref(),
+        );
+        let top_proj = f
+            .top_project
+            .as_deref()
+            .map(ui::display_project)
+            .unwrap_or_else(|| "-".to_string());
+        let mut cells = vec![
+            SmartCell::project(display_file),
+            SmartCell::count(f.modification_count as u64),
+        ];
+        if show_sessions {
+            cells.push(SmartCell::count(f.distinct_session_count as u64));
+        }
+        cells.push(SmartCell::dim(top_proj));
+        table.add_row(cells);
     }
     println!("{table}");
 }
@@ -148,16 +218,19 @@ fn print_slow(rows: &[scriber::index::TurnStatsRow]) {
     if rows.is_empty() {
         return;
     }
-    println!("{}", ui::emphasis("Slow projects"));
-    let mut table = ui::table();
-    table.set_header(ui::header(["Project", "Turns", "Avg", "P95"]));
-    ui::right_align(&mut table, &[1, 2, 3]);
+    println!("\n{}", ui::section_title("Slow Projects"));
+    let mut table = SmartTable::new(vec![
+        Col::flex_project("Project", 16),
+        Col::fixed_right("Turns"),
+        Col::fixed_right("Avg"),
+        Col::fixed_right("P95"),
+    ]);
     for t in rows {
-        table.add_row([
-            ui::cell_project(&ui::display_project(&t.project)),
-            ui::cell_count(t.turn_count as u64),
-            ui::cell_plain(format_duration(t.avg_duration_ms.round() as u64)),
-            ui::cell_plain(format_duration(t.p95_duration_ms.round() as u64)),
+        table.add_row(vec![
+            SmartCell::project(&t.project),
+            SmartCell::count(t.turn_count as u64),
+            SmartCell::plain(ui::fmt_duration(t.avg_duration_ms.round() as u64)),
+            SmartCell::plain(ui::fmt_duration(t.p95_duration_ms.round() as u64)),
         ]);
     }
     println!("{table}");

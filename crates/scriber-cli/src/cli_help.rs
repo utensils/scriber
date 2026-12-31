@@ -12,10 +12,10 @@ Accepted filter formats:
 pub const ROOT_EXAMPLES: &str = "\
 Examples:
   scriber                              # Instant 7-day executive dashboard
-  scriber projects --worktrees         # Canonical repos with rolled-up worktrees
+  scriber projects --worktrees         # Canonical repos + worktrees
   scriber cost --by model --since 30d  # Spend & tokens by model
   scriber cost --budget 250            # Monthly budget pacing
-  scriber search \"migration\" -l 10     # Full-text search across all 21 providers
+  scriber search \"migration\" -l 10     # Full-text search across harnesses
   scriber stats --prs --since 30d      # Sessions linked to GitHub PRs
   scriber sync --status                # Read-only provider & index health";
 
@@ -47,9 +47,6 @@ Examples:
   scriber search \"todo\" --project scriber --file src/ --json";
 
 pub const COST_EXAMPLES: &str = "\
-Accepted --by values:
-  project (default), model, provider, host, session, day, week
-
 Examples:
   scriber cost --since 30d
   scriber cost --by model --since 30d
@@ -98,8 +95,8 @@ Examples:
   scriber sync --remote all
   scriber sync --status
   scriber sync --status --deep --json
-  scriber sync --merge /path/to/other-machine/index.db --merge-host hal9000
-  scriber sync --reassign-host hal9000 --path-prefix ~/.scriber/sources/hal9000-codex
+  scriber sync --merge /path/to/other/index.db --merge-host hal9000
+  scriber sync --reassign-host hal9000 --path-prefix ~/.scriber/sources/hal9000
   scriber sync --prune 180 --vacuum
   scriber sync --rebuild";
 
@@ -216,14 +213,71 @@ pub fn uses_shared_filters(bin: &str) -> bool {
 }
 
 pub fn error_help_for(bin: &str) -> String {
+    error_help_for_message(bin, "")
+}
+
+/// Build a concise, targeted parse-error hint based on which flag failed
+/// instead of dumping all 21 providers and 10 examples on every typo.
+pub fn error_help_for_message(bin: &str, err_msg: &str) -> String {
     let mut out = String::new();
+    let lower = err_msg.to_ascii_lowercase();
+
     if uses_shared_filters(bin) {
-        out.push_str("\n\n");
-        out.push_str(FILTER_FORMATS);
+        let mut hints = Vec::new();
+        if lower.contains("--since") || lower.contains("--until") {
+            hints.push(
+                "  --since/--until: YYYY-MM-DD, RFC3339, today/yesterday/mtd, or 7d, 12h, 2w, 1mo",
+            );
+        }
+        if lower.contains("--provider") && !lower.contains("possible values:") {
+            hints.push("  --provider: claude, codex, copilot, copilot-vscode, openclaw, pi, omp, gemini,\n              opencode, cline, roo, antigravity, cursor, goose, zed, kilo, droid,\n              kiro, vibe, crush, openhands (comma-separated)");
+        }
+        if lower.contains("--host") {
+            hints.push(
+                "  --host: host label (e.g. hal9000, plato, local; repeatable or comma-separated)",
+            );
+        }
+        if lower.contains("--model") {
+            hints.push("  --model: substring match (e.g. opus, sonnet, gpt-6, gemini-4)");
+        }
+        if !hints.is_empty() {
+            out.push_str("\n\nAccepted format:\n");
+            out.push_str(&hints.join("\n"));
+        }
     }
-    if let Some(examples) = examples_for_bin(bin) {
+
+    if let Some(examples) = concise_examples_for_bin(bin) {
         out.push_str("\n\n");
         out.push_str(examples);
     }
     out
+}
+
+fn concise_examples_for_bin(bin: &str) -> Option<&'static str> {
+    match bin.strip_prefix("scriber ").unwrap_or(bin) {
+        "projects" => Some(
+            "Examples:\n  scriber projects --worktrees --since 30d\n  scriber projects --project scriber --worktrees",
+        ),
+        "sessions" => Some(
+            "Examples:\n  scriber sessions --since 7d\n  scriber sessions --provider claude,codex --limit 10",
+        ),
+        "show" => Some("Examples:\n  scriber show abc12345\n  scriber show abc12345 --messages"),
+        "search" => Some(
+            "Examples:\n  scriber search \"panic\" --since 7d\n  scriber search \"migration\" --role assistant --context 1",
+        ),
+        "cost" => Some(
+            "Examples:\n  scriber cost --since 30d\n  scriber cost --by model --since 30d\n  scriber cost --budget 250",
+        ),
+        "stats" => Some(
+            "Examples:\n  scriber stats --plan flat-monthly:250\n  scriber stats --tools --since 2w\n  scriber stats --timeline --weekly",
+        ),
+        "export" => Some(
+            "Examples:\n  scriber export abc12345\n  scriber export scriber --json --output session.json",
+        ),
+        "sync" => Some(
+            "Examples:\n  scriber sync\n  scriber sync --remote hal9000\n  scriber sync --status",
+        ),
+        "completions" => Some(COMPLETIONS_HELP),
+        other => examples_for_bin(other),
+    }
 }

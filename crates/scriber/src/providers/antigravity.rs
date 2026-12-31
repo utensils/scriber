@@ -259,6 +259,7 @@ impl SessionProvider for AntigravityProvider {
                                     .as_str()
                                     .or_else(|| call["args"]["TargetFile"].as_str())
                                     .or_else(|| call["args"]["path"].as_str())
+                                    .map(|p| p.trim().trim_matches('"').trim_matches('\''))
                                     .filter(|p| !p.is_empty())
                                     && seen_files.insert(fp.to_string())
                                 {

@@ -2,17 +2,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 
 use crate::commands::open_fresh_index;
-use crate::ui;
+use crate::ui::{self, Col, SmartCell, SmartTable};
 use scriber::index::{
     IndexStore, SessionDetail, SessionModelUsageRow, StopReasonRow, StoredMessage, ToolRow,
     TurnStatsRow,
 };
 use scriber::parser::{ModelSessionStats, SessionStats, parse_session};
 use scriber::providers::enabled_default;
-use scriber::stats::{format_duration, percentile_sorted};
+use scriber::stats::percentile_sorted;
 use scriber::store::{
     SessionStore, decode_project_name, display_project_name, find_matching_sessions,
     subagent_transcripts_for,
@@ -65,7 +65,10 @@ pub fn run_show(opts: ShowOptions<'_>) -> Result<()> {
             || opts.host_filter.is_some()
             || opts.messages
         {
-            bail!("no sessions found matching {:?}", opts.selector);
+            bail!(
+                "no sessions found matching {:?}\n\nTry 'scriber sessions' or 'scriber search <query>' to find a session.",
+                opts.selector
+            );
         }
     }
 
@@ -131,81 +134,106 @@ fn render_indexed(
         return Ok(());
     }
 
-    section("Overview");
-    println!("  Host:         {}", detail.host);
-    println!("  Provider:     {}", detail.provider);
-    println!("  Project:      {}", ui::project(&detail.project));
-    println!("  File:         {}", detail.file_path);
-    println!(
-        "  Source:       {}",
-        if detail.present_on_disk {
-            "live"
-        } else {
-            "retained"
+    let width = ui::term_width();
+    let (title_opt, formatted_meta) = parse_extras_display(detail.extras.as_deref());
+    let has_title = if let Some(title) = &title_opt {
+        for line in ui::wrap_text(title, width) {
+            println!("{}", ui::section_title(&line));
         }
+        true
+    } else {
+        false
+    };
+
+    ui::print_section_header("Overview", !has_title);
+    print_kv("Host:", &ui::host(&detail.host));
+    print_kv("Provider:", &ui::provider(&detail.provider));
+    print_kv("Project:", &ui::project(&detail.project));
+    let short_file = ui::shorten_home(&detail.file_path);
+    let file_display = if ui::is_piped() {
+        short_file
+    } else {
+        let max_file_w = width.saturating_sub(17).max(24);
+        ui::truncate_middle(&short_file, max_file_w)
+    };
+    print_kv("File:", &ui::note(&file_display));
+    print_kv(
+        "Source:",
+        &if detail.present_on_disk {
+            ui::good("live")
+        } else {
+            ui::warn("retained")
+        },
     );
-    println!(
-        "  Session:      {}",
-        ui::session_id(short_session_id(detail.session_id.as_deref()))
+    print_kv(
+        "Session:",
+        &ui::session_id(short_session_id(detail.session_id.as_deref())),
     );
-    if let Some(date) = detail
-        .first_timestamp_ms
-        .and_then(DateTime::from_timestamp_millis)
-    {
-        println!("  Started:      {}", date.format("%Y-%m-%d %H:%M UTC"));
+    if let Some(ms) = detail.first_timestamp_ms {
+        let ts = ui::fmt_datetime_local(ms);
+        let rel = ui::fmt_relative_age(ms);
+        if rel == "just now" || rel.ends_with("ago") {
+            print_kv(
+                "Started:",
+                &format!("{ts} {}", ui::note(&format!("({rel})"))),
+            );
+        } else {
+            print_kv("Started:", &ts);
+        }
     }
-    if let Some(date) = detail
-        .last_timestamp_ms
-        .and_then(DateTime::from_timestamp_millis)
-    {
-        println!("  Last activity: {}", date.format("%Y-%m-%d %H:%M UTC"));
+    if let Some(ms) = detail.last_timestamp_ms {
+        print_kv("Last activity:", &ui::fmt_datetime_local(ms));
     }
-    println!(
-        "  Duration:     {}",
-        format_duration(detail.duration_ms as u64)
+    print_kv("Duration:", &ui::fmt_duration(detail.duration_ms as u64));
+    print_kv("Messages:", &ui::fmt_count(detail.message_count as u64));
+    print_kv(
+        "Model:",
+        &ui::model_name(
+            &detail
+                .model
+                .as_deref()
+                .map(display_session_model)
+                .unwrap_or_else(|| "-".to_string()),
+        ),
     );
-    println!(
-        "  Messages:     {}",
-        ui::fmt_count(detail.message_count as u64)
-    );
-    println!(
-        "  Model:        {}",
-        detail
-            .model
-            .as_deref()
-            .map(display_session_model)
-            .unwrap_or_else(|| "-".to_string())
-    );
-    println!("  Cost:         {}", ui::cost(detail.cost_usd));
-    if !detail.subagent_files.is_empty() {
-        println!(
-            "  Subagents:    {}",
-            ui::fmt_count(detail.subagent_files.len() as u64)
+    print_kv("Cost:", &ui::cost(detail.cost_usd));
+    if detail.thinking_block_count > 0 {
+        let n = detail.thinking_block_count as u64;
+        print_kv(
+            "Thinking:",
+            &format!("{} {}", ui::fmt_count(n), ui::plural(n, "block", "blocks")),
         );
     }
-    if let Some(extras) = &detail.extras {
-        println!("  Metadata:     {extras}");
+    if !detail.subagent_files.is_empty() {
+        print_kv(
+            "Subagents:",
+            &ui::fmt_count(detail.subagent_files.len() as u64),
+        );
+    }
+    if let Some(meta_str) = formatted_meta {
+        let meta_display = if ui::is_piped() {
+            meta_str
+        } else {
+            let max_meta_w = width.saturating_sub(17).max(24);
+            ui::truncate_end(&meta_str, max_meta_w)
+        };
+        print_kv("Metadata:", &ui::note(&meta_display));
     }
 
-    print_tokens(
-        detail.input_tokens as u64,
-        detail.output_tokens as u64,
-        detail.cache_creation_tokens as u64,
-        detail.cache_read_tokens as u64,
-    );
+    if detail.model_usage.len() != 1 {
+        print_tokens(
+            detail.input_tokens as u64,
+            detail.output_tokens as u64,
+            detail.cache_creation_tokens as u64,
+            detail.cache_read_tokens as u64,
+        );
+    }
 
     if !detail.model_usage.is_empty() {
         print_models_indexed(&detail.model_usage);
     }
     if let Some(turn_stats) = &detail.turn_stats {
         print_turn_stats(turn_stats);
-    }
-    if detail.thinking_block_count > 0 {
-        section("Thinking");
-        println!(
-            "  Blocks: {}",
-            ui::fmt_count(detail.thinking_block_count as u64)
-        );
     }
     print_tools(&detail.tools);
     print_files(&detail.files_modified);
@@ -224,7 +252,7 @@ fn render_indexed(
                 let ts = m
                     .timestamp_ms
                     .and_then(DateTime::from_timestamp_millis)
-                    .map(|d| format!(" [{}]", d.format("%H:%M:%S")))
+                    .map(|d| format!(" [{}]", d.with_timezone(&Local).format("%H:%M:%S")))
                     .unwrap_or_default();
                 println!("  {}{}", ui::role(&m.message_type), ui::timestamp(&ts));
                 for line in m.content.lines() {
@@ -260,63 +288,70 @@ fn render_from_file(
         return Ok(());
     }
 
-    section("Overview");
-    println!("  Project:      {}", ui::project(project));
-    println!("  File:         {}", path.display());
-    println!(
-        "  Session:      {}",
-        ui::session_id(short_session_id(
+    let width = ui::term_width();
+    ui::print_section_header("Overview", true);
+    print_kv("Project:", &ui::project(project));
+    let short_file = ui::shorten_home(&path.display().to_string());
+    let max_file_w = width.saturating_sub(17).max(24);
+    print_kv(
+        "File:",
+        &ui::note(&ui::truncate_middle(&short_file, max_file_w)),
+    );
+    print_kv(
+        "Session:",
+        &ui::session_id(short_session_id(
             stats
                 .session_id
                 .as_deref()
-                .or_else(|| path.file_stem().and_then(|s| s.to_str()))
-        ))
+                .or_else(|| path.file_stem().and_then(|s| s.to_str())),
+        )),
     );
     if let Some(date) = stats.first_timestamp {
-        println!("  Started:      {}", date.format("%Y-%m-%d %H:%M UTC"));
+        print_kv("Started:", &ui::fmt_datetime_local(date.timestamp_millis()));
     }
     if let Some(date) = stats.last_timestamp {
-        println!("  Last activity: {}", date.format("%Y-%m-%d %H:%M UTC"));
-    }
-    println!(
-        "  Duration:     {}",
-        format_duration(stats.total_duration_ms)
-    );
-    println!(
-        "  Messages:     {}",
-        ui::fmt_count(stats.message_count as u64)
-    );
-    println!(
-        "  Model:        {}",
-        model_label
-            .as_deref()
-            .map(display_session_model)
-            .unwrap_or_else(|| "-".to_string())
-    );
-    println!("  Cost:         {}", ui::cost(stats.cost_usd()));
-    if !subagent_files.is_empty() {
-        println!(
-            "  Subagents:    {}",
-            ui::fmt_count(subagent_files.len() as u64)
+        print_kv(
+            "Last activity:",
+            &ui::fmt_datetime_local(date.timestamp_millis()),
         );
     }
-
-    print_tokens(
-        stats.usage.input_tokens,
-        stats.usage.output_tokens,
-        stats.usage.cache_creation_tokens,
-        stats.usage.cache_read_tokens,
+    print_kv("Duration:", &ui::fmt_duration(stats.total_duration_ms));
+    print_kv("Messages:", &ui::fmt_count(stats.message_count as u64));
+    print_kv(
+        "Model:",
+        &ui::model_name(
+            &model_label
+                .as_deref()
+                .map(display_session_model)
+                .unwrap_or_else(|| "-".to_string()),
+        ),
     );
+    print_kv("Cost:", &ui::cost(stats.cost_usd()));
+    if stats.thinking_block_count > 0 {
+        let n = stats.thinking_block_count;
+        print_kv(
+            "Thinking:",
+            &format!("{} {}", ui::fmt_count(n), ui::plural(n, "block", "blocks")),
+        );
+    }
+    if !subagent_files.is_empty() {
+        print_kv("Subagents:", &ui::fmt_count(subagent_files.len() as u64));
+    }
+
+    if stats.model_usage.len() != 1 {
+        print_tokens(
+            stats.usage.input_tokens,
+            stats.usage.output_tokens,
+            stats.usage.cache_creation_tokens,
+            stats.usage.cache_read_tokens,
+        );
+    }
 
     if !stats.model_usage.is_empty() {
         print_models_file(&stats.model_usage);
     }
     if let Some(turn_stats) = build_turn_stats(project, &stats.turn_durations) {
         print_turn_stats(&turn_stats);
-    }
-    if stats.thinking_block_count > 0 {
-        section("Thinking");
-        println!("  Blocks: {}", ui::fmt_count(stats.thinking_block_count));
     }
 
     let tools = tool_rows_from_names(&stats.tool_names);
@@ -341,7 +376,10 @@ fn resolve_one_session(
     let all_files = store.all_session_files(project_filter)?;
     let matches = find_matching_sessions(&all_files, selector);
     match matches.as_slice() {
-        [] => bail!("no sessions found matching {:?}", selector),
+        [] => bail!(
+            "no sessions found matching {:?}\n\nTry 'scriber sessions' or 'scriber search <query>' to find a session.",
+            selector
+        ),
         [single] => Ok((single.0.clone(), single.1.clone())),
         many => {
             let mut preview = Vec::new();
@@ -382,24 +420,72 @@ fn resolve_indexed_session(
         let local = idx.local_host();
         matches.retain(|row| row.host == norm || (norm == "local" && row.host == local));
     }
+    // When a parent session has Claude subagent transcripts sharing its UUID,
+    // selecting the shared UUID should open the parent session directly (which
+    // already lists its subagents) instead of failing as ambiguous.
+    if matches.len() > 1 {
+        let first_sid = matches[0].session_id.as_deref();
+        if first_sid.is_some() && matches.iter().all(|m| m.session_id.as_deref() == first_sid) {
+            let parents: Vec<_> = matches
+                .iter()
+                .filter(|m| !is_subagent_file(&m.file_path))
+                .cloned()
+                .collect();
+            if parents.len() == 1 {
+                matches = parents;
+            }
+        }
+    }
+
     let selected = match matches.as_slice() {
         [] => return Ok(None),
         [single] => single,
         many => {
+            let shown = many.len().min(8);
             let mut preview = Vec::new();
-            for row in many.iter().take(8) {
+            let mut has_subagents = false;
+            for row in many.iter().take(shown) {
+                let date = row
+                    .first_timestamp_ms
+                    .map(ui::fmt_date_local)
+                    .unwrap_or_else(|| "-".to_string());
+                let stem = Path::new(&row.file_path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let is_sub = is_subagent_file(&row.file_path);
+                if is_sub {
+                    has_subagents = true;
+                }
+                let display_id = if is_sub && !stem.is_empty() {
+                    stem
+                } else {
+                    idx.unique_short_session_id(row.session_id.as_deref())
+                };
+                let proj = ui::truncate_project(&ui::display_project(&row.project_name), 24);
                 preview.push(format!(
-                    "{}  {}  {}  {}",
-                    short_session_id(row.session_id.as_deref()),
-                    row.host,
-                    row.provider,
-                    ui::display_project(&row.project_name),
+                    "  {display_id:<18}  {:<10}  {:<11}  {proj:<24}  {date}",
+                    ui::truncate_end(&row.host, 10),
+                    ui::truncate_end(&row.provider, 11),
                 ));
             }
+            let suffix = if many.len() > shown {
+                format!(
+                    "\n  ... and {} more",
+                    ui::fmt_count((many.len() - shown) as u64)
+                )
+            } else {
+                String::new()
+            };
+            let hint = if has_subagents {
+                "pass an agent-… ID, a longer ID prefix, --host, or --provider"
+            } else {
+                "pass a longer ID prefix, --host, or --provider"
+            };
             bail!(
-                "selector {:?} matched {} sessions; refine it (e.g. with --host or --provider):\n{}",
+                "selector {:?} matched {} sessions (showing {shown}); {hint}:\n{}{suffix}",
                 selector,
-                many.len(),
+                ui::fmt_count(many.len() as u64),
                 preview.join("\n")
             )
         }
@@ -407,6 +493,16 @@ fn resolve_indexed_session(
     Ok(idx
         .query_session_detail(&selected.file_path)?
         .map(|detail| (selected.rowid, detail)))
+}
+
+fn is_subagent_file(file_path: &str) -> bool {
+    if file_path.contains("/subagents/") || file_path.contains("\\subagents\\") {
+        return true;
+    }
+    Path::new(file_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.starts_with("agent-"))
 }
 
 fn indexed_json(detail: &SessionDetail) -> serde_json::Value {
@@ -610,38 +706,88 @@ fn build_turn_stats(project: &str, turns: &[(u64, String)]) -> Option<TurnStatsR
     })
 }
 
+fn print_kv(label: &str, value: &str) {
+    ui::print_kv(label, 15, value);
+}
+
+fn parse_extras_display(raw: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(s) else {
+        return (None, Some(s.to_string()));
+    };
+    let Some(obj) = val.as_object() else {
+        return (None, Some(s.to_string()));
+    };
+    let title = obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToString::to_string);
+    let mut pairs = Vec::new();
+    for (k, v) in obj {
+        if k == "title" {
+            continue;
+        }
+        let v_str = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => continue,
+            other => other.to_string(),
+        };
+        pairs.push(format!("{k}={v_str}"));
+    }
+    let meta = if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join(" · "))
+    };
+    (title, meta)
+}
+
 fn print_tokens(input: u64, output: u64, cache_write: u64, cache_read: u64) {
+    let total = input + output + cache_write + cache_read;
     section("Tokens");
-    println!("  Input:       {}", ui::count(input));
-    println!("  Output:      {}", ui::count(output));
-    println!("  Cache write: {}", ui::count(cache_write));
-    println!("  Cache read:  {}", ui::count(cache_read));
-    println!(
-        "  Total:       {}",
-        ui::emphasis(&ui::count(input + output + cache_write + cache_read))
-    );
+    print_token_line("Input:", input, false);
+    print_token_line("Output:", output, false);
+    print_token_line("Cache write:", cache_write, false);
+    print_token_line("Cache read:", cache_read, false);
+    print_token_line("Total:", total, true);
+}
+
+fn print_token_line(label: &str, value: u64, bold: bool) {
+    let formatted = ui::fmt_tokens(value);
+    let val = if bold {
+        ui::emphasis(&format!("{formatted:>8}"))
+    } else if value == 0 {
+        ui::note(&format!("{formatted:>8}"))
+    } else {
+        format!("{formatted:>8}")
+    };
+    ui::print_kv(label, 15, &val);
 }
 
 fn print_models_indexed(rows: &[SessionModelUsageRow]) {
-    section("Models");
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Model",
-        "Msgs",
-        "Input",
-        "Output",
-        "Cache Read",
-        "Cost",
-    ]));
-    ui::right_align(&mut table, &[1, 2, 3, 4, 5]);
+    println!("\n{}", ui::section_title("Models"));
+    let mut table = SmartTable::new(vec![
+        Col::flex_end("Model", 12).max_width(28),
+        Col::fixed_right("Calls"),
+        Col::fixed_right("Input"),
+        Col::fixed_right("Output"),
+        Col::fixed_right("C.Write").priority(1),
+        Col::fixed_right("C.Read").priority(1),
+        Col::fixed_right("Cost"),
+    ]);
     for row in rows {
-        table.add_row([
-            ui::cell_model(&display_session_model(&row.model)),
-            ui::cell_count(row.assistant_message_count as u64),
-            ui::cell_count(row.input_tokens as u64),
-            ui::cell_count(row.output_tokens as u64),
-            ui::cell_count(row.cache_read_tokens as u64),
-            ui::cell_cost(row.cost_usd),
+        table.add_row(vec![
+            SmartCell::model(display_session_model(&row.model)),
+            SmartCell::count(row.assistant_message_count as u64),
+            SmartCell::tokens(row.input_tokens as u64),
+            SmartCell::tokens(row.output_tokens as u64),
+            SmartCell::tokens(row.cache_creation_tokens as u64),
+            SmartCell::tokens(row.cache_read_tokens as u64),
+            SmartCell::cost(row.cost_usd),
         ]);
     }
     println!("{table}");
@@ -652,25 +798,25 @@ fn print_models_file(rows: &std::collections::BTreeMap<String, ModelSessionStats
         model_usage: rows.clone(),
         ..SessionStats::default()
     });
-    section("Models");
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Model",
-        "Msgs",
-        "Input",
-        "Output",
-        "Cache Read",
-        "Cost",
-    ]));
-    ui::right_align(&mut table, &[1, 2, 3, 4, 5]);
+    println!("\n{}", ui::section_title("Models"));
+    let mut table = SmartTable::new(vec![
+        Col::flex_end("Model", 12).max_width(28),
+        Col::fixed_right("Calls"),
+        Col::fixed_right("Input"),
+        Col::fixed_right("Output"),
+        Col::fixed_right("C.Write").priority(1),
+        Col::fixed_right("C.Read").priority(1),
+        Col::fixed_right("Cost"),
+    ]);
     for (model, row) in rows {
-        table.add_row([
-            ui::cell_model(&display_session_model(&model)),
-            ui::cell_count(row.assistant_message_count),
-            ui::cell_count(row.usage.input_tokens),
-            ui::cell_count(row.usage.output_tokens),
-            ui::cell_count(row.usage.cache_read_tokens),
-            ui::cell_cost(
+        table.add_row(vec![
+            SmartCell::model(display_session_model(&model)),
+            SmartCell::count(row.assistant_message_count),
+            SmartCell::tokens(row.usage.input_tokens),
+            SmartCell::tokens(row.usage.output_tokens),
+            SmartCell::tokens(row.usage.cache_creation_tokens),
+            SmartCell::tokens(row.usage.cache_read_tokens),
+            SmartCell::cost(
                 row.usage
                     .cost_with_fast_usage(Some(&model), &row.fast_usage),
             ),
@@ -681,29 +827,52 @@ fn print_models_file(rows: &std::collections::BTreeMap<String, ModelSessionStats
 
 fn print_turn_stats(turn_stats: &TurnStatsRow) {
     section("Turns");
-    println!("  Turns: {}", ui::fmt_count(turn_stats.turn_count as u64));
-    println!(
-        "  Avg / P50 / P95 / Max: {} / {} / {} / {}",
-        format_duration(turn_stats.avg_duration_ms as u64),
-        format_duration(turn_stats.p50_duration_ms as u64),
-        format_duration(turn_stats.p95_duration_ms as u64),
-        format_duration(turn_stats.max_duration_ms as u64),
+    print_kv("Turns:", &ui::fmt_count(turn_stats.turn_count as u64));
+    print_kv(
+        "Avg / P50:",
+        &format!(
+            "{} / {}",
+            ui::fmt_duration(turn_stats.avg_duration_ms as u64),
+            ui::fmt_duration(turn_stats.p50_duration_ms as u64),
+        ),
+    );
+    print_kv(
+        "P95 / Max:",
+        &format!(
+            "{} / {}",
+            ui::fmt_duration(turn_stats.p95_duration_ms as u64),
+            ui::fmt_duration(turn_stats.max_duration_ms as u64),
+        ),
     );
 }
 
 fn print_tools(tools: &[ToolRow]) {
-    section("Tools");
     if tools.is_empty() {
-        println!("  (none)");
         return;
     }
-    for row in tools {
-        println!(
-            "  {}  {}",
-            ui::tool_name(&row.tool_name),
-            ui::fmt_count(row.count as u64)
-        );
+    println!("\n{}", ui::section_title("Tools"));
+    let show_bars = tools.len() > 1 && !ui::is_piped();
+    let max_c = tools.iter().map(|r| r.count).max().unwrap_or(1) as f64;
+    let mut cols = vec![
+        Col::flex_end("Tool", 12).max_width(28),
+        Col::fixed_right("Calls"),
+    ];
+    if show_bars {
+        cols.push(Col::fixed("").priority(1));
     }
+    let mut table = SmartTable::new(cols);
+    for row in tools {
+        let mut cells = vec![
+            SmartCell::tool(&row.tool_name),
+            SmartCell::count(row.count as u64),
+        ];
+        if show_bars {
+            let bar = ui::proportion_bar(row.count as f64, max_c, 12);
+            cells.push(SmartCell::pre_styled(bar, 12));
+        }
+        table.add_row(cells);
+    }
+    println!("{table}");
 }
 
 fn print_subagents(files: &[String]) {
@@ -711,41 +880,121 @@ fn print_subagents(files: &[String]) {
         return;
     }
     section("Subagents");
+    let max_w = ui::term_width().saturating_sub(4).max(24);
     for file in files {
-        println!("  {}", file);
+        println!(
+            "  {}",
+            ui::note(&ui::truncate_middle(&ui::shorten_home(file), max_w))
+        );
     }
 }
 
 fn print_files(files: &[String]) {
-    section("Files");
     if files.is_empty() {
-        println!("  (none)");
         return;
     }
-    for file in files {
-        println!("  {}", file);
+    let cleaned: Vec<String> = files
+        .iter()
+        .map(|f| ui::shorten_home(f.trim().trim_matches('"').trim_matches('\'')))
+        .collect();
+    let common_root = longest_common_dir_prefix(&cleaned);
+    let piped = ui::is_piped();
+    let max_w = ui::term_width().saturating_sub(4).max(24);
+
+    if let Some(ref root) = common_root {
+        let root_display = if piped {
+            root.clone()
+        } else {
+            let avail = ui::term_width().saturating_sub(18).max(20);
+            ui::truncate_middle(root, avail)
+        };
+        println!(
+            "\n{}  {}",
+            ui::section_title("Files"),
+            ui::note(&format!("({} · {root_display})", cleaned.len())),
+        );
+    } else {
+        println!(
+            "\n{}  {}",
+            ui::section_title("Files"),
+            ui::note(&format!("({})", cleaned.len())),
+        );
+    }
+
+    let limit = if piped { cleaned.len() } else { 12 };
+    for path in cleaned.iter().take(limit) {
+        let display = common_root
+            .as_deref()
+            .and_then(|r| path.strip_prefix(r))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(path.as_str());
+        if piped {
+            println!("  {display}");
+        } else {
+            println!(
+                "  {}",
+                ui::project_raw(&ui::truncate_middle(display, max_w))
+            );
+        }
+    }
+    if cleaned.len() > limit {
+        let rem = cleaned.len() - limit;
+        println!(
+            "  {}",
+            ui::note(&format!(
+                "+{rem} more {} (pipe or pass --json for all)",
+                ui::plural(rem as u64, "file", "files"),
+            ))
+        );
+    }
+}
+
+fn longest_common_dir_prefix(paths: &[String]) -> Option<String> {
+    if paths.len() < 2 {
+        return None;
+    }
+    let first = paths[0].as_str();
+    let mut prefix_end = 0usize;
+    for (idx, ch) in first.char_indices() {
+        if ch == '/' {
+            let candidate = &first[..=idx];
+            if paths[1..].iter().all(|p| p.starts_with(candidate)) {
+                prefix_end = idx + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let prefix = &first[..prefix_end];
+    // Require at least two directory segments (avoid returning just `/` or `~/`).
+    if prefix.matches('/').count() >= 2 && prefix.len() > 3 {
+        Some(prefix.to_string())
+    } else {
+        None
     }
 }
 
 fn print_prs(prs: &[scriber::index::PrLinkRow]) {
-    section("PR Links");
     if prs.is_empty() {
-        println!("  (none)");
         return;
     }
+    println!("\n{}", ui::section_title("PR Links"));
+    let mut table = SmartTable::new(vec![
+        Col::fixed_right("PR"),
+        Col::flex_middle("Repository", 16),
+    ]);
     for pr in prs {
         let repo = if pr.pr_repository.is_empty() {
             "-".to_string()
         } else {
             pr.pr_repository.clone()
         };
-        println!(
-            "  #{}  {}  {}",
-            pr.pr_number,
-            ui::timestamp(&repo),
-            pr.pr_url
-        );
+        table.add_row(vec![
+            SmartCell::bold(ui::fmt_pr(pr.pr_number)).with_href(&pr.pr_url),
+            SmartCell::project(&repo).with_href(&pr.pr_url),
+        ]);
     }
+    println!("{table}");
 }
 
 fn print_prs_file(project: &str, session_id: Option<&str>, prs: &[(i64, String, String, String)]) {
@@ -768,26 +1017,28 @@ fn print_prs_file(project: &str, session_id: Option<&str>, prs: &[(i64, String, 
 }
 
 fn print_stop_reasons(rows: &[StopReasonRow]) {
-    section("Stop Reasons");
     if rows.is_empty() {
-        println!("  (none)");
         return;
     }
+    println!("\n{}", ui::section_title("Stop Reasons"));
+    let mut table = SmartTable::new(vec![
+        Col::flex_end("Reason", 12).max_width(24),
+        Col::fixed_right("Count"),
+    ]);
     for row in rows {
-        println!(
-            "  {}  {}",
-            ui::role(&row.stop_reason),
-            ui::fmt_count(row.count as u64)
-        );
+        table.add_row(vec![
+            SmartCell::styled(&row.stop_reason, ui::Style::Role),
+            SmartCell::count(row.count as u64),
+        ]);
     }
+    println!("{table}");
 }
 
 fn print_attachments_indexed(rows: &[scriber::index::AttachmentRow]) {
-    section("Attachments");
     if rows.is_empty() {
-        println!("  (none)");
         return;
     }
+    section("Attachments");
     for row in rows {
         if row.mime_type.is_empty() {
             println!("  {}", row.filename);
@@ -798,11 +1049,10 @@ fn print_attachments_indexed(rows: &[scriber::index::AttachmentRow]) {
 }
 
 fn print_attachments_file(rows: &[(String, String)]) {
-    section("Attachments");
     if rows.is_empty() {
-        println!("  (none)");
         return;
     }
+    section("Attachments");
     for (filename, mime) in rows {
         if mime.is_empty() {
             println!("  {}", filename);
@@ -813,11 +1063,10 @@ fn print_attachments_file(rows: &[(String, String)]) {
 }
 
 fn print_permission_changes_indexed(rows: &[scriber::index::PermissionChangeRow]) {
-    section("Permission Changes");
     if rows.is_empty() {
-        println!("  (none)");
         return;
     }
+    section("Permission Changes");
     for row in rows {
         if row.timestamp.is_empty() {
             println!("  {}", row.mode);
@@ -828,11 +1077,10 @@ fn print_permission_changes_indexed(rows: &[scriber::index::PermissionChangeRow]
 }
 
 fn print_permission_changes_file(rows: &[(String, String)]) {
-    section("Permission Changes");
     if rows.is_empty() {
-        println!("  (none)");
         return;
     }
+    section("Permission Changes");
     for (mode, timestamp) in rows {
         if timestamp.is_empty() {
             println!("  {}", mode);
@@ -857,6 +1105,5 @@ fn display_session_model(model: &str) -> String {
 }
 
 fn section(title: &str) {
-    println!("\n{}", ui::section_title(title));
-    println!("{}", "─".repeat(title.len()));
+    ui::print_section_header(title, false);
 }

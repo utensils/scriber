@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::Result;
 use chrono::DateTime;
 
@@ -81,57 +83,226 @@ fn run_indexed(opts: &SearchCommand<'_>) -> Result<()> {
     }
 
     if hits.is_empty() {
-        println!("No matches found for {:?}", opts.query);
+        let total_indexed = idx
+            .query_sessions_count(None, None, &ResolvedFilter::default())
+            .unwrap_or(1);
+        if total_indexed == 0 {
+            ui::print_empty_filtered("sessions", None, None, &ResolvedFilter::default());
+        } else {
+            ui::print_advisory_note(&format!("No matches found for {:?}.", opts.query));
+            let has_filters = opts.project.is_some()
+                || opts.role.is_some()
+                || opts.tool.is_some()
+                || opts.file.is_some()
+                || opts.pr.is_some()
+                || !opts.filter.is_unfiltered();
+            if has_filters {
+                ui::print_advisory_note(
+                    "Try broadening or removing active filters (--since, --project, --provider, --role).",
+                );
+            } else {
+                ui::print_advisory_note(
+                    "Try a shorter keyword or run 'scriber sessions' to browse recent sessions.",
+                );
+            }
+        }
         return Ok(());
     }
 
-    let show_host = ui::spans_hosts(hits.iter().map(|h| h.host.as_str()));
-    let show_provider = ui::spans_providers(hits.iter().map(|h| h.provider.as_str()));
-    for hit in &hits {
-        let date_str = hit
-            .message_timestamp_ms
-            .and_then(DateTime::from_timestamp_millis)
-            .map(|d| d.format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let sid: String = hit
-            .session_id
-            .as_deref()
-            .unwrap_or("-")
-            .chars()
-            .take(8)
-            .collect();
-        let project_display = ui::display_project(&hit.project_name);
+    let width = ui::term_width();
+    let snippet_width = width.saturating_sub(4).max(36);
+    let piped = ui::is_piped();
+    let show_host = if piped {
+        idx.has_multiple_hosts()
+    } else {
+        ui::spans_hosts(hits.iter().map(|h| h.host.as_str()))
+    };
+    let show_provider = if piped {
+        idx.has_multiple_providers()
+    } else {
+        ui::spans_providers(hits.iter().map(|h| h.provider.as_str()))
+    };
 
-        let mut prefix = String::new();
+    if piped {
+        // Pipe-grade non-TTY output: strictly 1 record per line, stable columns,
+        // untruncated single-line snippets, zero ANSI, advisories on stderr.
+        for hit in &hits {
+            let date_str = hit
+                .message_timestamp_ms
+                .map(ui::fmt_date_local)
+                .unwrap_or_else(|| "-".to_string());
+            let sid = idx.unique_short_session_id(hit.session_id.as_deref());
+            let project_display = ui::display_project(&hit.project_name);
+            let snippet = render_wrapped_indexed_snippet(&hit.snippet, usize::MAX, 1)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let emit_row = |role: &str, text: &str| {
+                let mut fields = Vec::new();
+                if show_host {
+                    fields.push(hit.host.as_str());
+                }
+                if show_provider {
+                    fields.push(hit.provider.as_str());
+                }
+                fields.push(&project_display);
+                fields.push(&sid);
+                fields.push(&date_str);
+                fields.push(role);
+                fields.push(text);
+                println!("{}", fields.join("\t"));
+            };
+            for ctx in &hit.context_before {
+                let ctx_text = clean_snippet_text(&ctx.content);
+                emit_row(&ctx.message_type, &ctx_text);
+            }
+            emit_row(&hit.message_type, &snippet);
+            for ctx in &hit.context_after {
+                let ctx_text = clean_snippet_text(&ctx.content);
+                emit_row(&ctx.message_type, &ctx_text);
+            }
+        }
+        let sample_sid = hits
+            .first()
+            .and_then(|h| h.session_id.as_deref())
+            .map(|s| idx.unique_short_session_id(Some(s)))
+            .unwrap_or_else(|| "<id>".to_string());
+        eprintln!(
+            "Showing {} {} · Inspect: scriber show {sample_sid}",
+            hits.len(),
+            ui::plural(hits.len() as u64, "match", "matches"),
+        );
+        return Ok(());
+    }
+
+    // Group hits belonging to the same session while preserving relevance order
+    // of first appearance.
+    let mut group_order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx_i, hit) in hits.iter().enumerate() {
+        let key = format!(
+            "{}\x1f{}\x1f{}",
+            hit.host,
+            hit.provider,
+            hit.session_id.as_deref().unwrap_or(&hit.project_name)
+        );
+        if !groups.contains_key(&key) {
+            group_order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(idx_i);
+    }
+
+    let sample_sid = hits
+        .first()
+        .and_then(|h| h.session_id.as_deref())
+        .map(|s| idx.unique_short_session_id(Some(s)))
+        .unwrap_or_else(|| "<id>".to_string());
+
+    for key in &group_order {
+        let indices = &groups[key];
+        let first = &hits[indices[0]];
+        let date_str = first
+            .message_timestamp_ms
+            .map(ui::fmt_date_local)
+            .unwrap_or_else(|| "-".to_string());
+        let sid = idx.unique_short_session_id(first.session_id.as_deref());
+        let project_display = ui::display_project(&first.project_name);
+
+        let mut meta = Vec::new();
         if show_host {
-            prefix.push_str(&format!("[{}] ", hit.host));
+            meta.push(ui::host(&first.host));
         }
         if show_provider {
-            prefix.push_str(&format!("{} ", ui::record_type(&hit.provider)));
+            meta.push(ui::provider(&first.provider));
         }
-        println!(
-            "{prefix}{} {} [{}] {}",
-            ui::project_headline(&project_display),
-            ui::session_id(&sid),
-            ui::timestamp(&date_str),
-            ui::role(&hit.message_type),
-        );
-        for ctx in &hit.context_before {
-            println!(
-                "  {} {}",
-                ui::role(&ctx.message_type),
-                truncate_context(&ctx.content)
-            );
+        meta.push(ui::project_headline(&project_display));
+        meta.push(ui::session_id(&sid));
+        meta.push(ui::timestamp(&date_str));
+        if indices.len() > 1 {
+            meta.push(ui::note(&format!("({} matches)", indices.len())));
         }
-        println!("  {}", render_indexed_snippet(&hit.snippet));
-        for ctx in &hit.context_after {
-            println!(
-                "  {} {}",
-                ui::role(&ctx.message_type),
-                truncate_context(&ctx.content)
-            );
+        println!("{}", meta.join("  "));
+
+        for &i in indices {
+            let hit = &hits[i];
+            for ctx in &hit.context_before {
+                let ctx_text = clean_snippet_text(&ctx.content);
+                let body_w = snippet_width
+                    .saturating_sub(ui::char_width(&ctx.message_type) + 4)
+                    .max(24);
+                for (line_idx, line) in ui::wrap_text(&ctx_text, body_w)
+                    .into_iter()
+                    .take(2)
+                    .enumerate()
+                {
+                    if line_idx == 0 {
+                        println!("  {}  {}", ui::note(&ctx.message_type), ui::note(&line));
+                    } else {
+                        let indent = " ".repeat(ui::char_width(&ctx.message_type) + 4);
+                        println!("{indent}{}", ui::note(&line));
+                    }
+                }
+            }
+            let wrapped = render_wrapped_indexed_snippet(&hit.snippet, snippet_width, 3);
+            for (line_idx, line) in wrapped.iter().enumerate() {
+                if line_idx == 0 {
+                    println!("  {}  {line}", ui::role(&hit.message_type));
+                } else {
+                    let indent = " ".repeat(ui::char_width(&hit.message_type) + 4);
+                    println!("{indent}{line}");
+                }
+            }
+            for ctx in &hit.context_after {
+                let ctx_text = clean_snippet_text(&ctx.content);
+                let body_w = snippet_width
+                    .saturating_sub(ui::char_width(&ctx.message_type) + 4)
+                    .max(24);
+                for (line_idx, line) in ui::wrap_text(&ctx_text, body_w)
+                    .into_iter()
+                    .take(2)
+                    .enumerate()
+                {
+                    if line_idx == 0 {
+                        println!("  {}  {}", ui::note(&ctx.message_type), ui::note(&line));
+                    } else {
+                        let indent = " ".repeat(ui::char_width(&ctx.message_type) + 4);
+                        println!("{indent}{}", ui::note(&line));
+                    }
+                }
+            }
         }
         println!();
+    }
+
+    let limit_hint = if hits.len() >= opts.limit {
+        format!(
+            " · pass -l {} for more",
+            opts.limit.saturating_mul(2).max(20)
+        )
+    } else {
+        String::new()
+    };
+    let count_line = format!(
+        "Showing {} {} in {} {}{}",
+        hits.len(),
+        if hits.len() == 1 { "match" } else { "matches" },
+        group_order.len(),
+        if group_order.len() == 1 {
+            "session"
+        } else {
+            "sessions"
+        },
+        limit_hint,
+    );
+    let inspect_cmd = format!("Inspect: scriber show {sample_sid}");
+    let combined = format!("{count_line} · {inspect_cmd}");
+    if ui::is_piped() {
+        eprintln!("{combined}");
+    } else if ui::char_width(&combined) <= width {
+        println!("{}", ui::note(&combined));
+    } else {
+        ui::print_note_wrapped(&format!("{count_line}."));
+        println!("{}", ui::note(&inspect_cmd));
     }
     Ok(())
 }
@@ -148,13 +319,12 @@ fn run_from_files(opts: &SearchCommand<'_>) -> Result<()> {
         opts.query.to_lowercase()
     };
 
+    let width = ui::term_width();
+    let snippet_width = width.saturating_sub(4).max(36);
     let mut found = 0usize;
     let mut json_hits = Vec::new();
 
     'outer: for (project_raw, path) in &files {
-        // Apply the cross-cutting --since/--until/--model filters at the session
-        // level (the indexed path filters sessions the same way). Skip the parse
-        // when no filter is active so an unfiltered search stays single-pass.
         let stats = if !opts.filter.is_unfiltered()
             || opts.tool.is_some()
             || opts.file.is_some()
@@ -265,22 +435,7 @@ fn run_from_files(opts: &SearchCommand<'_>) -> Result<()> {
             let date_str = session_date
                 .map(|d| d.format("%Y-%m-%d").to_string())
                 .unwrap_or_else(|| "-".to_string());
-            let sid: String = session_id
-                .as_deref()
-                .unwrap_or("-")
-                .chars()
-                .take(8)
-                .collect();
-
-            if !opts.json {
-                println!(
-                    "{} {} [{}] {}",
-                    ui::project_headline(&project_display),
-                    ui::session_id(&sid),
-                    ui::timestamp(&date_str),
-                    ui::role(role),
-                );
-            }
+            let sid = ui::fmt_short_id(session_id.as_deref());
 
             for line in text.lines() {
                 let line_cmp = if opts.case_sensitive {
@@ -300,7 +455,16 @@ fn run_from_files(opts: &SearchCommand<'_>) -> Result<()> {
                             "rank": serde_json::Value::Null,
                         }));
                     } else {
-                        print_highlighted(line, opts.query, opts.case_sensitive);
+                        println!(
+                            "{}  {}  {}  {}",
+                            ui::project_headline(&project_display),
+                            ui::session_id(&sid),
+                            ui::timestamp(&date_str),
+                            ui::role(role),
+                        );
+                        for wrapped in render_wrapped_indexed_snippet(&snippet, snippet_width, 3) {
+                            println!("  {wrapped}");
+                        }
                         println!();
                     }
                     found += 1;
@@ -324,7 +488,14 @@ fn run_from_files(opts: &SearchCommand<'_>) -> Result<()> {
     }
 
     if found == 0 {
-        println!("No matches found for {:?}", opts.query);
+        println!(
+            "{}",
+            ui::note(&format!("No matches found for {:?}.", opts.query))
+        );
+        println!(
+            "{}",
+            ui::note("Try broadening --since or removing --project / --role filters.")
+        );
     }
     Ok(())
 }
@@ -341,84 +512,226 @@ fn context_json(ctx: &scriber::index::SearchContextMessage) -> serde_json::Value
     })
 }
 
-fn truncate_context(content: &str) -> String {
-    const MAX: usize = 180;
-    let compact = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.len() <= MAX {
-        compact
-    } else {
-        let mut end = MAX;
-        while !compact.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &compact[..end])
-    }
-}
-
-fn print_highlighted(line: &str, query: &str, case_sensitive: bool) {
-    const MAX_LINE: usize = 300;
-    let display = if line.len() > MAX_LINE {
-        let mut end = MAX_LINE;
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        &line[..end]
-    } else {
-        line
-    };
-
-    let haystack = if case_sensitive {
-        display.to_string()
-    } else {
-        display.to_lowercase()
-    };
-    let needle = if case_sensitive {
-        query.to_string()
-    } else {
-        query.to_lowercase()
-    };
-
-    let mut result = String::new();
-    let mut last = 0usize;
-    let mut search_from = 0usize;
-
-    while let Some(rel) = haystack[search_from..].find(&needle) {
-        let pos = search_from + rel;
-        let end = pos + needle.len();
-
-        if !display.is_char_boundary(pos) || !display.is_char_boundary(end) {
-            search_from = pos + 1;
+fn clean_snippet_text(raw: &str) -> String {
+    let mut tokens = Vec::new();
+    for tok in raw.split_whitespace() {
+        // Strip raw Markdown heading markers (`#`, `##`, `###`, `####`) that leak
+        // when newlines are flattened into single-line snippets.
+        if tok.chars().all(|c| c == '#') && tok.len() <= 6 {
             continue;
         }
-
-        result.push_str(&display[last..pos]);
-        let matched = &display[pos..end];
-        result.push_str(&ui::match_highlight(matched));
-        last = end;
-        search_from = end;
+        // Normalize ASCII `...` ellipses to single-glyph `…` consistently.
+        let cleaned = tok.replace("...", "…");
+        tokens.push(cleaned);
     }
-    result.push_str(&display[last..]);
-    println!("  {}", result);
+    let joined = tokens.join(" ");
+    // Strip noisy shell-tool wrapper prefixes (`Completed At: ... Command exited
+    // with code 0. Command output:`) when actual matched content follows.
+    if let Some(pos) = joined.find("Command output:") {
+        let after = joined[pos + "Command output:".len()..].trim();
+        if !after.is_empty() && after.contains("[[") {
+            return format!("…{after}");
+        }
+    }
+    joined
 }
 
-fn render_indexed_snippet(snippet: &str) -> String {
-    let mut out = String::new();
-    let mut rest = snippet;
+/// Center a snippet around the first `[[match]]` marker, wrap it cleanly to
+/// `max_width` columns, cap at `max_lines` lines, and apply match highlighting
+/// without distorting line lengths.
+fn render_wrapped_indexed_snippet(
+    snippet: &str,
+    max_width: usize,
+    max_lines: usize,
+) -> Vec<String> {
+    let body_width = max_width.saturating_sub(11).max(30);
+    let max_chars = body_width * max_lines;
+
+    // Parse into plain text + highlighted byte ranges.
+    let compact = clean_snippet_text(snippet);
+    let mut plain = String::with_capacity(compact.len());
+    let mut highlights: Vec<(usize, usize)> = Vec::new();
+    let mut rest = compact.as_str();
     while let Some(start) = rest.find("[[") {
         let (before, after_start) = rest.split_at(start);
-        out.push_str(before);
+        plain.push_str(before);
         let after_start = &after_start[2..];
         if let Some(end) = after_start.find("]]") {
             let (matched, after_end) = after_start.split_at(end);
-            out.push_str(&ui::match_highlight(matched));
+            let h_start = plain.chars().count();
+            plain.push_str(matched);
+            let h_end = plain.chars().count();
+            highlights.push((h_start, h_end));
             rest = &after_end[2..];
         } else {
-            out.push_str(after_start);
+            plain.push_str(after_start);
             rest = "";
         }
     }
-    out.push_str(rest);
-    out
+    plain.push_str(rest);
+
+    if ui::is_piped() {
+        return vec![plain];
+    }
+
+    let chars: Vec<char> = plain.chars().collect();
+    let total = chars.len();
+    let (win_start, win_end) = if total <= max_chars {
+        (0, total)
+    } else if let Some(&(h_start, h_end)) = highlights.first() {
+        let center = (h_start + h_end) / 2;
+        let half = max_chars / 2;
+        let mut s = center.saturating_sub(half);
+        let mut e = (s + max_chars).min(total);
+        if e - s < max_chars {
+            s = e.saturating_sub(max_chars);
+        }
+        // Snap to word boundaries where possible.
+        if s > 0
+            && let Some(rel) = chars[s..e].iter().position(|&c| c == ' ')
+            && rel < 16
+        {
+            s += rel + 1;
+        }
+        if e < total
+            && let Some(rel) = chars[s..e].iter().rposition(|&c| c == ' ')
+            && (e - s) - rel < 16
+        {
+            e = s + rel;
+        }
+        (s, e)
+    } else {
+        (0, max_chars)
+    };
+
+    // Rebuild a windowed string with `[[...]]` markers intact so we can wrap
+    // cleanly on plain widths and then style the matched spans.
+    let prefix = if win_start > 0 { "…" } else { "" };
+    let suffix = if win_end < total { "…" } else { "" };
+
+    let mut tagged_words: Vec<(String, usize)> = Vec::new();
+    let mut cur_styled = String::new();
+    let mut cur_len = 0usize;
+    if !prefix.is_empty() {
+        cur_styled.push_str(&ui::note(prefix));
+        cur_len += 1;
+    }
+
+    let is_highlighted =
+        |idx: usize| -> bool { highlights.iter().any(|&(hs, he)| idx >= hs && idx < he) };
+
+    let mut i = win_start;
+    while i < win_end {
+        if chars[i] == ' ' {
+            if cur_len > 0 {
+                tagged_words.push((std::mem::take(&mut cur_styled), cur_len));
+                cur_len = 0;
+            }
+            i += 1;
+            continue;
+        }
+        // Collect a whole whitespace-delimited token so long filenames/paths
+        // never split mid-extension (e.g. `...publications.` / `sql`) across lines.
+        let tok_start = i;
+        while i < win_end && chars[i] != ' ' {
+            i += 1;
+        }
+        let tok_len = i - tok_start;
+        if cur_len + tok_len <= body_width {
+            let mut k = tok_start;
+            while k < i {
+                let hl = is_highlighted(k);
+                let run_start = k;
+                while k < i && is_highlighted(k) == hl {
+                    k += 1;
+                }
+                let run: String = chars[run_start..k].iter().collect();
+                if hl {
+                    cur_styled.push_str(&ui::match_highlight(&run));
+                } else {
+                    cur_styled.push_str(&run);
+                }
+                cur_len += k - run_start;
+            }
+        } else {
+            // Single token exceeds line width: middle-elide cleanly preserving
+            // both the start and file extension, and highlight ONLY matched
+            // characters (never the entire file path).
+            let budget = body_width.saturating_sub(cur_len).max(16);
+            let keep = budget.saturating_sub(1);
+            let head_n = keep.div_ceil(2);
+            let tail_n = keep - head_n;
+            let head_end = (tok_start + head_n).min(i);
+            let tail_start = i.saturating_sub(tail_n).max(head_end);
+
+            for (seg_idx, (start, end)) in [(tok_start, head_end), (tail_start, i)]
+                .into_iter()
+                .enumerate()
+            {
+                if seg_idx == 1 {
+                    cur_styled.push('…');
+                    cur_len += 1;
+                }
+                let mut k = start;
+                while k < end {
+                    let hl = is_highlighted(k);
+                    let run_start = k;
+                    while k < end && is_highlighted(k) == hl {
+                        k += 1;
+                    }
+                    let run: String = chars[run_start..k].iter().collect();
+                    if hl {
+                        cur_styled.push_str(&ui::match_highlight(&run));
+                    } else {
+                        cur_styled.push_str(&run);
+                    }
+                    cur_len += k - run_start;
+                }
+            }
+        }
+    }
+    if !suffix.is_empty() {
+        cur_styled.push_str(&ui::note(suffix));
+        cur_len += 1;
+    }
+    if cur_len > 0 {
+        tagged_words.push((cur_styled, cur_len));
+    }
+
+    // Wrap tagged words into lines <= body_width, capped at max_lines.
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut line_len = 0usize;
+    for (word, wlen) in tagged_words {
+        if line_len == 0 {
+            line.push_str(&word);
+            line_len = wlen;
+        } else if line_len + 1 + wlen <= body_width {
+            line.push(' ');
+            line.push_str(&word);
+            line_len += 1 + wlen;
+        } else {
+            lines.push(std::mem::take(&mut line));
+            if lines.len() >= max_lines {
+                // Append ellipsis to last line if truncated early.
+                if let Some(last) = lines.last_mut()
+                    && !last.ends_with('…')
+                {
+                    last.push_str(&ui::note("…"));
+                }
+                return lines;
+            }
+            line.push_str(&word);
+            line_len = wlen;
+        }
+    }
+    if !line.is_empty() && lines.len() < max_lines {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn build_file_scan_snippet(line: &str, query: &str, case_sensitive: bool) -> String {
@@ -446,11 +759,9 @@ fn build_file_scan_snippet(line: &str, query: &str, case_sensitive: bool) -> Str
     while window_end < line.len() && !line.is_char_boundary(window_end) {
         window_end += 1;
     }
-    let prefix = if window_start > 0 { "..." } else { "" };
-    let suffix = if window_end < line.len() { "..." } else { "" };
+    let prefix = if window_start > 0 { "…" } else { "" };
+    let suffix = if window_end < line.len() { "…" } else { "" };
 
-    // Non-ASCII folding may shift byte offsets between `line` and the
-    // lowercased haystack; skip marker wrapping when offsets don't line up.
     if line.is_char_boundary(pos) && line.is_char_boundary(match_end) {
         format!(
             "{prefix}{}[[{}]]{}{suffix}",

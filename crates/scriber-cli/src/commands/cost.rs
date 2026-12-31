@@ -6,8 +6,8 @@ use chrono::DateTime;
 use clap::ValueEnum;
 
 use crate::cli::ResolvedFilter;
-use crate::commands::{budget, models, open_fresh_index, timeline};
-use crate::ui;
+use crate::commands::{budget, models, open_fresh_index, projects, timeline};
+use crate::ui::{self, Col, SmartCell, SmartTable};
 use scriber::parser::SessionStats;
 use scriber::parser::parse_session;
 use scriber::plan::Plan;
@@ -135,7 +135,7 @@ fn run_by_provider(
     let providers = enabled_default()?;
     let idx = open_fresh_index(&providers)?;
     let all_rows = idx.query_cost_by_provider(project, filter)?;
-    let total_row_count = all_rows.len() as i64;
+    let total_row_count = all_rows.len();
     let total_sessions: i64 = all_rows.iter().map(|r| r.session_count).sum();
     let total_in: i64 = all_rows.iter().map(|r| r.input_tokens).sum();
     let total_out: i64 = all_rows.iter().map(|r| r.output_tokens).sum();
@@ -167,54 +167,48 @@ fn run_by_provider(
     }
 
     if rows.is_empty() {
-        println!("No provider cost data found.");
+        ui::print_empty_filtered("provider cost data", project, None, filter);
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Provider",
-        "Sessions",
-        "Input",
-        "Output",
-        "Cache Write",
-        "Cache Read",
-        "Model(s)",
-        "Cost (USD)",
-    ]));
-    ui::right_align(&mut table, &[1, 2, 3, 4, 5, 7]);
+    let mut table = SmartTable::new(vec![
+        Col::fixed("Provider"),
+        Col::fixed_right("Sessions"),
+        Col::fixed_right("Input"),
+        Col::fixed_right("Output"),
+        Col::fixed_right("C.Write").priority(1),
+        Col::fixed_right("C.Read").priority(1),
+        Col::flex_list("Models", 14).max_width(28).priority(2),
+        Col::fixed_right("Cost"),
+    ]);
 
     for r in &rows {
-        let models = if r.models.is_empty() {
-            "-".to_string()
-        } else {
-            r.models.join("/")
-        };
-        table.add_row([
-            ui::cell_provider(&r.provider),
-            ui::cell_count(r.session_count as u64),
-            ui::cell_count(r.input_tokens as u64),
-            ui::cell_count(r.output_tokens as u64),
-            ui::cell_count(r.cache_creation_tokens as u64),
-            ui::cell_count(r.cache_read_tokens as u64),
-            ui::cell_model(&models),
-            ui::cell_cost(r.cost_usd),
+        table.add_row(vec![
+            SmartCell::provider(&r.provider),
+            SmartCell::count(r.session_count as u64),
+            SmartCell::tokens(r.input_tokens as u64),
+            SmartCell::tokens(r.output_tokens as u64),
+            SmartCell::tokens(r.cache_creation_tokens as u64),
+            SmartCell::tokens(r.cache_read_tokens as u64),
+            SmartCell::model_list(r.models.clone()),
+            SmartCell::cost(r.cost_usd),
         ]);
     }
     if total_row_count > 1 {
-        table.add_row(ui::total_row([
-            "TOTAL".to_string(),
-            ui::fmt_count(total_sessions as u64),
-            ui::fmt_count(total_in as u64),
-            ui::fmt_count(total_out as u64),
-            ui::fmt_count(total_cw as u64),
-            ui::fmt_count(total_cr as u64),
-            String::new(),
-            ui::fmt_cost(total_cost),
-        ]));
+        table.set_total_row(vec![
+            SmartCell::bold("TOTAL"),
+            SmartCell::bold(ui::fmt_count(total_sessions as u64)),
+            SmartCell::bold(ui::fmt_tokens(total_in as u64)),
+            SmartCell::bold(ui::fmt_tokens(total_out as u64)),
+            SmartCell::bold(ui::fmt_tokens(total_cw as u64)),
+            SmartCell::bold(ui::fmt_tokens(total_cr as u64)),
+            SmartCell::plain(""),
+            SmartCell::cost_bold(total_cost),
+        ]);
     }
     println!("{table}");
-    print_truncation_note(rows.len(), total_row_count, "providers");
+    table.print_hidden_hint();
+    ui::print_truncation_note(rows.len(), total_row_count, "providers");
     Ok(())
 }
 
@@ -227,7 +221,7 @@ fn run_by_host(
     let providers = enabled_default()?;
     let idx = open_fresh_index(&providers)?;
     let all_rows = idx.query_cost_by_host(project, filter)?;
-    let total_row_count = all_rows.len() as i64;
+    let total_row_count = all_rows.len();
     let total_sessions: i64 = all_rows.iter().map(|r| r.session_count).sum();
     let total_in: i64 = all_rows.iter().map(|r| r.input_tokens).sum();
     let total_out: i64 = all_rows.iter().map(|r| r.output_tokens).sum();
@@ -261,77 +255,54 @@ fn run_by_host(
     }
 
     if rows.is_empty() {
-        println!("No host cost data found.");
+        ui::print_empty_filtered("host cost data", project, None, filter);
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Host",
-        "Sessions",
-        "Providers",
-        "Input",
-        "Output",
-        "Cache Write",
-        "Cache Read",
-        "Model(s)",
-        "Cost (USD)",
-    ]));
-    ui::right_align(&mut table, &[1, 3, 4, 5, 6, 8]);
+    let mut table = SmartTable::new(vec![
+        Col::fixed("Host"),
+        Col::fixed_right("Sessions"),
+        Col::flex_list("Providers", 15).max_width(34).priority(1),
+        Col::fixed_right("Input").priority(1),
+        Col::fixed_right("Output"),
+        Col::fixed_right("C.Write").priority(3),
+        Col::fixed_right("C.Read").priority(2),
+        Col::fixed_right("Cost"),
+    ]);
 
     for r in &rows {
-        let models = if r.models.is_empty() {
-            "-".to_string()
-        } else {
-            r.models.join("/")
-        };
         let label = if r.is_local {
             format!("{} (local)", r.host)
         } else {
             r.host.clone()
         };
-        table.add_row([
-            ui::cell_host(&label),
-            ui::cell_count(r.session_count as u64),
-            ui::cell_plain(r.providers.join(", ")),
-            ui::cell_count(r.input_tokens as u64),
-            ui::cell_count(r.output_tokens as u64),
-            ui::cell_count(r.cache_creation_tokens as u64),
-            ui::cell_count(r.cache_read_tokens as u64),
-            ui::cell_model(&models),
-            ui::cell_cost(r.cost_usd),
+        table.add_row(vec![
+            SmartCell::host(label),
+            SmartCell::count(r.session_count as u64),
+            SmartCell::provider_list(r.providers.clone()),
+            SmartCell::tokens(r.input_tokens as u64),
+            SmartCell::tokens(r.output_tokens as u64),
+            SmartCell::tokens(r.cache_creation_tokens as u64),
+            SmartCell::tokens(r.cache_read_tokens as u64),
+            SmartCell::cost(r.cost_usd),
         ]);
     }
     if total_row_count > 1 {
-        table.add_row(ui::total_row([
-            "TOTAL".to_string(),
-            ui::fmt_count(total_sessions as u64),
-            String::new(),
-            ui::fmt_count(total_in as u64),
-            ui::fmt_count(total_out as u64),
-            ui::fmt_count(total_cw as u64),
-            ui::fmt_count(total_cr as u64),
-            String::new(),
-            ui::fmt_cost(total_cost),
-        ]));
+        table.set_total_row(vec![
+            SmartCell::bold("TOTAL"),
+            SmartCell::bold(ui::fmt_count(total_sessions as u64)),
+            SmartCell::plain(""),
+            SmartCell::bold(ui::fmt_tokens(total_in as u64)),
+            SmartCell::bold(ui::fmt_tokens(total_out as u64)),
+            SmartCell::bold(ui::fmt_tokens(total_cw as u64)),
+            SmartCell::bold(ui::fmt_tokens(total_cr as u64)),
+            SmartCell::cost_bold(total_cost),
+        ]);
     }
     println!("{table}");
-    print_truncation_note(rows.len(), total_row_count, "hosts");
+    table.print_hidden_hint();
+    ui::print_truncation_note(rows.len(), total_row_count, "hosts");
     Ok(())
-}
-
-/// When the displayed rows were truncated to `--limit`, print a dim caption
-/// reconciling the (full) TOTAL with the (partial) rows above it. `unit` is
-/// `"projects"` or `"sessions"`.
-fn print_truncation_note(shown: usize, total: i64, unit: &str) {
-    if total > shown as i64 {
-        println!(
-            "{}",
-            ui::note(&format!(
-                "Showing top {shown} of {total} {unit} · TOTAL is the full sum."
-            ))
-        );
-    }
 }
 
 fn run_indexed(
@@ -378,85 +349,93 @@ fn run_indexed(
             return Ok(());
         }
 
-        let show_provider = ui::spans_providers(rows.iter().map(|r| r.provider.as_str()));
-        let mut table = ui::table();
-        let mut headers = vec![
-            "Project",
-            "Session",
-            "Date",
-            "Model(s)",
-            "Input",
-            "Output",
-            "Cache Write",
-            "Cache Read",
-            "Cost (USD)",
-        ];
-        if show_provider {
-            headers.insert(0, "Provider");
+        if rows.is_empty() {
+            ui::print_empty_filtered("session cost data", project, None, filter);
+            return Ok(());
         }
-        table.set_header(ui::header(headers));
-        ui::right_align(
-            &mut table,
-            if show_provider {
-                &[5, 6, 7, 8, 9]
-            } else {
-                &[4, 5, 6, 7, 8]
-            },
-        );
+
+        let show_host = ui::spans_hosts(rows.iter().map(|r| r.host.as_str()));
+        let show_provider = ui::spans_providers(rows.iter().map(|r| r.provider.as_str()));
+
+        let mut cols = Vec::new();
+        if show_host {
+            cols.push(Col::fixed("Host").priority(2));
+        }
+        if show_provider {
+            cols.push(Col::fixed("Provider").priority(1));
+        }
+        cols.push(Col::flex_project("Project", 14));
+        cols.push(Col::fixed("Session"));
+        cols.push(Col::fixed("Started").priority(1));
+        cols.push(Col::flex_list("Model", 8).max_width(18).priority(2));
+        cols.push(Col::fixed_right("Input").priority(1));
+        cols.push(Col::fixed_right("Output"));
+        cols.push(Col::fixed_right("C.Write").priority(3));
+        cols.push(Col::fixed_right("C.Read").priority(2));
+        cols.push(Col::fixed_right("Cost"));
+
+        let mut table = SmartTable::new(cols);
         for r in &rows {
-            let sid: String = r
-                .session_id
-                .as_deref()
-                .unwrap_or("-")
-                .chars()
-                .take(8)
-                .collect();
+            let sid = idx.unique_short_session_id(r.session_id.as_deref());
             let date = r
                 .first_timestamp_ms
-                .and_then(DateTime::from_timestamp_millis)
-                .map(|d| d.format("%Y-%m-%d").to_string())
+                .map(ui::fmt_date_local)
                 .unwrap_or_else(|| "-".to_string());
-            let model = display_models(&r.models);
-            let mut cells = vec![
-                ui::cell_project(&ui::display_project(&r.project)),
-                ui::cell_dim(&sid),
-                ui::cell_dim(&date),
-                ui::cell_model(&model),
-                ui::cell_count(r.input_tokens as u64),
-                ui::cell_count(r.output_tokens as u64),
-                ui::cell_count(r.cache_creation_tokens as u64),
-                ui::cell_count(r.cache_read_tokens as u64),
-                ui::cell_cost(r.cost_usd),
-            ];
-            if show_provider {
-                cells.insert(0, ui::cell_provider(&r.provider));
+            let model_families = unique_model_families(&r.models);
+            let mut cells = Vec::new();
+            if show_host {
+                cells.push(SmartCell::host(&r.host));
             }
+            if show_provider {
+                cells.push(SmartCell::provider(&r.provider));
+            }
+            cells.push(SmartCell::project(ui::display_project(&r.project)));
+            cells.push(SmartCell::session_id(sid));
+            cells.push(SmartCell::dim(date));
+            cells.push(SmartCell::model_list(model_families));
+            cells.push(SmartCell::tokens(r.input_tokens as u64));
+            cells.push(SmartCell::tokens(r.output_tokens as u64));
+            cells.push(SmartCell::tokens(r.cache_creation_tokens as u64));
+            cells.push(SmartCell::tokens(r.cache_read_tokens as u64));
+            cells.push(SmartCell::cost(r.cost_usd));
             table.add_row(cells);
         }
         let summary = idx.query_cost_summary(project, filter)?;
-        let mut total_cells = vec![
-            "TOTAL".to_string(),
-            String::new(),
-            String::new(),
-            String::new(),
-            ui::fmt_count(summary.input_tokens as u64),
-            ui::fmt_count(summary.output_tokens as u64),
-            ui::fmt_count(summary.cache_creation_tokens as u64),
-            ui::fmt_count(summary.cache_read_tokens as u64),
-            ui::fmt_cost(summary.cost_usd),
-        ];
-        if show_provider {
-            total_cells.insert(0, String::new());
+        let mut total_cells = Vec::new();
+        if show_host {
+            total_cells.push(SmartCell::plain(""));
         }
-        table.add_row(ui::total_row(total_cells));
+        if show_provider {
+            total_cells.push(SmartCell::plain(""));
+        }
+        total_cells.push(SmartCell::bold("TOTAL"));
+        total_cells.push(SmartCell::plain(""));
+        total_cells.push(SmartCell::plain(""));
+        total_cells.push(SmartCell::plain(""));
+        total_cells.push(SmartCell::bold(ui::fmt_tokens(summary.input_tokens as u64)));
+        total_cells.push(SmartCell::bold(ui::fmt_tokens(
+            summary.output_tokens as u64,
+        )));
+        total_cells.push(SmartCell::bold(ui::fmt_tokens(
+            summary.cache_creation_tokens as u64,
+        )));
+        total_cells.push(SmartCell::bold(ui::fmt_tokens(
+            summary.cache_read_tokens as u64,
+        )));
+        total_cells.push(SmartCell::cost_bold(summary.cost_usd));
+        table.set_total_row(total_cells);
         println!("{table}");
-        print_truncation_note(rows.len(), summary.usage_session_count, "sessions");
+        table.print_hidden_hint();
+        ui::print_truncation_note(
+            rows.len(),
+            summary.usage_session_count as usize,
+            "priced sessions",
+        );
         return Ok(());
     }
 
-    let rows = idx.query_cost_by_project(project, filter, limit)?;
-
     if json {
+        let rows = idx.query_cost_by_project(project, filter, limit)?;
         let output: Vec<_> = rows
             .iter()
             .map(|r| {
@@ -482,65 +461,83 @@ fn run_indexed(
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Project",
-        "Sessions",
-        "Input",
-        "Output",
-        "Cache Write",
-        "Cache Read",
-        "Model(s)",
-        "Cost (USD)",
-    ]));
-    ui::right_align(&mut table, &[1, 2, 3, 4, 5, 7]);
+    // Use the exact same canonical cross-host/worktree project rollup as
+    // `scriber projects` so project names, session counts, model ordering, and
+    // spend totals agree 100% across commands.
+    let all_rolled = projects::rollup_projects(idx.query_projects(project, filter, usize::MAX)?);
+    let total_project_count = all_rolled.len();
+    let mut rows = all_rolled;
+    rows.truncate(limit);
+
+    if rows.is_empty() {
+        ui::print_empty_filtered("project cost data", project, None, filter);
+        return Ok(());
+    }
+
+    let summary = idx.query_cost_summary(project, filter)?;
+
+    let mut table = SmartTable::new(vec![
+        Col::flex_project("Project", 16),
+        Col::fixed_right("Sessions"),
+        Col::fixed_right("Input").priority(2),
+        Col::fixed_right("Output").priority(1),
+        Col::fixed_right("C.Write").priority(1),
+        Col::fixed_right("C.Read"),
+        Col::flex_list("Models", 14).max_width(26).priority(3),
+        Col::fixed_right("Cost"),
+    ]);
 
     for r in &rows {
-        let model_str = if r.models.is_empty() {
-            "-".to_string()
-        } else {
-            r.models.join("/")
-        };
-        table.add_row([
-            ui::cell_project(&ui::display_project(&r.project)),
-            ui::cell_count(r.session_count as u64),
-            ui::cell_count(r.input_tokens as u64),
-            ui::cell_count(r.output_tokens as u64),
-            ui::cell_count(r.cache_creation_tokens as u64),
-            ui::cell_count(r.cache_read_tokens as u64),
-            ui::cell_model(&model_str),
-            ui::cell_cost(r.cost_usd),
+        table.add_row(vec![
+            SmartCell::project(&r.display_name),
+            SmartCell::count(r.session_count as u64),
+            SmartCell::tokens(r.input_tokens as u64),
+            SmartCell::tokens(r.output_tokens as u64),
+            SmartCell::tokens(r.cache_creation_tokens as u64),
+            SmartCell::tokens(r.cache_read_tokens as u64),
+            SmartCell::model_list(r.models.clone()),
+            SmartCell::cost(r.cost_usd),
         ]);
     }
-    // TOTAL is the grand total across *all* matching projects, independent of
-    // `--limit`, so it agrees with `models` (see `query_cost_summary`).
-    let summary = idx.query_cost_summary(project, filter)?;
-    table.add_row(ui::total_row([
-        "TOTAL".to_string(),
-        ui::fmt_count(summary.session_count as u64),
-        ui::fmt_count(summary.input_tokens as u64),
-        ui::fmt_count(summary.output_tokens as u64),
-        ui::fmt_count(summary.cache_creation_tokens as u64),
-        ui::fmt_count(summary.cache_read_tokens as u64),
-        String::new(),
-        ui::fmt_cost(summary.cost_usd),
-    ]));
+    table.set_total_row(vec![
+        SmartCell::bold("TOTAL"),
+        SmartCell::bold(ui::fmt_count(summary.session_count as u64)),
+        SmartCell::bold(ui::fmt_tokens(summary.input_tokens as u64)),
+        SmartCell::bold(ui::fmt_tokens(summary.output_tokens as u64)),
+        SmartCell::bold(ui::fmt_tokens(summary.cache_creation_tokens as u64)),
+        SmartCell::bold(ui::fmt_tokens(summary.cache_read_tokens as u64)),
+        SmartCell::plain(""),
+        SmartCell::cost_bold(summary.cost_usd),
+    ]);
     println!("{table}");
-    print_truncation_note(rows.len(), summary.project_count, "projects");
+    table.print_hidden_hint();
+    ui::print_truncation_note(rows.len(), total_project_count, "projects");
     if let Plan::FlatMonthly { usd_per_month } = plan {
-        let leverage = if usd_per_month > 0.0 {
-            summary.cost_usd / usd_per_month
-        } else {
-            0.0
-        };
-        println!(
-            "{}",
-            ui::note(&format!(
-                "Plan: flat-monthly ({}/mo) · API-equivalent {} ({leverage:.1}× monthly fee)",
+        if let Some(since_ms) = filter.since_ms {
+            let until_ms = filter
+                .until_ms
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+            let span_days = ((until_ms - since_ms).max(86_400_000) as f64) / 86_400_000.0;
+            let months = (span_days / 30.0).max(1.0);
+            let period_fee = usd_per_month * months;
+            let leverage = if period_fee > 0.0 {
+                summary.cost_usd / period_fee
+            } else {
+                0.0
+            };
+            ui::print_advisory_note(&format!(
+                "Plan: flat-monthly ({}/mo) · API-equivalent {} ({leverage:.1}× over {:.1} mo)",
                 ui::fmt_cost(usd_per_month),
                 ui::fmt_cost(summary.cost_usd),
-            ))
-        );
+                months,
+            ));
+        } else {
+            ui::print_advisory_note(&format!(
+                "Plan: flat-monthly ({}/mo) · all-time API-equivalent {} · pass --since mtd or --since 30d for monthly leverage.",
+                ui::fmt_cost(usd_per_month),
+                ui::fmt_cost(summary.cost_usd),
+            ));
+        }
     }
     Ok(())
 }
@@ -617,8 +614,6 @@ fn run_by_project(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Grand totals over *all* projects, computed before truncating to `--limit`
-    // so the TOTAL row reflects every project (matches the indexed path).
     let project_count = rows.len();
     let mut grand_cost = 0.0f64;
     let mut grand_usage = TokenUsage::default();
@@ -657,49 +652,50 @@ fn run_by_project(
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Project",
-        "Sessions",
-        "Input",
-        "Output",
-        "Cache Write",
-        "Cache Read",
-        "Model(s)",
-        "Cost (USD)",
-    ]));
-    ui::right_align(&mut table, &[1, 2, 3, 4, 5, 7]);
+    if rows.is_empty() {
+        ui::print_empty(
+            "project cost data",
+            Some("Try broadening --since or removing --project filters."),
+        );
+        return Ok(());
+    }
+
+    let mut table = SmartTable::new(vec![
+        Col::flex_middle("Project", 16),
+        Col::fixed_right("Sessions"),
+        Col::fixed_right("Input"),
+        Col::fixed_right("Output"),
+        Col::fixed_right("C.Write").priority(1),
+        Col::fixed_right("C.Read").priority(1),
+        Col::flex_list("Models", 14).max_width(26).priority(3),
+        Col::fixed_right("Cost"),
+    ]);
 
     for r in &rows {
-        let model_str = if r.models.is_empty() {
-            "-".to_string()
-        } else {
-            r.models.join("/")
-        };
-        table.add_row([
-            ui::cell_project(&ui::display_project(&r.project)),
-            ui::cell_count(r.session_count as u64),
-            ui::cell_count(r.usage.input_tokens),
-            ui::cell_count(r.usage.output_tokens),
-            ui::cell_count(r.usage.cache_creation_tokens),
-            ui::cell_count(r.usage.cache_read_tokens),
-            ui::cell_model(&model_str),
-            ui::cell_cost(r.total_cost),
+        table.add_row(vec![
+            SmartCell::project(ui::display_project(&r.project)),
+            SmartCell::count(r.session_count as u64),
+            SmartCell::tokens(r.usage.input_tokens),
+            SmartCell::tokens(r.usage.output_tokens),
+            SmartCell::tokens(r.usage.cache_creation_tokens),
+            SmartCell::tokens(r.usage.cache_read_tokens),
+            SmartCell::model_list(r.models.clone()),
+            SmartCell::cost(r.total_cost),
         ]);
     }
-    table.add_row(ui::total_row([
-        "TOTAL".to_string(),
-        ui::fmt_count(grand_sessions as u64),
-        ui::fmt_count(grand_usage.input_tokens),
-        ui::fmt_count(grand_usage.output_tokens),
-        ui::fmt_count(grand_usage.cache_creation_tokens),
-        ui::fmt_count(grand_usage.cache_read_tokens),
-        String::new(),
-        ui::fmt_cost(grand_cost),
-    ]));
+    table.set_total_row(vec![
+        SmartCell::bold("TOTAL"),
+        SmartCell::bold(ui::fmt_count(grand_sessions as u64)),
+        SmartCell::bold(ui::fmt_tokens(grand_usage.input_tokens)),
+        SmartCell::bold(ui::fmt_tokens(grand_usage.output_tokens)),
+        SmartCell::bold(ui::fmt_tokens(grand_usage.cache_creation_tokens)),
+        SmartCell::bold(ui::fmt_tokens(grand_usage.cache_read_tokens)),
+        SmartCell::plain(""),
+        SmartCell::bold(ui::fmt_cost(grand_cost)),
+    ]);
 
     println!("{table}");
-    print_truncation_note(rows.len(), project_count as i64, "projects");
+    ui::print_truncation_note(rows.len(), project_count, "projects");
     Ok(())
 }
 
@@ -730,7 +726,6 @@ fn run_per_session(
     }
     rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Grand totals over *all* sessions, before truncating to `--limit`.
     let session_count = rows.len();
     let mut grand_cost = 0.0f64;
     let mut grand_usage = TokenUsage::default();
@@ -765,58 +760,58 @@ fn run_per_session(
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Project",
-        "Session",
-        "Date",
-        "Model(s)",
-        "Input",
-        "Output",
-        "Cache Write",
-        "Cache Read",
-        "Cost (USD)",
-    ]));
-    ui::right_align(&mut table, &[4, 5, 6, 7, 8]);
+    if rows.is_empty() {
+        ui::print_empty(
+            "session cost data",
+            Some("Try broadening --since or removing --project filters."),
+        );
+        return Ok(());
+    }
+
+    let mut table = SmartTable::new(vec![
+        Col::flex_middle("Project", 14),
+        Col::fixed("Session"),
+        Col::fixed("Date").priority(1),
+        Col::flex_end("Model", 6).max_width(14).priority(2),
+        Col::fixed_right("Input").priority(2),
+        Col::fixed_right("Output").priority(2),
+        Col::fixed_right("C.Write").priority(3),
+        Col::fixed_right("C.Read").priority(1),
+        Col::fixed_right("Cost"),
+    ]);
 
     for (project, stats, cost) in &rows {
-        let sid: String = stats
-            .session_id
-            .as_deref()
-            .unwrap_or("-")
-            .chars()
-            .take(8)
-            .collect();
+        let sid = ui::fmt_short_id(stats.session_id.as_deref());
         let date = stats
             .first_timestamp
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| "-".to_string());
         let model = display_models(&stats.model_names());
-        table.add_row([
-            ui::cell_project(&ui::display_project(project)),
-            ui::cell_dim(&sid),
-            ui::cell_dim(&date),
-            ui::cell_model(&model),
-            ui::cell_count(stats.usage.input_tokens),
-            ui::cell_count(stats.usage.output_tokens),
-            ui::cell_count(stats.usage.cache_creation_tokens),
-            ui::cell_count(stats.usage.cache_read_tokens),
-            ui::cell_cost(*cost),
+        table.add_row(vec![
+            SmartCell::project(ui::display_project(project)),
+            SmartCell::dim(sid),
+            SmartCell::dim(date),
+            SmartCell::model(model),
+            SmartCell::tokens(stats.usage.input_tokens),
+            SmartCell::tokens(stats.usage.output_tokens),
+            SmartCell::tokens(stats.usage.cache_creation_tokens),
+            SmartCell::tokens(stats.usage.cache_read_tokens),
+            SmartCell::cost(*cost),
         ]);
     }
-    table.add_row(ui::total_row([
-        "TOTAL".to_string(),
-        String::new(),
-        String::new(),
-        String::new(),
-        ui::fmt_count(grand_usage.input_tokens),
-        ui::fmt_count(grand_usage.output_tokens),
-        ui::fmt_count(grand_usage.cache_creation_tokens),
-        ui::fmt_count(grand_usage.cache_read_tokens),
-        ui::fmt_cost(grand_cost),
-    ]));
+    table.set_total_row(vec![
+        SmartCell::bold("TOTAL"),
+        SmartCell::plain(""),
+        SmartCell::plain(""),
+        SmartCell::plain(""),
+        SmartCell::bold(ui::fmt_tokens(grand_usage.input_tokens)),
+        SmartCell::bold(ui::fmt_tokens(grand_usage.output_tokens)),
+        SmartCell::bold(ui::fmt_tokens(grand_usage.cache_creation_tokens)),
+        SmartCell::bold(ui::fmt_tokens(grand_usage.cache_read_tokens)),
+        SmartCell::bold(ui::fmt_cost(grand_cost)),
+    ]);
     println!("{table}");
-    print_truncation_note(rows.len(), session_count as i64, "sessions");
+    ui::print_truncation_note(rows.len(), session_count, "sessions");
     Ok(())
 }
 
@@ -834,6 +829,17 @@ fn session_model_families(stats: &SessionStats) -> Vec<String> {
         families.push(ModelPricing::name(Some(model)).to_string());
     }
     families
+}
+
+fn unique_model_families(models: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in models {
+        let fam = ModelPricing::name(Some(m)).to_string();
+        if !out.contains(&fam) {
+            out.push(fam);
+        }
+    }
+    out
 }
 
 fn display_models(models: &[String]) -> String {

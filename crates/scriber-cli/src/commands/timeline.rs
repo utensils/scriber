@@ -1,15 +1,16 @@
 use anyhow::Result;
 
 use crate::cli::ResolvedFilter;
-use crate::commands::sessions::format_duration;
-use crate::ui;
+use crate::ui::{self, Col, SmartCell, SmartTable};
 use scriber::providers::enabled_default;
 
 pub fn run(weekly: bool, limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
     let providers = enabled_default()?;
     let mut idx = crate::commands::open_fresh_index(&providers)?;
     idx.ensure_pr_links_fresh(&providers)?;
-    let rows = idx.query_timeline(filter, weekly, limit)?;
+    let mut rows = idx.query_timeline(filter, weekly, usize::MAX)?;
+    let total_buckets = rows.len();
+    rows.truncate(limit);
 
     if json {
         let output: Vec<_> = rows
@@ -35,38 +36,58 @@ pub fn run(weekly: bool, limit: usize, json: bool, filter: &ResolvedFilter) -> R
     }
 
     if rows.is_empty() {
-        println!("No timeline data found.");
+        ui::print_empty_filtered("timeline data", None, None, filter);
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        if weekly { "Week" } else { "Day" },
-        "Sessions",
-        "Cost",
-        "Tokens",
-        "Tools",
-        "PRs",
-        "Avg Turn",
-    ]));
-    ui::right_align(&mut table, &[1, 2, 3, 4, 5, 6]);
+    let max_cost = rows.iter().map(|r| r.cost_usd).fold(0.0f64, f64::max);
+    let show_bars = !ui::is_piped();
+    let mut cols = vec![
+        Col::fixed(if weekly { "Week" } else { "Day" }),
+        Col::fixed_right("Sessions"),
+        Col::fixed_right("Cost"),
+    ];
+    if show_bars {
+        cols.push(Col::fixed("").priority(2));
+    }
+    cols.extend([
+        Col::fixed_right("Tokens"),
+        Col::fixed_right("Tools").priority(1),
+        Col::fixed_right("PRs").priority(1),
+        Col::fixed_right("Avg Turn").priority(2),
+    ]);
+    let mut table = SmartTable::new(cols);
     for r in &rows {
         let total_tokens =
             r.input_tokens + r.output_tokens + r.cache_creation_tokens + r.cache_read_tokens;
         let avg_turn = r
             .avg_turn_duration_ms
-            .map(|ms| format_duration(ms.round() as u64))
-            .unwrap_or_else(|| "-".to_string());
-        table.add_row([
-            ui::cell_dim(&r.bucket),
-            ui::cell_count(r.session_count as u64),
-            ui::cell_cost(r.cost_usd),
-            ui::cell_count(total_tokens as u64),
-            ui::cell_count(r.tool_calls as u64),
-            ui::cell_count(r.pr_count as u64),
-            ui::cell_plain(avg_turn),
+            .map(|ms| SmartCell::plain(ui::fmt_duration(ms.round() as u64)))
+            .unwrap_or_else(|| SmartCell::dim("-"));
+        let mut cells = vec![
+            SmartCell::dim(&r.bucket),
+            SmartCell::count(r.session_count as u64),
+            SmartCell::cost(r.cost_usd),
+        ];
+        if show_bars {
+            cells.push(SmartCell::pre_styled(
+                ui::proportion_bar(r.cost_usd, max_cost, 10),
+                10,
+            ));
+        }
+        cells.extend([
+            SmartCell::tokens(total_tokens as u64),
+            SmartCell::count(r.tool_calls as u64),
+            SmartCell::count(r.pr_count as u64),
+            avg_turn,
         ]);
+        table.add_row(cells);
     }
     println!("{table}");
+    ui::print_recent_count_footer(
+        rows.len(),
+        total_buckets,
+        if weekly { "weeks" } else { "days" },
+    );
     Ok(())
 }

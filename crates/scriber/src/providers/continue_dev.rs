@@ -1,8 +1,9 @@
 //! Continue.dev (VS Code / JetBrains / CLI) provider.
 //!
-//! Reads per-session JSON transcripts under `~/.continue/sessions/*.json`
-//! (skipping the `sessions.json` metadata index). Override via
-//! `SCRIBER_CONTINUE_DIR`.
+//! Reads per-session JSON transcripts under `~/.continue/sessions/*.json` and
+//! joins creation timestamps + workspace directories from sibling
+//! `sessions.json` (with file mtime fallback) so date-filtered reports always
+//! include Continue sessions. Override via `SCRIBER_CONTINUE_DIR`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -11,9 +12,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::telemetry::{
-    derive_turn_durations_if_empty, extract_pr_links_from_messages, extract_tool_modified_files,
-};
+use super::telemetry::extract_tool_modified_files;
 use super::{DiscoveredFile, MessageForFts, ProviderRecord, SessionProvider, expand_home};
 
 pub struct ContinueProvider {
@@ -83,22 +82,37 @@ impl SessionProvider for ContinueProvider {
     fn parse(&self, file: &DiscoveredFile) -> Result<ProviderRecord> {
         let text = std::fs::read_to_string(&file.path)?;
         let val: Value = serde_json::from_str(&text)?;
+        let session_id = val["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                file.path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            });
+        let manifest = session_id
+            .as_deref()
+            .and_then(|sid| load_manifest_entry(&file.path, sid));
+
+        let workspace_dir = val["workspaceDirectory"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| manifest.as_ref().and_then(|m| m.workspace_dir.clone()))
+            .unwrap_or_default();
+
         let mut record = ProviderRecord {
-            session_id: val["sessionId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    file.path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                }),
-            project_display: val["workspaceDirectory"].as_str().unwrap_or("").to_string(),
+            session_id: session_id.clone(),
+            source_key: session_id,
+            project_display: workspace_dir,
             ..Default::default()
         };
-        record.source_key = record.session_id.clone();
 
-        if let Some(ts) = parse_continue_ts(&val["dateCreated"]) {
+        let created_ts = parse_continue_ts(&val["dateCreated"])
+            .or_else(|| manifest.as_ref().and_then(|m| m.date_created))
+            .or_else(|| file_mtime_utc(&file.path));
+        if let Some(ts) = created_ts {
             record.first_timestamp = Some(ts);
             record.last_timestamp = Some(ts);
         }
@@ -107,7 +121,7 @@ impl SessionProvider for ContinueProvider {
             .as_str()
             .or_else(|| val["model"].as_str())
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(normalize_continue_model);
         if default_model.is_some() {
             record.model = default_model.clone();
         }
@@ -124,15 +138,85 @@ impl SessionProvider for ContinueProvider {
             }
         }
 
+        // Session-level totalCost fallback when Continue records aggregate cost
+        // on the root `usage` object.
+        if let Some(total_cost) = val["usage"]["totalCost"].as_f64()
+            && total_cost.is_finite()
+            && total_cost >= 0.0
+        {
+            if record.model_usage.len() == 1 {
+                if let Some((_, stats)) = record.model_usage.iter_mut().next()
+                    && stats.embedded_cost.is_none()
+                {
+                    stats.embedded_cost = Some(total_cost);
+                }
+            } else if record.model_usage.is_empty() && record.embedded_cost.is_none() {
+                record.embedded_cost = Some(total_cost);
+            }
+        }
+
         if record.duration_ms == 0
             && let (Some(first), Some(last)) = (record.first_timestamp, record.last_timestamp)
         {
             record.duration_ms = last.signed_duration_since(first).num_milliseconds().max(0) as u64;
         }
-        derive_turn_durations_if_empty(&mut record);
-        extract_pr_links_from_messages(&mut record);
         Ok(record)
     }
+}
+
+struct ManifestEntry {
+    date_created: Option<DateTime<Utc>>,
+    workspace_dir: Option<String>,
+}
+
+fn load_manifest_entry(session_path: &Path, session_id: &str) -> Option<ManifestEntry> {
+    let manifest_path = session_path.parent()?.join("sessions.json");
+    let text = std::fs::read_to_string(manifest_path).ok()?;
+    let arr = serde_json::from_str::<Value>(&text).ok()?;
+    let items = arr.as_array()?;
+    let item = items
+        .iter()
+        .find(|entry| entry["sessionId"].as_str() == Some(session_id))?;
+    Some(ManifestEntry {
+        date_created: parse_continue_ts(&item["dateCreated"]),
+        workspace_dir: item["workspaceDirectory"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    })
+}
+
+fn file_mtime_utc(path: &Path) -> Option<DateTime<Utc>> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(DateTime::<Utc>::from(modified))
+}
+
+/// Normalize Continue display titles (e.g. `"Claude Opus 4.5"` → `"claude-opus-4-5"`,
+/// `"Claude 3.7 Sonnet (Anthropic)"` → `"claude-3.7-sonnet"`) so display titles
+/// resolve to the right pricing tier instead of falling through to legacy rates.
+fn normalize_continue_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('/') || !trimmed.contains(' ') {
+        return trimmed.to_string();
+    }
+    let without_paren = trimmed
+        .split_once(" (")
+        .map(|(head, _)| head.trim())
+        .unwrap_or(trimmed);
+    let mut out = String::with_capacity(without_paren.len());
+    let mut prev_dash = false;
+    for ch in without_paren.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = ch == '-';
+        }
+    }
+    out.trim_end_matches('-').to_string()
 }
 
 fn apply_continue_history_item(
@@ -171,11 +255,12 @@ fn apply_continue_history_item(
     }
 
     if role == "assistant" {
-        let model = msg["model"]
+        let model_owned = msg["model"]
             .as_str()
             .or_else(|| item["model"].as_str())
             .filter(|s| !s.is_empty())
-            .or(default_model);
+            .map(normalize_continue_model);
+        let model = model_owned.as_deref().or(default_model);
         if let Some(m) = model {
             record.model = Some(m.to_string());
         }
@@ -224,25 +309,39 @@ fn apply_continue_usage(
     } else {
         return;
     };
-    let inp = usage["promptTokens"]
+    let details = &usage["promptTokensDetails"];
+    let cr = details["cachedTokens"]
+        .as_u64()
+        .or_else(|| usage["cacheReadInputTokens"].as_u64())
+        .or_else(|| usage["cache_read_input_tokens"].as_u64())
+        .unwrap_or(0);
+    let cw = details["cacheWriteTokens"]
+        .as_u64()
+        .or_else(|| usage["cacheCreationInputTokens"].as_u64())
+        .or_else(|| usage["cache_creation_input_tokens"].as_u64())
+        .unwrap_or(0);
+    let raw_in = usage["promptTokens"]
         .as_u64()
         .or_else(|| usage["input_tokens"].as_u64())
         .or_else(|| usage["prompt_tokens"].as_u64())
         .unwrap_or(0);
+    // OpenAI/Continue `promptTokens` includes `promptTokensDetails.cachedTokens`
+    // (and `cacheWriteTokens` when reported under details).
+    let inp = if details.is_object() {
+        raw_in.saturating_sub(cr).saturating_sub(cw)
+    } else {
+        raw_in
+    };
     let out = usage["completionTokens"]
         .as_u64()
         .or_else(|| usage["output_tokens"].as_u64())
         .or_else(|| usage["completion_tokens"].as_u64())
         .unwrap_or(0);
-    let cr = usage["cacheReadInputTokens"]
-        .as_u64()
-        .or_else(|| usage["cache_read_input_tokens"].as_u64())
-        .unwrap_or(0);
-    let cw = usage["cacheCreationInputTokens"]
-        .as_u64()
-        .or_else(|| usage["cache_creation_input_tokens"].as_u64())
-        .unwrap_or(0);
-    if inp == 0 && out == 0 && cr == 0 && cw == 0 {
+    let msg_cost = usage["totalCost"]
+        .as_f64()
+        .or_else(|| usage["cost"].as_f64())
+        .filter(|c| c.is_finite() && *c >= 0.0);
+    if inp == 0 && out == 0 && cr == 0 && cw == 0 && msg_cost.is_none() {
         return;
     }
     let key = model.unwrap_or("unknown").to_string();
@@ -252,6 +351,9 @@ fn apply_continue_usage(
     stats.usage.cache_read_tokens += cr;
     stats.usage.cache_creation_tokens += cw;
     stats.assistant_message_count += 1;
+    if let Some(c) = msg_cost {
+        stats.embedded_cost = Some(stats.embedded_cost.unwrap_or(0.0) + c);
+    }
     record.usage.input_tokens += inp;
     record.usage.output_tokens += out;
     record.usage.cache_read_tokens += cr;

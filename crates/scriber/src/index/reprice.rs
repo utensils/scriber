@@ -5,10 +5,10 @@ use rusqlite::params;
 
 use super::IndexStore;
 use super::helpers::{
-    CLAUDE_PROJECT_PATH_REVISION, CODEX_FORK_MODEL_REVISION, CODEX_INHERIT_WRAPPER_MODEL_SQL,
-    CODEX_TOKEN_USAGE_REVISION, CURSOR_TURN_DURATION_REVISION, PR_LINK_DERIVATION_REVISION,
-    PRICING_REVISION, STALE_SECS, codex_forked_from_id_from_file, now_unix_secs,
-    parse_usage_modifiers_json,
+    CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_FORK_MODEL_REVISION,
+    CODEX_INHERIT_WRAPPER_MODEL_SQL, CODEX_TOKEN_USAGE_REVISION, CURSOR_TURN_DURATION_REVISION,
+    PR_LINK_DERIVATION_REVISION, PRICING_REVISION, STALE_SECS, codex_forked_from_id_from_file,
+    now_unix_secs, parse_usage_modifiers_json,
 };
 use super::pr_backfill::{backfill_codex_pr_links, backfill_pi_pr_links};
 use crate::providers::Provider;
@@ -67,6 +67,11 @@ impl IndexStore {
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0)
                     < CLAUDE_PROJECT_PATH_REVISION
+                    || self
+                        .meta_get("claude_usage_revision")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
+                        < CLAUDE_USAGE_REVISION
             }
             "cursor" => {
                 self.meta_get("cursor_turn_duration_revision")
@@ -332,8 +337,14 @@ impl IndexStore {
                     cache_creation_tokens: *cache_w as u64,
                     cache_read_tokens: *cache_r as u64,
                 };
-                let (fast, cache_1h) = parse_usage_modifiers_json(fast_json.as_deref())?;
-                let cost = usage.cost_with_details(model.as_deref(), &fast, cache_1h, *first_ts);
+                let mods = parse_usage_modifiers_json(fast_json.as_deref())?;
+                let cost = usage.cost_with_usage_details(
+                    model.as_deref(),
+                    &mods.fast,
+                    mods.cache_creation_1h_tokens,
+                    mods.fast_cache_creation_1h_tokens,
+                    *first_ts,
+                );
                 if !old_cost.is_finite() || (cost - *old_cost).abs() > 1e-12 {
                     upd.execute(params![cost, rowid])?;
                     updated += 1;

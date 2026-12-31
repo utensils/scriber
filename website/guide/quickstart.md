@@ -1,25 +1,29 @@
 # Quickstart
 
 This is the five-minute tour. It assumes you've
-[installed scriber](/guide/installation) and run at least one of Claude Code,
-OpenAI Codex, GitHub Copilot, Pi, or OpenClaw locally so there are transcripts to index.
+[installed scriber](/guide/installation) and run at least one of the 24
+supported coding agents (Claude Code, Codex, Antigravity, Cursor, Copilot,
+Goose, Zed, Pi, OMP, Gemini CLI, OpenCode, Cline, Roo, Kilo, Droid,
+Kiro / Amazon Q, Vibe, Crush, OpenHands, OpenClaw, Qwen Code, Continue, or
+Aider) locally so there are transcripts to index.
 
 ## 1. See the dashboard
 
 ```bash
-scriber stats
+scriber
 ```
 
-You'll get one screenful: total sessions, today/this-week counts, cost totals,
-top projects, top tools, model distribution, and the most recent session.
+Running bare `scriber` prints an instant 7-day executive dashboard (totals, top
+canonical projects, and recent sessions); `scriber stats` prints the all-time
+summary with tools, model distribution, and stop reasons.
 
-First run indexes every provider's transcripts (`~/.claude/projects`,
-`~/.codex`, `~/.copilot`, VS Code `workspaceStorage`, `~/.pi/agent`, `${OPENCLAW_STATE_DIR:-~/.openclaw}`) — the spinner shows progress on stderr. Subsequent
-runs reuse the index (5-minute staleness window), so they're near-instant.
+First run indexes every installed provider's transcripts — the spinner shows
+progress on stderr. Subsequent runs reuse the index (5-minute staleness
+window), so they're near-instant.
 
 ## 2. Narrow by provider
 
-Every report spans all six providers by default. Narrow with `--provider`:
+Every report spans all 24 providers by default. Narrow with `--provider`:
 
 ```bash
 scriber cost --provider codex          # just OpenAI Codex
@@ -43,9 +47,9 @@ OpenAI Astra / Sol / Terra / Luna / gpt-5 / gpt-4; Pi/OpenClaw report their own 
 when available; Copilot is priced at API-equivalent rates), and sorts by cost
 descending.
 
-Add `--per-session` to break it out by individual session,
-`--project utensils` to filter to projects whose path contains `utensils`, or
-`--since 30d` to scope to the last 30 days.
+Add `--by session` to break it out by individual session, `--by host` to
+compare machines, `--project utensils` to filter to projects whose path
+contains `utensils`, or `--since 30d` to scope to the last 30 days.
 
 ## 4. Full-text search
 

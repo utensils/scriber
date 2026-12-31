@@ -312,8 +312,22 @@ impl Provider {
 
     pub fn parse(&self, file: &DiscoveredFile) -> Result<ProviderRecord> {
         let mut record = self.inner().parse(file)?;
-        telemetry::derive_turn_durations_if_empty(&mut record);
-        telemetry::extract_pr_links_from_messages(&mut record);
+        telemetry::normalize_record_modified_files(&mut record);
+        // Derive whole-turn durations only for harnesses that lack native
+        // turn-duration events (Claude emits authoritative `turn_duration`
+        // records and Cursor IDE emits per-bubble timing).
+        let id = self.id();
+        if !matches!(id, "claude" | "cursor") {
+            telemetry::derive_turn_durations_if_empty(&mut record);
+        }
+        // Only run message-text PR scanning for harnesses without native
+        // structured or command-scoped PR extraction.
+        if !matches!(
+            id,
+            "claude" | "codex" | "pi" | "omp" | "antigravity" | "cursor"
+        ) {
+            telemetry::extract_pr_links_from_messages(&mut record);
+        }
         Ok(record)
     }
 }

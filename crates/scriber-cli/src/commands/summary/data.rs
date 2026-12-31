@@ -275,14 +275,13 @@ impl FileSummaryAcc {
         for file in &stats.file_paths_modified {
             self.files_modified.insert(file.clone());
         }
+        let ts_ms = stats.first_timestamp.map(|d| d.timestamp_millis());
         let mut session_families = std::collections::BTreeSet::new();
         for (model, usage) in &stats.model_usage {
             let family = ModelPricing::name(Some(model)).to_string();
             session_families.insert(family.clone());
             let entry = self.model_distribution.entry(family).or_insert((0, 0.0));
-            entry.1 += usage
-                .usage
-                .cost_with_fast_usage(Some(model), &usage.fast_usage);
+            entry.1 += usage.cost_usd(Some(model), ts_ms);
         }
         if session_families.is_empty()
             && let Some(model) = &stats.model

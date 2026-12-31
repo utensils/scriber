@@ -1,10 +1,14 @@
 # What is scriber?
 
-scriber is a Rust CLI that reads the local session transcripts of six coding
-agents — **Claude Code** (`~/.claude/projects/`), **OpenAI Codex** (`~/.codex/`),
-**GitHub Copilot CLI** (`~/.copilot/`), **VS Code Copilot Chat** (VS Code `workspaceStorage`),
-**Pi** (`~/.pi/agent/`), and **OpenClaw** (`${OPENCLAW_STATE_DIR:-~/.openclaw}`) — ingests them into a single SQLite index at
-`~/.scriber/index.db`, and exposes reports as subcommands.
+scriber is a Rust CLI, library, and MCP server that reads local session
+transcripts from **24 coding agents** — **Claude Code**, **OpenAI Codex**,
+**Antigravity**, **Cursor** (IDE & CLI), **GitHub Copilot CLI**, **VS Code
+Copilot Chat**, **Goose**, **Zed**, **Pi**, **OMP**, **Gemini CLI**,
+**OpenCode**, **Cline**, **Roo Code**, **Kilo Code**, **Factory Droid**,
+**Kiro / Amazon Q**, **Mistral Vibe**, **Crush**, **OpenHands**, **OpenClaw**,
+**Qwen Code**, **Continue**, and **Aider** — ingests them into a single
+zstd-compressed SQLite + FTS5 index at `~/.scriber/index.db`, and exposes fast
+reports as subcommands.
 
 Each agent persists every conversation — every user message, every assistant
 reply, every tool call, every token-usage block, every file edit, every PR link.
@@ -15,15 +19,15 @@ across every provider.
 ## The shape of the tool
 
 ```
- ~/.claude/projects/**.jsonl   (Claude Code)        ┐
- ~/.codex/sessions/**          (OpenAI Codex)       │
- ~/.copilot/session-state/**   (GitHub Copilot CLI) ├─ provider transcripts
- VS Code workspaceStorage/**   (VS Code Copilot)    │
- ~/.pi/agent/sessions/**       (Pi)                 │
- ~/.openclaw/agents/*/sessions (OpenClaw)           ┘
+ ~/.claude/projects/**.jsonl       (Claude Code)        ┐
+ ~/.codex/sessions|archived/**     (OpenAI Codex)       │
+ ~/.gemini/antigravity*            (Antigravity)        │
+ Cursor state.vscdb & ~/.cursor/*  (Cursor IDE & CLI)   ├─ 24 provider transcripts
+ ~/.copilot / VS Code / Goose / Zed / Pi / OMP / ...    │
+ ~/.qwen / ~/.continue / .aider.chat.history.md         ┘
          │
          ▼
- scriber sync --status  →  SQLite index (~/.scriber/index.db)
+ scriber sync --status  →  SQLite + FTS5 index (~/.scriber/index.db)
          │
          ▼
  scriber <subcommand>  →  table + palette on TTY, --json for pipelines
@@ -31,8 +35,9 @@ across every provider.
 
 Every read command:
 
-- Spans all six providers by default; narrow with the shared
-  [filter flags](/guide/providers) (`--provider`, `--since`/`--until`, …).
+- Spans all 24 providers by default (every provider whose data root exists);
+  narrow with the shared [filter flags](/guide/providers) (`--provider`,
+  `--host`, `--model`, `--since`/`--until`, …).
 - Supports `--json` to emit a stable, machine-readable shape (with a `provider`
   key on every row).
 - Honors `--color auto|always|never` (and `NO_COLOR`) for color output.
@@ -40,14 +45,14 @@ Every read command:
   window).
 
 The index is **additive**: sessions you archive or delete from disk are
-retained. `models`, `turns`, `prs`, and `files` are derived from the index only
-and don't accept `--no-index`; the `--no-index` fallback (where offered) scans
-Claude transcripts directly. See the [flag support matrix](/commands/) for the
-per-command breakdown.
+retained. Most telemetry views (`scriber stats --files/--prs/--turns`,
+`scriber cost --by model/provider/host`) are derived from the index; the
+`--no-index` fallback (where offered) scans Claude transcripts directly. See
+the [commands overview](/commands/) for the per-command breakdown.
 
 ## Who is it for?
 
-You use Claude Code, OpenAI Codex, GitHub Copilot, Pi, or OpenClaw and want to:
+You use one or more of the 24 supported coding agents and want to:
 
 - Understand where your token spend is going (per-provider, per-project,
   per-session, per-model).
@@ -64,11 +69,13 @@ scriber to read — the provider directories will be empty.
 
 - **Not a launcher for Claude Code.** You still start sessions with `claude`;
   scriber just reads what those sessions wrote.
-- **Not a sync service.** Everything lives locally. No network calls.
+- **Not a cloud service.** Everything stays local in `~/.scriber/index.db`.
+  Optional multi-host sync runs directly over your own SSH connections
+  (`scriber sync --remote <host>`).
 - **Not authoritative pricing.** Costs are _approximate_ — they apply published
-  Fable / Opus / Sonnet / Haiku and OpenAI Astra / Sol / Terra / Luna tiers to the
-  token-usage blocks in each record.
-  See [Pricing model](/reference/pricing).
+  Anthropic, OpenAI, Google Gemini, xAI Grok, and cloud-namespaced vendor rate
+  cards to the token-usage blocks in each record (trusting provider-reported
+  costs when present). See [Pricing model](/reference/pricing).
 
 ## Where to go next
 

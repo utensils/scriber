@@ -136,12 +136,21 @@ CREATE INDEX IF NOT EXISTS idx_turn_durations_duration
     ON turn_durations(duration_ms, session_rowid);
 "#;
 
+#[derive(Debug, Default)]
+pub(super) struct UsageModifiers {
+    pub(super) fast: crate::types::TokenUsage,
+    pub(super) cache_creation_1h_tokens: u64,
+    pub(super) fast_cache_creation_1h_tokens: u64,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct UsageModifiersJson {
     #[serde(flatten)]
     fast: crate::types::TokenUsage,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     cache_creation_1h_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    fast_cache_creation_1h_tokens: u64,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -151,32 +160,39 @@ fn is_zero_u64(v: &u64) -> bool {
 /// Canonical `fast_usage` JSON parser shared by in-place repricing (`reprice.rs`)
 /// and cross-database merging (`merge_copy.rs`). Backward-compatible with legacy
 /// `TokenUsage`-only payloads while also decoding optional Claude 1-hour cache
-/// write token counts (`cache_creation_1h_tokens`).
-pub(super) fn parse_usage_modifiers_json(
-    fast_json: Option<&str>,
-) -> Result<(crate::types::TokenUsage, u64)> {
+/// write token counts (`cache_creation_1h_tokens`, `fast_cache_creation_1h_tokens`).
+pub(super) fn parse_usage_modifiers_json(fast_json: Option<&str>) -> Result<UsageModifiers> {
     match fast_json {
         Some(s)
             if !s.is_empty()
                 && s != "{\"input_tokens\":0,\"output_tokens\":0,\"cache_creation_tokens\":0,\"cache_read_tokens\":0}" =>
         {
             let parsed = serde_json::from_str::<UsageModifiersJson>(s)?;
-            Ok((parsed.fast, parsed.cache_creation_1h_tokens))
+            Ok(UsageModifiers {
+                fast: parsed.fast,
+                cache_creation_1h_tokens: parsed.cache_creation_1h_tokens,
+                fast_cache_creation_1h_tokens: parsed.fast_cache_creation_1h_tokens,
+            })
         }
-        _ => Ok((crate::types::TokenUsage::default(), 0)),
+        _ => Ok(UsageModifiers::default()),
     }
 }
 
 pub(super) fn encode_usage_modifiers_json(
     fast: &crate::types::TokenUsage,
     cache_creation_1h_tokens: u64,
+    fast_cache_creation_1h_tokens: u64,
 ) -> Result<Option<String>> {
-    if fast.total_tokens() == 0 && cache_creation_1h_tokens == 0 {
+    if fast.total_tokens() == 0
+        && cache_creation_1h_tokens == 0
+        && fast_cache_creation_1h_tokens == 0
+    {
         return Ok(None);
     }
     Ok(Some(serde_json::to_string(&UsageModifiersJson {
         fast: fast.clone(),
         cache_creation_1h_tokens,
+        fast_cache_creation_1h_tokens,
     })?))
 }
 
@@ -226,6 +242,12 @@ pub(super) const CODEX_TOKEN_USAGE_REVISION: i64 = 2;
 /// are lossy (`-` can mean a slash or a literal hyphen), so current parsing
 /// prefers the authoritative `cwd` embedded in each transcript.
 pub(super) const CLAUDE_PROJECT_PATH_REVISION: i64 = 6;
+
+/// Revision for Claude usage & telemetry derivation (1-hour ephemeral cache
+/// writes `ephemeral_1h_input_tokens` and normalized `Edit`/`Write` file paths).
+/// Bumping this reparses on-disk Claude transcripts once without altering
+/// retained-only off-disk project paths.
+pub(super) const CLAUDE_USAGE_REVISION: i64 = 1;
 
 /// Revision for Cursor turn-duration derivation. Earlier builds subtracted
 /// `performance.now()` (`clientStartTime`) from epoch milliseconds
@@ -479,9 +501,9 @@ pub(super) fn backfill_cache_writes(
         "UPDATE token_usage
          SET cache_write_reported = ?1, cache_write_unreported = ?2,
              input_tokens = ?3, cache_creation_tokens = ?4,
-             cost_usd = CASE WHEN cost_source = 'computed' AND cache_creation_tokens != ?4
+             cost_usd = CASE WHEN cost_source = 'computed' AND (cache_creation_tokens != ?4 OR ?12)
                              THEN ?5 ELSE cost_usd END,
-             fast_usage = CASE WHEN cache_creation_tokens != ?4 THEN ?6 ELSE fast_usage END
+             fast_usage = CASE WHEN (cache_creation_tokens != ?4 OR ?12) THEN ?6 ELSE fast_usage END
          WHERE session_id = ?7 AND model IS ?8 AND cache_write_reported IS NULL
            AND output_tokens = ?9 AND cache_read_tokens = ?10
            AND (cache_creation_tokens = ?4 OR cache_creation_tokens = 0)
@@ -492,22 +514,24 @@ pub(super) fn backfill_cache_writes(
                       usage: &TokenUsage,
                       fast: &TokenUsage,
                       cache_1h: u64,
+                      fast_cache_1h: u64,
                       coverage: CacheWriteCoverage|
      -> Result<usize> {
         let coverage = coverage.for_usage(usage);
-        let fast_json = encode_usage_modifiers_json(fast, cache_1h)?;
+        let fast_json = encode_usage_modifiers_json(fast, cache_1h, fast_cache_1h)?;
         Ok(stmt.execute(params![
             coverage.reported,
             coverage.unreported,
             usage.input_tokens as i64,
             usage.cache_creation_tokens as i64,
-            usage.cost_with_details(model, fast, cache_1h, first_ts),
+            usage.cost_with_usage_details(model, fast, cache_1h, fast_cache_1h, first_ts),
             fast_json,
             id,
             model,
             usage.output_tokens as i64,
             usage.cache_read_tokens as i64,
             matches!(provider, "codex" | "copilot"),
+            cache_1h > 0,
         ])?)
     };
     let mut updated = 0;
@@ -516,6 +540,7 @@ pub(super) fn backfill_cache_writes(
             entry.model.as_deref(),
             &entry.usage,
             &TokenUsage::default(),
+            0,
             0,
             entry.cache_write_coverage,
         )?;
@@ -526,6 +551,7 @@ pub(super) fn backfill_cache_writes(
                 &stats.usage,
                 &stats.fast_usage,
                 stats.cache_creation_1h_tokens,
+                stats.fast_cache_creation_1h_tokens,
                 stats.cache_write_coverage,
             )?;
         }

@@ -1,6 +1,10 @@
 use super::matchers::*;
 use super::{ModelPricing, lookup_pricing_override};
 
+/// UTC epoch milliseconds for `2026-12-01T00:00:00Z` — scheduled end of
+/// Gemini 4 Carbon & Argon promotional rates ($2/$10 → $4/$20).
+pub const PROMO_2026_DEC_CUTOFF_MS: i64 = 1_796_083_200_000;
+
 /// UTC epoch milliseconds for `2027-01-01T00:00:00Z` — scheduled end of
 /// 2026 promotional rates (e.g. Gemini 3.6–3.8 Flash standardizing at $1.50/$7.50).
 pub const PROMO_2027_CUTOFF_MS: i64 = 1_798_761_600_000;
@@ -34,11 +38,17 @@ impl ModelPricing {
         if raw.ends_with(":free")
             || raw.starts_with("ollama/")
             || raw.starts_with("ollama-")
+            || raw.starts_with("ollama_chat/")
             || raw.starts_with("local/")
             || raw.starts_with("lmstudio/")
             || raw.starts_with("lmstudio-")
             || raw.starts_with("vllm/")
             || raw.starts_with("mlx/")
+            || raw.starts_with("mlx-")
+            || raw.starts_with("mlx-community/")
+            || raw.starts_with("gguf/")
+            || raw.starts_with("huggingface/")
+            || raw.starts_with("hf.co/")
             || raw.starts_with("llama.cpp/")
             || raw.starts_with("bonsai2-")
             || raw.starts_with("plato/")
@@ -385,8 +395,13 @@ impl ModelPricing {
         } else if matches_model_or_snapshot(m, "gemini-4-carbon")
             || matches_model_or_snapshot(m, "gemini-4-argon")
         {
-            // Permanent rate card effective 2026-12-01 ($4/$20, $0.20 cache reads).
-            Some(openai_pricing(4.0, 0.20, 20.0))
+            // Promotional through 2026-11-30 ($2/$10, $0.10 cache read);
+            // permanent rate card from 2026-12-01 onward ($4/$20, $0.20 cache read).
+            if timestamp_ms.is_some_and(|ts| ts < PROMO_2026_DEC_CUTOFF_MS) {
+                Some(openai_pricing(2.0, 0.10, 10.0))
+            } else {
+                Some(openai_pricing(4.0, 0.20, 20.0))
+            }
         } else if matches_model_or_snapshot(m, "gemini-4-neon") {
             Some(openai_pricing(3.0, 0.15, 15.0))
         } else if matches_model_or_snapshot(m, "gemini-4-helium")
@@ -471,15 +486,7 @@ impl ModelPricing {
     }
 
     fn price_other_vendors(m: &str) -> Option<Self> {
-        if matches_model_or_snapshot(m, "deepseek-v4-pro")
-            || matches_model_or_snapshot(m, "deepseek-v4")
-        {
-            Some(openai_pricing(1.32, 0.132, 3.96))
-        } else if matches_model_or_snapshot(m, "deepseek-v4.1-flash")
-            || matches_model_or_snapshot(m, "deepseek-v4-flash")
-        {
-            Some(openai_pricing(0.30, 0.03, 1.20))
-        } else if matches_model_or_snapshot(m, "deepseek-reasoner")
+        if matches_model_or_snapshot(m, "deepseek-reasoner")
             || matches_model_or_snapshot(m, "deepseek-r1")
         {
             Some(openai_pricing(0.55, 0.14, 2.19))
@@ -487,45 +494,62 @@ impl ModelPricing {
             || matches_model_or_snapshot(m, "deepseek-v3")
         {
             Some(openai_pricing(0.27, 0.07, 1.10))
-        } else if matches_model_or_snapshot(m, "kimi-k2.5") {
-            Some(openai_pricing(0.60, 0.10, 3.00))
-        } else if matches_model_or_snapshot(m, "kimi-k2") {
-            Some(openai_pricing(0.50, 0.10, 2.50))
-        } else if matches_model_or_snapshot(m, "glm-5.3-flash")
-            || matches_model_or_snapshot(m, "glm-5-flash")
-        {
-            Some(openai_pricing(0.20, 0.04, 0.80))
-        } else if matches_model_or_snapshot(m, "glm-5.2") || matches_model_or_snapshot(m, "glm-5") {
-            Some(openai_pricing(1.40, 0.26, 4.40))
-        } else if matches_model_or_snapshot(m, "glm-4.7")
-            || matches_model_or_snapshot(m, "glm-4.6")
-            || matches_model_or_snapshot(m, "glm-4.5")
-        {
-            Some(openai_pricing(0.60, 0.11, 2.20))
-        } else if matches_model_or_snapshot(m, "minimax-m2.5")
-            || matches_model_or_snapshot(m, "minimax-m2")
-        {
-            Some(openai_pricing(0.30, 0.03, 1.20))
-        } else if matches_model_or_snapshot(m, "devstral-2")
-            || matches_model_or_snapshot(m, "devstral-small")
-            || matches_model_or_snapshot(m, "devstral")
-        {
-            Some(openai_pricing(0.40, 0.04, 2.00))
         } else if matches_model_or_snapshot(m, "codestral")
             || matches_model_or_snapshot(m, "devstral-medium")
         {
             Some(openai_pricing(0.30, 0.30, 0.90))
         } else if matches_model_or_snapshot(m, "mistral-large") {
             Some(openai_pricing(2.0, 2.0, 6.0))
-        } else if is_cloud_qwen_namespace(m) {
-            if matches_model_or_snapshot(m, "qwen3-coder")
-                || matches_model_or_snapshot(m, "qwen3-coder-plus")
+        } else if is_cloud_api_namespace(m) {
+            // Open-weight 2026 models require an explicit commercial cloud
+            // namespace so self-hosted bare weights (`kimi-k2.5-thinking`,
+            // `minimax-m2.5`, `glm-4.7`, `devstral-small`, etc.) remain $0.
+            if matches_model_or_snapshot(m, "deepseek-v4-pro")
+                || matches_model_or_snapshot(m, "deepseek-v4")
             {
-                Some(openai_pricing(0.22, 0.022, 1.80))
-            } else if matches_model_or_snapshot(m, "qwen-max") {
-                Some(openai_pricing(1.60, 0.16, 6.40))
-            } else if matches_model_or_snapshot(m, "qwen-plus") {
-                Some(openai_pricing(0.40, 0.04, 1.20))
+                Some(openai_pricing(1.32, 0.132, 3.96))
+            } else if matches_model_or_snapshot(m, "deepseek-v4.1-flash")
+                || matches_model_or_snapshot(m, "deepseek-v4-flash")
+            {
+                Some(openai_pricing(0.30, 0.03, 1.20))
+            } else if matches_model_or_snapshot(m, "kimi-k2.5") {
+                Some(openai_pricing(0.60, 0.10, 3.00))
+            } else if matches_model_or_snapshot(m, "kimi-k2") {
+                Some(openai_pricing(0.50, 0.10, 2.50))
+            } else if matches_model_or_snapshot(m, "glm-5.3-flash")
+                || matches_model_or_snapshot(m, "glm-5-flash")
+            {
+                Some(openai_pricing(0.20, 0.04, 0.80))
+            } else if matches_model_or_snapshot(m, "glm-5.2")
+                || matches_model_or_snapshot(m, "glm-5")
+            {
+                Some(openai_pricing(1.40, 0.26, 4.40))
+            } else if matches_model_or_snapshot(m, "glm-4.7")
+                || matches_model_or_snapshot(m, "glm-4.6")
+                || matches_model_or_snapshot(m, "glm-4.5")
+            {
+                Some(openai_pricing(0.60, 0.11, 2.20))
+            } else if matches_model_or_snapshot(m, "minimax-m2.5")
+                || matches_model_or_snapshot(m, "minimax-m2")
+            {
+                Some(openai_pricing(0.30, 0.03, 1.20))
+            } else if matches_model_or_snapshot(m, "devstral-2")
+                || matches_model_or_snapshot(m, "devstral-small")
+                || matches_model_or_snapshot(m, "devstral")
+            {
+                Some(openai_pricing(0.40, 0.04, 2.00))
+            } else if is_cloud_qwen_namespace(m) {
+                if matches_model_or_snapshot(m, "qwen3-coder")
+                    || matches_model_or_snapshot(m, "qwen3-coder-plus")
+                {
+                    Some(openai_pricing(0.22, 0.022, 1.80))
+                } else if matches_model_or_snapshot(m, "qwen-max") {
+                    Some(openai_pricing(1.60, 0.16, 6.40))
+                } else if matches_model_or_snapshot(m, "qwen-plus") {
+                    Some(openai_pricing(0.40, 0.04, 1.20))
+                } else {
+                    None
+                }
             } else {
                 None
             }

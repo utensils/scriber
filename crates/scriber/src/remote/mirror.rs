@@ -84,9 +84,18 @@ pub fn build_mirror_providers(
         RemoteOs::MacOs => "Library/Application Support/Cursor/User",
         _ => ".config/Cursor/User",
     };
-    b.push_single(ProviderKind::Cursor, "cursor", cursor_rel, |r| {
-        Provider::Cursor(CursorProvider::at(r))
-    });
+    let cursor_cli_dir = mirror_dir.join(".cursor/projects");
+    let cursor_ide_dir = mirror_dir.join(cursor_rel);
+    if b.want(ProviderKind::Cursor)
+        && (cursor_ide_dir.exists()
+            || cursor_cli_dir.exists()
+            || b.extra_dirs.contains_key("cursor"))
+    {
+        let cli_opt = cursor_cli_dir.is_dir().then_some(cursor_cli_dir);
+        let p = Provider::Cursor(CursorProvider::at_with_cli(cursor_ide_dir, cli_opt));
+        let p = b.attach_extras(p, "cursor");
+        b.out.push(p);
+    }
     b.push_single(
         ProviderKind::Goose,
         "goose",
@@ -122,9 +131,12 @@ pub fn build_mirror_providers(
         ".openhands/agent-canvas/dev_conversations",
         |r| Provider::OpenHands(OpenHandsProvider::at(r)),
     );
-    b.push_single(ProviderKind::Qwen, "qwen", ".qwen/tmp", |r| {
-        Provider::Qwen(QwenProvider::at(r))
-    });
+    b.push_existing(
+        ProviderKind::Qwen,
+        "qwen",
+        &[".qwen/projects", ".qwen/tmp"],
+        |r| Provider::Qwen(QwenProvider::at(r)),
+    );
     b.push_single(
         ProviderKind::Continue,
         "continue",

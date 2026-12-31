@@ -527,7 +527,20 @@ pub(super) fn prune_stale_mirror_files(
             continue;
         }
         let abs_root = mirror_dir.join(rel_root);
-        if !abs_root.exists() {
+        let Ok(root_meta) = std::fs::symlink_metadata(&abs_root) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&abs_root);
+            continue;
+        }
+        if !root_meta.is_dir() {
+            if let Ok(rel) = abs_root.strip_prefix(mirror_dir) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !active_manifest.contains(&rel_str) {
+                    let _ = std::fs::remove_file(&abs_root);
+                }
+            }
             continue;
         }
         let mut stack = vec![abs_root];

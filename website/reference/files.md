@@ -67,18 +67,20 @@ OpenClaw session source, so they are reused when the classic transcript appears.
 
 ### Additional harness storage
 
-OMP reads `~/.omp/agent/sessions/**`, including nested subagents and separate
-model-usage entries. Gemini CLI reads `~/.gemini/tmp/**/chats/session-*` in JSON
-or append-only JSONL format. OpenCode reads `~/.local/share/opencode/opencode.db`
-through read-only SQLite connections (including live WAL updates), or its legacy
-`storage/session`, `storage/message`, and `storage/part` JSON trees.
+- **Antigravity** reads `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` (`conversation_summaries.db` + `brain/*/transcript.jsonl`).
+- **Cursor** reads `Cursor/User/globalStorage/state.vscdb` (`cursorDiskKV`) + `workspaceStorage/` and Cursor CLI transcripts under `~/.cursor/projects/*/agent-transcripts/*.{jsonl,json}`.
+- **Goose** reads `~/.local/share/goose/sessions/` (`sessions.db` + `*.jsonl`), and **Zed** reads `Zed/threads/threads.db` strictly read-only.
+- **OMP** reads `~/.omp/agent/sessions/**`, including nested subagents and separate model-usage entries.
+- **Gemini CLI** reads `~/.gemini/tmp/**/chats/session-*` in JSON or append-only JSONL format.
+- **OpenCode** reads `~/.local/share/opencode/opencode.db` through read-only SQLite connections (including live WAL updates), or its legacy `storage/session`, `storage/message`, and `storage/part` JSON trees.
+- **Cline**, **Roo Code**, and **Kilo Code** read SDK artifacts (`~/.cline/data/sessions/`), editor task trees (VS Code, Insiders, VSCodium, Cursor, Windsurf, Antigravity), and Kilo CLI SQLite (`kilo.db`).
+- **Factory Droid** reads `~/.factory/sessions/**/*.jsonl` + `<stem>.settings.json`, **Kiro / Amazon Q** reads `~/.kiro/sessions/cli/**/*.jsonl`, `kiro-cli/data.sqlite3`, `~/.aws/amazonq/`, and `amazon-q/data.sqlite3`.
+- **Mistral Vibe** reads `$VIBE_HOME/logs/session/*/` (`messages.jsonl` + `meta.json`), **Crush** reads `~/.local/share/crush/crush.db`, and **OpenHands** reads `~/.openhands/conversations/`.
+- **Qwen Code** reads `~/.qwen/projects/*/chats/*.jsonl` and legacy `~/.qwen/tmp/*/chats/session-*.{json,jsonl}` (excluding `logs.json` and `checkpoints/`).
+- **Continue** reads `~/.continue/sessions/*.json` joined with sibling `sessions.json` dates and workspace directories.
+- **Aider** reads `~/.aider.chat.history.md` by default (never crawling `$HOME`) and recursively discovers repo-local `.aider.chat.history.md` files under explicit `SCRIBER_AIDER_DIR`, `--session-dir aider=<dir>`, or `config.json` paths, splitting each `# aider chat started at ...` header into its own session.
 
-Cline reads SDK session artifacts under `~/.cline/data/sessions/` and editor
-Cline task trees. Roo Code reads editor Roo task trees, including per-task
-`history_item.json`. Both include API conversation text, UI-recorded usage/costs,
-model metadata, and tools. Stable VS Code, Insiders, and VSCodium roots are discovered.
-
-All providers can add transcript directories through `~/.scriber/config.json`,
+All 24 providers can add transcript directories through `~/.scriber/config.json`,
 `SCRIBER_CONFIG`, global `--config`, and repeatable `--session-dir PROVIDER=PATH`.
 See [provider configuration](/guide/providers#additional-session-directories).
 
@@ -88,7 +90,11 @@ Scriber writes exclusively under `~/.scriber/` (or `$SCRIBER_DIR`):
 
 ### `~/.scriber/index.db`
 
-The SQLite index. See [Index schema](/reference/schema). Don't edit manually.
+The SQLite index (schema v14). See [Index schema](/reference/schema). Don't edit manually.
+
+### `~/.scriber/remotes.json` & `~/.scriber/remotes/<host>/` (optional)
+
+Multi-host SSH remote configuration and narrow local transcript mirrors populated by `scriber sync --remote`.
 
 ### `~/.scriber/debug/latest.log` (optional)
 
@@ -107,10 +113,9 @@ so a two-terminal workflow works without configuration.
 
 ## Nothing in the provider directories belongs to scriber
 
-Scriber is strictly a reader of `~/.claude/projects/`, `~/.codex/`,
-`~/.copilot/`, VS Code `workspaceStorage`, `~/.pi/agent/`, and OpenClaw state.
-It never writes there, never modifies transcripts, never interferes with any
-agent's state.
+Scriber is strictly a read-only consumer of all 24 provider transcript
+directories. It never writes there, never modifies transcripts, and never
+interferes with any agent's state.
 (`scriber skills install` does
 write `SKILL.md` files into harness config dirs, but only when you ask it to.)
 

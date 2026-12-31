@@ -40,8 +40,13 @@ cheaper cache reads than their predecessors. Fast mode carries a premium. Anthro
 Five-minute cache writes cost 1.25× uncached input; when Claude transcripts
 record `usage.cache_creation.ephemeral_1h_input_tokens`, scriber prices those
 tokens at Anthropic's 2.0× 1-hour cache-write multiplier (+0.75× surcharge on
-top of the 1.25× five-minute tier) and preserves the count for automatic
-repricing. See Anthropic's
+top of the 1.25× five-minute tier — stacking on fast-mode input rates when both
+`speed="fast"` and 1-hour cache writes are recorded) and preserves the counts
+for automatic repricing. On upgrade, readable Claude transcripts still on disk
+are automatically re-parsed once (`claude_usage_revision`) to recover 1-hour
+cache-write counts; retained-only (off-disk) rows without a stored 1-hour
+breakdown stay at the 5-minute rate. Explicit custom `pricing_overrides` are
+honored verbatim without stacking built-in Claude surcharges. See Anthropic's
 [model pricing](https://platform.claude.com/docs/en/about-claude/pricing) and
 [model overview](https://platform.claude.com/docs/en/about-claude/models/overview).
 
@@ -172,27 +177,32 @@ rate. Pi-reported sessions use Pi's own cost instead — see below.)
 
 For supported Gemini model IDs, scriber estimates paid-tier Standard **text** token
 costs using [Google's current rate card](https://aistudio.google.com/docs/pricing).
-Gemini 4 Carbon and Argon rates are promotional through November 30, 2026
-($4.00 input, $20.00 output, $0.20 cache read from December 1). Gemini 3.6–3.8
-Flash rates automatically switch by session timestamp (`ModelPricing::for_model_at`):
-$0.75 / $3.75 / $0.075 for sessions before `2027-01-01T00:00:00Z`, and
-$1.50 / $7.50 / $0.15 from `2027-01-01` onward.
+Gemini 4 Carbon and Argon and Gemini 3.6–3.8 Flash automatically switch by
+session start timestamp (`ModelPricing::for_model_at`, using
+`sessions.first_timestamp`; sessions spanning a cutoff are priced at their
+start date):
 
-| Model match                                  | Input                | Output               | Cache read            |
-| -------------------------------------------- | -------------------- | -------------------- | --------------------- |
-| `gemini-4-carbon`, `gemini-4-argon`          | $2.00 / MTok         | $10.00 / MTok        | $0.10 / MTok          |
-| `gemini-4-neon`                              | $3.00 / MTok         | $15.00 / MTok        | $0.15 / MTok          |
-| `gemini-4-helium`, `gemini-helium`           | $1.50 / MTok         | $7.50 / MTok         | $0.075 / MTok         |
-| `gemini-4-hydrogen`                          | $1.50 / MTok         | $7.50 / MTok         | $0.075 / MTok         |
-| `gemini-3.8-flash`, `3.7-flash`, `3.6-flash` | $0.75 → $1.50 / MTok | $3.75 → $7.50 / MTok | $0.075 → $0.15 / MTok |
-| `gemini-3.5-flash`                           | $1.50 / MTok         | $9.00 / MTok         | $0.15 / MTok          |
-| `gemini-3.5-flash-lite`                      | $0.30 / MTok         | $2.50 / MTok         | $0.03 / MTok          |
-| `gemini-3.1-pro-preview` (≤200K prompt)      | $2.00 / MTok         | $12.00 / MTok        | $0.20 / MTok          |
-| `gemini-3.1-flash-lite`                      | $0.25 / MTok         | $1.50 / MTok         | $0.025 / MTok         |
-| `gemini-3-flash-preview`                     | $0.50 / MTok         | $3.00 / MTok         | $0.05 / MTok          |
-| `gemini-2.5-pro` (≤200K prompt)              | $1.25 / MTok         | $10.00 / MTok        | $0.125 / MTok         |
-| `gemini-2.5-flash`                           | $0.30 / MTok         | $2.50 / MTok         | $0.03 / MTok          |
-| `gemini-2.5-flash-lite`                      | $0.10 / MTok         | $0.40 / MTok         | $0.01 / MTok          |
+- `gemini-4-carbon` / `gemini-4-argon`: $2.00 / $10.00 / $0.10 before
+  `2026-12-01T00:00:00Z`, and $4.00 / $20.00 / $0.20 from `2026-12-01` onward
+  (or when no timestamp is available).
+- `gemini-3.6-flash`, `3.7-flash`, `3.8-flash`: $0.75 / $3.75 / $0.075 before
+  `2027-01-01T00:00:00Z`, and $1.50 / $7.50 / $0.15 from `2027-01-01` onward.
+
+| Model match                                  | Input                | Output                 | Cache read            |
+| -------------------------------------------- | -------------------- | ---------------------- | --------------------- |
+| `gemini-4-carbon`, `gemini-4-argon`          | $2.00 → $4.00 / MTok | $10.00 → $20.00 / MTok | $0.10 → $0.20 / MTok  |
+| `gemini-4-neon`                              | $3.00 / MTok         | $15.00 / MTok          | $0.15 / MTok          |
+| `gemini-4-helium`, `gemini-helium`           | $1.50 / MTok         | $7.50 / MTok           | $0.075 / MTok         |
+| `gemini-4-hydrogen`                          | $1.50 / MTok         | $7.50 / MTok           | $0.075 / MTok         |
+| `gemini-3.8-flash`, `3.7-flash`, `3.6-flash` | $0.75 → $1.50 / MTok | $3.75 → $7.50 / MTok   | $0.075 → $0.15 / MTok |
+| `gemini-3.5-flash`                           | $1.50 / MTok         | $9.00 / MTok           | $0.15 / MTok          |
+| `gemini-3.5-flash-lite`                      | $0.30 / MTok         | $2.50 / MTok           | $0.03 / MTok          |
+| `gemini-3.1-pro-preview` (≤200K prompt)      | $2.00 / MTok         | $12.00 / MTok          | $0.20 / MTok          |
+| `gemini-3.1-flash-lite`                      | $0.25 / MTok         | $1.50 / MTok           | $0.025 / MTok         |
+| `gemini-3-flash-preview`                     | $0.50 / MTok         | $3.00 / MTok           | $0.05 / MTok          |
+| `gemini-2.5-pro` (≤200K prompt)              | $1.25 / MTok         | $10.00 / MTok          | $0.125 / MTok         |
+| `gemini-2.5-flash`                           | $0.30 / MTok         | $2.50 / MTok           | $0.03 / MTok          |
+| `gemini-2.5-flash-lite`                      | $0.10 / MTok         | $0.40 / MTok           | $0.01 / MTok          |
 
 Gemini 3.5 and 3.7 Flash no longer appear on Google's rate card; their last
 published rates are kept for retained sessions. Gemini 3.1 Pro and 2.5 Pro use
@@ -221,10 +231,20 @@ fast, and tool charges are outside the transcript-derived estimate.
 
 ## Additional 2026 commercial & coding tiers
 
-Scriber also prices widely used commercial API coding models (while keeping
-bare open-weight names and explicit self-hosted prefixes such as `ollama/`,
-`ollama-`, `lmstudio/`, `lmstudio-`, `mlx/`, `vllm/`, `llama.cpp/`, `local/`,
-`bonsai2-`, `plato/`, and `hal9000/` at **$0**):
+Scriber prices widely used commercial API coding models while strictly keeping
+bare open-weight names (`kimi-k2.5-thinking`, `minimax-m2.5`, `glm-4.7`,
+`devstral-small`, `qwen3-coder`, etc.) and self-hosted prefixes (`ollama/`,
+`ollama-`, `ollama_chat/`, `lmstudio/`, `lmstudio-`, `mlx/`, `mlx-`,
+`mlx-community/`, `vllm/`, `gguf/`, `huggingface/`, `hf.co/`, `llama.cpp/`,
+`local/`, `bonsai2-`, `plato/`, `hal9000/`, `:free`) at **$0**.
+
+The 2026 open-weight tiers below (`deepseek-v4*`, `kimi-k2*`, `glm-*`,
+`minimax-m2*`, `devstral-2`/`devstral-small`/`devstral`, and `qwen*`) apply
+only when qualified with an explicit commercial cloud namespace (`openrouter/`,
+`openrouter-`, `moonshot/`, `moonshotai/`, `z-ai/`, `zhipu/`, `bigmodel/`,
+`minimax/`, `deepseek/`, `mistral/`, `mistralai/`, `dashscope/`, `alibaba/`,
+`qwen/`, `together/`, `fireworks/`, `novita/`, `groq/`, `cerebras/`,
+`bedrock/`, `vertex/`, `azure/`):
 
 | Model match                                                                                                           | Input        | Output       | Cache read    |
 | --------------------------------------------------------------------------------------------------------------------- | ------------ | ------------ | ------------- |

@@ -630,9 +630,14 @@ pub(super) fn reprice_merged_sessions(
                 cache_creation_tokens: cache_w as u64,
                 cache_read_tokens: cache_r as u64,
             };
-            let (fast, cache_1h) =
-                super::helpers::parse_usage_modifiers_json(fast_json.as_deref())?;
-            let cost = usage.cost_with_details(model.as_deref(), &fast, cache_1h, first_ts);
+            let mods = super::helpers::parse_usage_modifiers_json(fast_json.as_deref())?;
+            let cost = usage.cost_with_usage_details(
+                model.as_deref(),
+                &mods.fast,
+                mods.cache_creation_1h_tokens,
+                mods.fast_cache_creation_1h_tokens,
+                first_ts,
+            );
             if !old_cost.is_finite() || (cost - old_cost).abs() > 1e-12 {
                 upd.execute(params![cost, rowid])?;
             }

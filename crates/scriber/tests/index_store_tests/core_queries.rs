@@ -330,8 +330,8 @@ fn query_turn_stats_returns_percentiles() {
     let (_tmp, _store, idx) = build_fixture();
     let rows = idx.query_turn_stats(None, &all(), 100).unwrap();
     let alpha = rows.iter().find(|r| r.project.contains("alpha")).unwrap();
-    // alpha has explicit turn_durations [5000, 10000] on sess-a1 plus derived [5000] on sess-a2
-    assert_eq!(alpha.turn_count, 3);
+    // alpha has turn_durations [5000, 10000]
+    assert_eq!(alpha.turn_count, 2);
     assert!(alpha.max_duration_ms >= 10000);
     assert!(alpha.avg_duration_ms > 0.0);
     assert!(alpha.p50_duration_ms > 0.0);

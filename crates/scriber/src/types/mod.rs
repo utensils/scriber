@@ -255,6 +255,21 @@ impl TokenUsage {
         cache_creation_1h_tokens: u64,
         timestamp_ms: Option<i64>,
     ) -> f64 {
+        self.cost_with_usage_details(model, fast, cache_creation_1h_tokens, 0, timestamp_ms)
+    }
+
+    /// Full cost estimate including the exact fast-mode 1-hour cache-write
+    /// subset (`fast_cache_creation_1h_tokens`). User-configured
+    /// `pricing_overrides` bypass built-in Claude surcharges so explicit
+    /// custom rate cards are honored verbatim.
+    pub fn cost_with_usage_details(
+        &self,
+        model: Option<&str>,
+        fast: &TokenUsage,
+        cache_creation_1h_tokens: u64,
+        fast_cache_creation_1h_tokens: u64,
+        timestamp_ms: Option<i64>,
+    ) -> f64 {
         let standard = self.cost_for_model_at(model, timestamp_ms);
         if standard == 0.0 {
             return 0.0;
@@ -262,26 +277,43 @@ impl TokenUsage {
         let mut total = standard;
         if let Some(model_str) = model {
             let lower = model_str.trim().to_ascii_lowercase();
-            // Add Claude 1h cache-write surcharge (+0.75x input over the 1.25x 5m base).
-            if cache_creation_1h_tokens > 0
-                && !lower.ends_with(":free")
-                && has_any(
-                    &lower,
-                    &["claude", "opus", "sonnet", "haiku", "fable", "mythos"],
-                )
-            {
-                let p = ModelPricing::for_model_at(Some(model_str), timestamp_ms);
-                let billed_1h = cache_creation_1h_tokens.min(self.cache_creation_tokens);
-                total += (billed_1h as f64 * (p.input_per_mtok * 0.75)) / 1_000_000.0;
+            // Explicit user pricing overrides are honored verbatim without
+            // stacking built-in Claude fast/1h multipliers on top.
+            if lookup_pricing_override(&lower).is_some() || lower.ends_with(":free") {
+                return total;
             }
-            // Add Claude fast-mode differential on explicitly tagged fast tokens.
-            if fast.total_tokens() > 0
-                && !lower.contains("fast")
-                && !lower.ends_with(":free")
+            let supports_fast = !lower.contains("fast")
                 && (is_claude_fable_5_2(&lower)
                     || is_claude_opus_5_5_or_5_6(&lower)
-                    || has_any(&lower, &["opus-5", "opus-4-8", "opus-4.8"]))
-            {
+                    || has_any(&lower, &["opus-5", "opus-4-8", "opus-4.8"]));
+            let is_claude_model = has_any(
+                &lower,
+                &["claude", "opus", "sonnet", "haiku", "fable", "mythos"],
+            );
+
+            // Add Claude 1h cache-write surcharge (+0.75x applicable input rate over 1.25x 5m base).
+            if cache_creation_1h_tokens > 0 && is_claude_model {
+                let p = ModelPricing::for_model_at(Some(model_str), timestamp_ms);
+                let billed_1h = cache_creation_1h_tokens.min(self.cache_creation_tokens);
+                let fast_1h = if supports_fast {
+                    fast_cache_creation_1h_tokens
+                        .min(billed_1h)
+                        .min(fast.cache_creation_tokens)
+                } else {
+                    0
+                };
+                let std_1h = billed_1h.saturating_sub(fast_1h);
+                total += (std_1h as f64 * (p.input_per_mtok * 0.75)) / 1_000_000.0;
+                if fast_1h > 0 {
+                    let fast_p = ModelPricing::for_model_at(
+                        Some(&format!("{model_str}-fast")),
+                        timestamp_ms,
+                    );
+                    total += (fast_1h as f64 * (fast_p.input_per_mtok * 0.75)) / 1_000_000.0;
+                }
+            }
+            // Add Claude fast-mode differential on explicitly tagged fast tokens.
+            if fast.total_tokens() > 0 && supports_fast {
                 total += fast.cost_for_model_at(Some(&format!("{model_str}-fast")), timestamp_ms)
                     - fast.cost_for_model_at(Some(model_str), timestamp_ms);
             }

@@ -52,8 +52,24 @@ pub(crate) fn extract_tool_modified_files(
 ) {
     let lower = tool_name.trim().to_ascii_lowercase();
     if lower == "apply_patch" || lower.ends_with("__apply_patch") {
-        if let Some(patch) = args.as_str() {
-            extract_patch_modified_files(patch, seen, out);
+        if let Some(s) = args.as_str() {
+            // `function_call` arguments are often JSON-encoded strings with escaped
+            // `\n` (either `"{\"input\":\"*** Update File:...\"}"` or a JSON string).
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                if let Some(patch) = parsed.as_str() {
+                    extract_patch_modified_files(patch, seen, out);
+                    return;
+                }
+                if let Some(patch) = parsed["input"]
+                    .as_str()
+                    .or_else(|| parsed["patch"].as_str())
+                    .or_else(|| parsed["diff"].as_str())
+                {
+                    extract_patch_modified_files(patch, seen, out);
+                    return;
+                }
+            }
+            extract_patch_modified_files(s, seen, out);
         } else if let Some(patch) = args["input"]
             .as_str()
             .or_else(|| args["patch"].as_str())
@@ -104,6 +120,17 @@ pub(crate) fn extract_tool_modified_files(
         args
     };
 
+    // Read-only `str_replace_editor` invocations (`command: "view"`) are not file edits.
+    if matches!(
+        lower.as_str(),
+        "str_replace_editor" | "str_replace_based_edit_tool"
+    ) && obj["command"]
+        .as_str()
+        .is_some_and(|c| c.eq_ignore_ascii_case("view"))
+    {
+        return;
+    }
+
     for key in [
         "file_path",
         "path",
@@ -128,8 +155,50 @@ fn push_clean_path(raw: &str, seen: &mut BTreeSet<String>, out: &mut Vec<String>
     }
 }
 
-/// Derive turn durations (user prompt → first subsequent assistant message)
-/// when a provider transcript does not emit explicit turn-duration events.
+/// Normalize a modified file path against the session's `cwd` so absolute tool
+/// paths (`/repo/src/lib.rs`) and relative snapshot/patch paths (`src/lib.rs`,
+/// `./src/lib.rs`) collapse to one canonical repo-relative key before dedup.
+pub(crate) fn normalize_modified_file_path(raw: &str, cwd: Option<&str>) -> String {
+    let mut s = raw.trim().trim_matches('"').trim_matches('\'');
+    if let Some(base) = cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        let base_trimmed = base.trim_end_matches('/');
+        if let Some(rel) = s.strip_prefix(base_trimmed)
+            && let Some(stripped) = rel.strip_prefix('/')
+            && !stripped.is_empty()
+        {
+            s = stripped;
+        }
+    }
+    while let Some(rest) = s.strip_prefix("./") {
+        if rest.is_empty() {
+            break;
+        }
+        s = rest;
+    }
+    s.to_string()
+}
+
+/// Normalize and deduplicate `entry.file_paths_modified` in place using the
+/// session's `project_display` (raw `cwd` at parse time).
+pub(crate) fn normalize_record_modified_files(entry: &mut ProviderRecord) {
+    if entry.file_paths_modified.is_empty() {
+        return;
+    }
+    let cwd = (!entry.project_display.is_empty()).then_some(entry.project_display.as_str());
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::with_capacity(entry.file_paths_modified.len());
+    for raw in &entry.file_paths_modified {
+        let norm = normalize_modified_file_path(raw, cwd);
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            deduped.push(norm);
+        }
+    }
+    entry.file_paths_modified = deduped;
+}
+
+/// Derive whole-turn durations (user prompt → last assistant reply before the
+/// next user prompt) when a provider transcript does not emit explicit
+/// turn-duration events.
 pub(crate) fn derive_turn_durations_if_empty(entry: &mut ProviderRecord) {
     if !entry.turn_durations.is_empty() || entry.messages.len() < 2 {
         return;
@@ -140,29 +209,39 @@ pub(crate) fn derive_turn_durations_if_empty(entry: &mut ProviderRecord) {
 pub(crate) fn derive_turn_durations(messages: &[MessageForFts]) -> Vec<(u64, String)> {
     let mut out = Vec::new();
     let mut pending_user_ts: Option<i64> = None;
+    let mut last_assistant_ts: Option<i64> = None;
+    let push_turn = |out: &mut Vec<(u64, String)>, start: i64, end: i64| {
+        let delta = end - start;
+        if delta > 0 && delta <= MAX_DERIVED_TURN_MS {
+            let iso = DateTime::<Utc>::from_timestamp_millis(end)
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default();
+            out.push((delta as u64, iso));
+        }
+    };
     for msg in messages {
         let Some(ts) = msg.timestamp_ms else {
             continue;
         };
         if msg.msg_type == "user" {
-            pending_user_ts = Some(ts);
-        } else if msg.msg_type == "assistant"
-            && let Some(start) = pending_user_ts.take()
-        {
-            let delta = ts - start;
-            if delta > 0 && delta <= MAX_DERIVED_TURN_MS {
-                let iso = DateTime::<Utc>::from_timestamp_millis(ts)
-                    .map(|d| d.to_rfc3339())
-                    .unwrap_or_default();
-                out.push((delta as u64, iso));
+            if let (Some(start), Some(end)) = (pending_user_ts, last_assistant_ts) {
+                push_turn(&mut out, start, end);
             }
+            pending_user_ts = Some(ts);
+            last_assistant_ts = None;
+        } else if msg.msg_type == "assistant" && pending_user_ts.is_some() {
+            last_assistant_ts = Some(last_assistant_ts.map_or(ts, |prev| prev.max(ts)));
         }
+    }
+    if let (Some(start), Some(end)) = (pending_user_ts, last_assistant_ts) {
+        push_turn(&mut out, start, end);
     }
     out
 }
 
-/// Scan assistant messages in a [`ProviderRecord`] for final PR URLs when a
-/// provider has not already extracted them during streaming.
+/// Scan assistant messages in a [`ProviderRecord`] for explicitly created PR
+/// URLs on the same line as a creation verb when a provider lacks native PR
+/// link extraction.
 pub(crate) fn extract_pr_links_from_messages(entry: &mut ProviderRecord) {
     let mut seen: BTreeSet<String> = entry.pr_links.iter().map(|l| l.1.clone()).collect();
     let candidates: Vec<(String, Option<String>)> = entry
@@ -178,6 +257,10 @@ pub(crate) fn extract_pr_links_from_messages(entry: &mut ProviderRecord) {
         })
         .collect();
     for (text, iso) in candidates {
-        append_github_pr_links(entry, &mut seen, &text, iso.as_deref());
+        for line in text.lines() {
+            if looks_like_final_pr_text(line) {
+                append_github_pr_links(entry, &mut seen, line, iso.as_deref());
+            }
+        }
     }
 }

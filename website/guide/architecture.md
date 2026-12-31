@@ -6,27 +6,27 @@ under the hood — or contribute to it.
 ## Data flow
 
 ```
-~/.claude/projects/**.jsonl   (Claude Code)        ┐
-~/.codex/sessions|archived/**  (OpenAI Codex)       │
-~/.copilot/session-state/**    (GitHub Copilot CLI) ├─ scriber never modifies these
-VS Code workspaceStorage/**    (VS Code Copilot)    │
-~/.pi/agent/sessions/**        (Pi)                 │
-~/.openclaw/agents/*/sessions  (OpenClaw)           ┘
+~/.claude/projects/**.jsonl       (Claude Code)        ┐
+~/.codex/sessions|archived/**     (OpenAI Codex)       │
+~/.gemini/antigravity*            (Antigravity)        │
+Cursor state.vscdb & ~/.cursor/*  (Cursor IDE & CLI)   ├─ 24 harnesses (read-only)
+~/.copilot / VS Code / Goose / Zed / Pi / OMP / ...    │
+~/.qwen / ~/.continue / .aider.chat.history.md         ┘
         │
         ▼
-providers::{claude,codex,copilot,copilot_vscode,pi,openclaw} — SessionProvider: enumerate + parse → ProviderRecord
+providers::*                  — SessionProvider: enumerate + parse → ProviderRecord (24 harnesses)
         ▼
-index::IndexStore             — rusqlite, bundled, schema_version = 10, additive/retentive
+index::IndexStore             — rusqlite, bundled, schema_version = 14, additive/retentive, zstd + contentless FTS5
         ▼
 api::Scriber                  — typed library facade for embedding
         │   or
         ▼
 commands::<name>::run         — reads the index with a shared ResolvedFilter
         ▼
-ui::table() / palette         — comfy-table with dynamic width + owo-colors
+ui::SmartTable / palette      — responsive layout + owo-colors + pipe-safe output
         │   or
         ▼
---json                        — stable shape for pipelines (provider key per row)
+--json                        — stable shape for pipelines (provider + host keys per row)
 ```
 
 ## Modules
@@ -34,30 +34,32 @@ ui::table() / palette         — comfy-table with dynamic width + owo-colors
 scriber is a Cargo workspace:
 
 - `crates/scriber` — reusable library crate (`scriber::api`, providers,
-  parser, index, typed report rows).
+  parser, project resolver, remote SSH sync, index, typed report rows).
 - `crates/scriber-cli` — CLI package published as `scriber-cli`, installing the
   binary named `scriber`.
 
-| Module                                 | Purpose                                                                                                                                                                                                                                                                                     |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/scriber-cli/src/main.rs`       | clap parser, dispatches to `commands::*::run`. Pre-parses `--color` from argv before `Cli::parse()` so clap-generated help/errors honor the flag.                                                                                                                                           |
-| `crates/scriber/src/providers/*.rs`    | The provider abstraction. `SessionProvider` trait + `Provider` enum (enum dispatch). Claude/Codex/Copilot/Copilot-VS Code/Pi/OpenClaw each `enumerate` their transcripts and `parse` them into a normalized `ProviderRecord`. `enabled_default()` returns every provider whose root exists. |
-| `crates/scriber-cli/src/cli.rs`        | Clap-only `FilterArgs` and `skills` argument types. It resolves CLI flags into the library's `filter::ResolvedFilter`.                                                                                                                                                                      |
-| `crates/scriber/src/api.rs`            | Preferred library facade (`Scriber`, `ScriberConfig`, `QueryFilter`, `ProviderKind`) returning typed structs.                                                                                                                                                                               |
-| `crates/scriber/src/filter.rs`         | Shared provider/model/date/on-disk filters used by the API, CLI, SQL queries, and Claude `--no-index` fallback.                                                                                                                                                                             |
-| `crates/scriber/src/store.rs`          | Claude file discovery, project-directory decoding (`/.hidden` ↔ `--hidden`, `/seg` ↔ `-seg`), worktree canonicalization.                                                                                                                                                                    |
-| `crates/scriber/src/parser.rs`         | `SessionStats` accumulator; `stream_records` reads JSONL one record at a time.                                                                                                                                                                                                              |
-| `crates/scriber/src/types.rs`          | `TokenUsage`, `ModelPricing` (Claude, GPT-6, GPT-5.6, legacy GPT, supported Gemini, and Grok 4.x tiers). `cost_for_model` is the single source of truth; providers can supply their own `embedded_cost`.                                                                                    |
-| `crates/scriber/src/index.rs`          | `IndexStore` (SQLite). Relational report tables plus an FTS5 virtual table. Per-provider incremental sync; additive retention; non-destructive migrations.                                                                                                                                  |
-| `crates/scriber-cli/src/skill/*.rs`    | `scriber skills` — generates the agent skill from the live clap tree.                                                                                                                                                                                                                       |
-| `crates/scriber-cli/src/ui.rs`         | Palette, `table()` builder, number formatters (`fmt_cost`, `fmt_count`), `Spinner`, `ColorChoice`. Everything presentation.                                                                                                                                                                 |
-| `crates/scriber-cli/src/commands/*.rs` | One file per subcommand: `sessions`, `cost`, `search`, `tools`, `watch`, `summary`, `session`, `export`, `index`, `turns`, `prs`, `files`, `models`, `update`. (`completions` and `skills` are dispatched in `main.rs`.)                                                                    |
+| Module                              | Purpose                                                                                                                                                                                                        |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/scriber-cli/src/main.rs`    | clap parser (`cli_args.rs`, `cli_errors.rs`), dispatches to `commands::*::run`. Pre-parses `--color` from argv before `Cli::parse()` so clap-generated help/errors honor the flag.                             |
+| `crates/scriber/src/providers/*.rs` | The provider abstraction covering all 24 harnesses (`SessionProvider` trait + `Provider` enum + shared `telemetry.rs` and `pr.rs`). `enabled_default()` returns every provider whose root exists.              |
+| `crates/scriber/src/project/*.rs`   | 4-layer pure-Rust git-first project/worktree normalizer (config overrides → `.git` walk + `remote.origin.url` → transcript remote → deleted-worktree heuristics).                                              |
+| `crates/scriber/src/remote/*.rs`    | Multi-host SSH/`rsync` remote transcript synchronization (`remotes.json`), single-RTT POSIX probe, SQLite WAL-safe snapshotting, and per-host mirror orchestration.                                            |
+| `crates/scriber-cli/src/cli.rs`     | Clap-only `FilterArgs`, `ProviderArg`, and `skills` argument types. Resolves CLI flags into the library's `filter::ResolvedFilter`.                                                                            |
+| `crates/scriber/src/api.rs`         | Preferred library facade (`Scriber`, `ScriberConfig`, `QueryFilter`, `ProviderKind`) returning typed structs.                                                                                                  |
+| `crates/scriber/src/filter.rs`      | Shared provider/host/model/date/on-disk filters used by the API, CLI, SQL queries, and Claude `--no-index` fallback.                                                                                           |
+| `crates/scriber/src/store.rs`       | Claude file discovery, project-directory decoding (`/.hidden` ↔ `--hidden`, `/seg` ↔ `-seg`), worktree canonicalization.                                                                                       |
+| `crates/scriber/src/parser.rs`      | `SessionStats` / `ModelSessionStats` accumulators; `stream_records` reads JSONL one record at a time.                                                                                                          |
+| `crates/scriber/src/types/*.rs`     | `TokenUsage`, `ModelPricing`, effective-date rate schedules (`for_model_at`), Claude 1h cache writes & fast mode, and custom `pricing_overrides`.                                                              |
+| `crates/scriber/src/index/*.rs`     | `IndexStore` (SQLite, schema v14): materialized session rollups, covering indexes, zstd-compressed `messages`, contentless FTS5, incremental wave sync, in-place repricing, and read-only multi-machine merge. |
+| `crates/scriber-cli/src/skill/*.rs` | `scriber skills` — generates the agent skill from the live clap tree.                                                                                                                                          |
+| `crates/scriber-cli/src/ui/*.rs`    | `SmartTable`, palette, compact formatters (`fmt_cost`, `fmt_count`), `Spinner`, pipe-safe rendering, and `ColorChoice`.                                                                                        |
+| `crates/scriber-cli/src/commands/*` | Streamlined CLI commands: `dashboard` (bare `scriber`), `projects`, `sessions`, `show`, `search`, `cost`, `stats`, `export`, `sync`, `mcp`, `watch`, `skills`, `completions`, and `update`.                    |
 
 ## Key invariants
 
 ### Staleness window
 
-`STALE_SECS = 300` in `crates/scriber/src/index.rs`. Read commands call `ensure_fresh()`, which
+`STALE_SECS = 300` in `crates/scriber/src/index/helpers.rs`. Read commands call `ensure_fresh()`, which
 triggers an incremental sync only if the last sync is older than five minutes.
 That's enough to feel fresh without re-scanning on every shell invocation.
 
@@ -89,7 +91,7 @@ applies the shared filter in memory. The indexed path is the multi-provider one.
 Bumping `SCHEMA_VERSION` runs the `migrate_schema` ladder (guarded
 `ALTER TABLE ADD COLUMN`) — never `DROP`, because retained data can't be rebuilt
 from disk. Add a column to the `CREATE TABLE IF NOT EXISTS` block **and** an
-additive migration step, then bump the version. The current version is **7**.
+additive migration step, then bump the version. The current version is **14**.
 
 ### Worktree aggregation
 
@@ -101,10 +103,9 @@ started from a worktree rolls up into the project it belongs to. For display,
 
 ### Pricing math
 
-Lives in `crates/scriber/src/types.rs`. Never inline per-token multipliers in a command —
-always call `TokenUsage::cost_for_model(model)` so Opus / Sonnet / Haiku stay
-consistent. Cost is computed per model _per message_, then summed — a session
-that mixes models is priced correctly.
+Lives in `crates/scriber/src/types/pricing.rs`. Never inline per-token multipliers in a command —
+always call `TokenUsage::cost_for_model_at` / `cost_with_details` / `ModelSessionStats::cost_usd`
+so rate cards, effective-date transitions, fast mode, and 1-hour cache writes stay consistent.
 
 ## Streaming parser, not slurping
 

@@ -1,12 +1,17 @@
 //! Integration tests for expanded pricing (Gemini Helium, 2026→2027 promo
-//! transitions, 2026 commercial models, Claude 1h cache writes), enhanced
-//! provider telemetry (Codex apply_patch files & turns, Pi/OMP files & turns,
-//! Claude Edit/Write files & 1h cache writes, Antigravity Helium & stop_reason,
-//! Cursor CLI & empty-draft skip, Kiro/Amazon Q fallback), and the 3 new
-//! harnesses (Qwen Code, Continue, Aider).
+//! transitions, cloud-namespaced 2026 commercial models, Claude 1h + fast
+//! cache writes, override safety), enhanced provider telemetry (Codex
+//! apply_patch JSON unescaping & cwd path dedup, Pi/OMP files & whole turns,
+//! Claude Edit/Write dedup & 1h upgrade reparse, Antigravity Helium &
+//! stop_reason, Cursor CLI & empty-draft skip, Kiro/Amazon Q fallback), the 3
+//! new harnesses (Qwen Code, Continue, Aider) in their real upstream formats,
+//! and public `scriber::api::Scriber` coverage.
 
+use std::collections::BTreeMap;
 use std::fs;
 
+use scriber::api::{Filter, Provider as ApiProvider, Scriber, ScriberConfig};
+use scriber::config::SourceConfig;
 use scriber::filter::ResolvedFilter;
 use scriber::index::IndexStore;
 use scriber::providers::{
@@ -18,7 +23,7 @@ use scriber::types::{ModelPricing, TokenUsage};
 use tempfile::TempDir;
 
 #[test]
-fn pricing_covers_gemini_helium_date_cutoffs_2026_vendors_and_local_free_prefixes() {
+fn pricing_covers_gemini_helium_date_cutoffs_cloud_vendors_and_local_free_guards() {
     // Gemini Helium (bare, v4, and Antigravity tiered-effort suffix).
     for id in [
         "gemini-helium",
@@ -33,7 +38,18 @@ fn pricing_covers_gemini_helium_date_cutoffs_2026_vendors_and_local_free_prefixe
         assert_eq!(ModelPricing::name(Some(id)), "Gemini", "{id}");
     }
 
-    // Effective-date pricing for Gemini 3.6-3.8 Flash promo cutoff (2027-01-01T00:00:00Z).
+    // Effective-date pricing: Gemini 4 Carbon/Argon (2026-12-01) and Flash (2027-01-01).
+    let ts_nov_2026 = 1_796_083_199_000_i64; // 2026-11-30T23:59:59Z
+    let ts_dec_2026 = 1_796_083_200_000_i64; // 2026-12-01T00:00:00Z
+    assert_eq!(
+        ModelPricing::for_model_at(Some("gemini-4-carbon"), Some(ts_nov_2026)).input_per_mtok,
+        2.0
+    );
+    assert_eq!(
+        ModelPricing::for_model_at(Some("gemini-4-carbon"), Some(ts_dec_2026)).input_per_mtok,
+        4.0
+    );
+
     let ts_2026 = 1_798_761_599_000_i64; // 2026-12-31T23:59:59Z
     let ts_2027 = 1_798_761_600_000_i64; // 2027-01-01T00:00:00Z
     let p_2026 = ModelPricing::for_model_at(Some("gemini-3.8-flash"), Some(ts_2026));
@@ -43,16 +59,17 @@ fn pricing_covers_gemini_helium_date_cutoffs_2026_vendors_and_local_free_prefixe
     assert_eq!(p_2027.input_per_mtok, 1.50);
     assert_eq!(p_2027.output_per_mtok, 7.50);
 
-    // 2026 commercial vendors.
+    // Cloud-namespaced 2026 commercial vendors.
     for (id, exp_in, exp_out) in [
-        ("deepseek-v4.1-flash", 0.30, 1.20),
-        ("deepseek-v4-pro", 1.32, 3.96),
+        ("deepseek/deepseek-v4.1-flash", 0.30, 1.20),
+        ("openrouter/deepseek/deepseek-v4-pro", 1.32, 3.96),
         ("moonshotai/kimi-k2", 0.50, 2.50),
-        ("kimi-k2.5", 0.60, 3.00),
+        ("openrouter/moonshotai/kimi-k2.5", 0.60, 3.00),
         ("openrouter/z-ai/glm-5.3-flash", 0.20, 0.80),
-        ("glm-5.2", 1.40, 4.40),
-        ("minimax-m2.5", 0.30, 1.20),
-        ("devstral-2", 0.40, 2.00),
+        ("openrouter-flash/z-ai/glm-5.3-flash", 0.20, 0.80),
+        ("z-ai/glm-5.2", 1.40, 4.40),
+        ("minimax/minimax-m2.5", 0.30, 1.20),
+        ("mistral/devstral-2", 0.40, 2.00),
         ("dashscope/qwen3-coder", 0.22, 1.80),
         ("openrouter/qwen/qwen3-coder", 0.22, 1.80),
     ] {
@@ -61,16 +78,22 @@ fn pricing_covers_gemini_helium_date_cutoffs_2026_vendors_and_local_free_prefixe
         assert_eq!(p.output_per_mtok, exp_out, "{id}");
     }
 
-    // Local/self-hosted namespaces and bare Qwen stay $0.
+    // Bare open-weight & self-hosted namespaces stay strictly $0.
     for free_id in [
         "ollama-localhost/qwen3.6:35b",
+        "ollama_chat/deepseek-r1",
         "ollama-plato/deepseek-v4.1-flash",
         "lmstudio-localhost/glm-5.2",
+        "mlx-community/glm-5",
         "llama.cpp/kimi-k2",
         "bonsai2-local/bonsai-2-27b",
         "plato/qwen3.8-flash-next",
         "hal9000/qwen3-coder",
         "qwen3-coder",
+        "kimi-k2.5-thinking",
+        "minimax-m2.5",
+        "glm-4.7",
+        "devstral-small",
         "codex-auto-review",
     ] {
         let p = ModelPricing::for_model(Some(free_id));
@@ -81,19 +104,46 @@ fn pricing_covers_gemini_helium_date_cutoffs_2026_vendors_and_local_free_prefixe
 }
 
 #[test]
-fn claude_1h_cache_writes_edit_files_and_derived_turns_round_trip_through_index() {
+fn claude_1h_fast_cache_writes_path_dedup_and_upgrade_reparse_work() {
     let tmp = TempDir::new().unwrap();
     let projects = tmp.path().join("projects");
     let proj = projects.join("-tmp-claude-1h");
     fs::create_dir_all(&proj).unwrap();
 
-    // Sonnet 5.6 ($2 in, $10 out, 5m cw $2.50, 1h cw $4.00 = +$1.50/MTok surcharge).
-    // 1M total cache creation with 1M 1h ephemeral => $4.00 (not $2.50).
+    // Sonnet 5.6 ($2 in, 5m cw $2.50, 1h cw $4.00) + snapshot relative path + Edit absolute path
+    // must deduplicate into one `"src/lib.rs"` entry.
     let lines = [
         r#"{"type":"user","sessionId":"cl-1h-001","timestamp":"2026-12-30T10:00:00Z","cwd":"/tmp/claude-1h","message":{"role":"user","content":"update lib.rs"}}"#,
-        r#"{"type":"assistant","sessionId":"cl-1h-001","timestamp":"2026-12-30T10:00:08Z","cwd":"/tmp/claude-1h","message":{"id":"msg_1","role":"assistant","model":"claude-sonnet-5-6","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000000,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000,"ephemeral_5m_input_tokens":0}},"content":[{"type":"tool_use","name":"Edit","id":"t1","input":{"file_path":"src/lib.rs"}},{"type":"text","text":"Done"}]}}"#,
+        r#"{"type":"assistant","sessionId":"cl-1h-001","timestamp":"2026-12-30T10:00:08Z","cwd":"/tmp/claude-1h","message":{"id":"msg_1","role":"assistant","model":"claude-sonnet-5-6","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000000,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_1h_input_tokens":1000000,"ephemeral_5m_input_tokens":0}},"content":[{"type":"tool_use","name":"Edit","id":"t1","input":{"file_path":"/tmp/claude-1h/src/lib.rs"}},{"type":"text","text":"Done"}]}}"#,
+        r#"{"type":"file-history-snapshot","snapshot":{"messageId":"msg_1","trackedFileBackups":{"src/lib.rs":{"backupFileName":"b1","version":1}},"timestamp":"2026-12-30T10:00:08Z"}}"#,
     ];
     fs::write(proj.join("cl-1h-001.jsonl"), lines.join("\n")).unwrap();
+
+    // Check `--no-index` direct parser parity (M2).
+    let direct = scriber::parser::parse_session(&proj.join("cl-1h-001.jsonl")).unwrap();
+    assert!((direct.cost_usd() - 4.0).abs() < 1e-6);
+    assert_eq!(direct.file_paths_modified, vec!["src/lib.rs".to_string()]);
+    assert!(
+        direct.turn_durations.is_empty(),
+        "Claude must not mix derived turns with native turn_durations"
+    );
+
+    // Opus 5.6 fast mode + 1h cache writes = 2.0x fast input ($8.00 * 2.0 = $16.00/MTok).
+    let fast_u = TokenUsage {
+        cache_creation_tokens: 1_000_000,
+        ..Default::default()
+    };
+    let fast_1h_cost = fast_u.cost_with_usage_details(
+        Some("claude-opus-5-6"),
+        &fast_u,
+        1_000_000,
+        1_000_000,
+        None,
+    );
+    assert!(
+        (fast_1h_cost - 16.0).abs() < 1e-6,
+        "expected $16.00 for Opus 5.6 fast 1h cache write, got {fast_1h_cost}"
+    );
 
     let db_path = tmp.path().join("index.db");
     let mut store = IndexStore::open_at(&db_path).unwrap();
@@ -105,101 +155,132 @@ fn claude_1h_cache_writes_edit_files_and_derived_turns_round_trip_through_index(
     let sum = store
         .query_cost_summary(None, &ResolvedFilter::default())
         .unwrap();
-    assert!(
-        (sum.cost_usd - 4.0).abs() < 1e-6,
-        "expected $4.00 for 1M 1h cache write on Sonnet 5.6, got {}",
-        sum.cost_usd
-    );
-
-    // Direct TokenUsage unit math check as well.
-    let u = TokenUsage {
-        cache_creation_tokens: 1_000_000,
-        ..Default::default()
-    };
-    assert!(
-        (u.cost_with_details(
-            Some("claude-sonnet-5-6"),
-            &TokenUsage::default(),
-            1_000_000,
-            None
-        ) - 4.0)
-            .abs()
-            < 1e-6
-    );
+    assert!((sum.cost_usd - 4.0).abs() < 1e-6);
 
     let files = store
         .query_file_mods(None, None, &ResolvedFilter::default(), 10)
         .unwrap();
-    assert_eq!(files.len(), 1);
+    assert_eq!(files.len(), 1, "snapshot + Edit absolute path must dedup");
     assert_eq!(files[0].file_path, "src/lib.rs");
 
-    let summary = store.query_summary(&ResolvedFilter::default()).unwrap();
-    assert_eq!(summary.median_turn_duration_ms, Some(8000.0));
+    // Simulate legacy pre-upgrade DB: clear claude_usage_revision + downgrade cost_usd to 5m ($2.50).
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute("DELETE FROM meta WHERE key = 'claude_usage_revision'", [])
+        .unwrap();
+    conn.execute(
+        "UPDATE token_usage SET cost_usd = 2.50, fast_usage = NULL",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Next ensure_fresh must detect stale claude_usage_revision and reparse on-disk file!
+    let mut reopened = IndexStore::open_at(&db_path).unwrap();
+    reopened.ensure_fresh(&providers).unwrap();
+    let after = reopened
+        .query_cost_summary(None, &ResolvedFilter::default())
+        .unwrap();
+    assert!(
+        (after.cost_usd - 4.0).abs() < 1e-6,
+        "claude_usage_revision upgrade must reparse on-disk 1h writes, got {}",
+        after.cost_usd
+    );
+    assert_eq!(reopened.check_rollup_drift().unwrap(), 0);
 }
 
 #[test]
-fn codex_apply_patch_and_pi_tool_calls_extract_files_and_turns() {
+fn codex_apply_patch_json_escaping_pi_whole_turns_and_str_replace_view_skip() {
     let tmp = TempDir::new().unwrap();
 
-    // 1. Codex session with custom_tool_call `apply_patch`.
-    let codex_dir = tmp.path().join("codex");
-    let day = codex_dir.join("sessions/2026/12/30");
-    fs::create_dir_all(&day).unwrap();
+    // Codex session with BOTH custom_tool_call apply_patch, function_call JSON-escaped
+    // apply_patch, and a read-only str_replace_editor view (must be ignored).
+    let codex_root = tmp.path().join("codex");
+    let codex_sess_dir = codex_root.join("sessions/2026/12/30");
+    fs::create_dir_all(&codex_sess_dir).unwrap();
     let codex_lines = [
-        r#"{"type":"session_meta","timestamp":"2026-12-30T10:00:00Z","payload":{"id":"cdx-patch-001","cwd":"/tmp/codex-repo"}}"#,
-        r#"{"type":"turn_context","timestamp":"2026-12-30T10:00:00Z","payload":{"model":"gpt-6.2-sol"}}"#,
-        r#"{"type":"event_msg","timestamp":"2026-12-30T10:00:00Z","payload":{"type":"user_message","message":"fix parser"}}"#,
-        r#"{"type":"response_item","timestamp":"2026-12-30T10:00:03Z","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: src/parser.rs\n*** Add File: src/new_mod.rs\n*** End Patch"}}"#,
-        r#"{"type":"event_msg","timestamp":"2026-12-30T10:00:05Z","payload":{"type":"agent_message","message":"Patched both files."}}"#,
+        r#"{"timestamp":"2026-12-30T10:00:00Z","type":"session_meta","payload":{"id":"cdx-1","cwd":"/tmp/demo-repo"}}"#,
+        r#"{"timestamp":"2026-12-30T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"patch files"}}"#,
+        r#"{"timestamp":"2026-12-30T10:00:03Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: /tmp/demo-repo/src/main.rs\n*** Add File: src/new_mod.rs\n*** End Patch"}}"#,
+        r#"{"timestamp":"2026-12-30T10:00:04Z","type":"response_item","payload":{"type":"function_call","name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\\n*** Update File: src/main.rs\\n*** Update File: src/fn_patch.rs\\n*** End Patch\"}"}}"#,
+        r#"{"timestamp":"2026-12-30T10:00:04Z","type":"response_item","payload":{"type":"function_call","name":"str_replace_editor","arguments":"{\"command\":\"view\",\"path\":\"src/read_only.rs\"}"}}"#,
+        r#"{"timestamp":"2026-12-30T10:00:05Z","type":"event_msg","payload":{"type":"agent_message","message":"Working on it..."}}"#,
+        r#"{"timestamp":"2026-12-30T10:00:11Z","type":"event_msg","payload":{"type":"agent_message","message":"All done! Note we previously merged https://github.com/other/repo/pull/42"}}"#,
     ];
-    fs::write(day.join("rollout-cdx-patch.jsonl"), codex_lines.join("\n")).unwrap();
+    fs::write(
+        codex_sess_dir.join("rollout-2026-12-30-cdx-1.jsonl"),
+        codex_lines.join("\n"),
+    )
+    .unwrap();
 
-    // 2. Pi session with `edit` tool call.
-    let pi_dir = tmp.path().join("pi-agent");
-    let pi_proj = pi_dir.join("sessions/--tmp-pi-repo--");
-    fs::create_dir_all(&pi_proj).unwrap();
+    // Pi session with write/edit tool calls and multi-step assistant reply (whole turn = 7s).
+    let pi_root = tmp.path().join("pi");
+    let pi_sess_dir = pi_root.join("sessions/-tmp-pi-repo");
+    fs::create_dir_all(&pi_sess_dir).unwrap();
     let pi_lines = [
-        r#"{"type":"session","id":"pi-edit-001","timestamp":"2026-12-30T11:00:00Z","cwd":"/tmp/pi-repo"}"#,
-        r#"{"type":"message","timestamp":"2026-12-30T11:00:00Z","message":{"role":"user","content":"edit main"}}"#,
-        r#"{"type":"message","timestamp":"2026-12-30T11:00:04Z","message":{"role":"assistant","model":"claude-sonnet-5-6","provider":"anthropic","content":[{"type":"toolCall","id":"c1","name":"edit","arguments":{"path":"src/main.rs"}},{"type":"text","text":"Edited src/main.rs"}],"usage":{"input":100,"output":20,"cost":{"total":0.01}}}}"#,
+        r#"{"type":"session","id":"pi-1","cwd":"/tmp/pi-repo","timestamp":"2026-12-30T11:00:00Z"}"#,
+        r#"{"type":"message","timestamp":"2026-12-30T11:00:01Z","message":{"role":"user","content":"edit config"}}"#,
+        r#"{"type":"message","timestamp":"2026-12-30T11:00:03Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-5-6","content":[{"type":"toolCall","id":"c1","name":"edit","arguments":{"path":"/tmp/pi-repo/src/cfg.rs"}},{"type":"text","text":"Editing..."}],"usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.001}}}}"#,
+        r#"{"type":"message","timestamp":"2026-12-30T11:00:08Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-5-6","content":[{"type":"text","text":"Updated!"}],"usage":{"input":50,"output":25,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.001}}}}"#,
     ];
-    fs::write(pi_proj.join("2026_pi-edit-001.jsonl"), pi_lines.join("\n")).unwrap();
+    fs::write(pi_sess_dir.join("pi-1.jsonl"), pi_lines.join("\n")).unwrap();
 
     let db_path = tmp.path().join("index.db");
     let mut store = IndexStore::open_at(&db_path).unwrap();
     let providers = vec![
-        Provider::Codex(CodexProvider::at(codex_dir)),
-        Provider::Pi(PiProvider::at(pi_dir)),
+        Provider::Codex(CodexProvider::at(codex_root)),
+        Provider::Pi(PiProvider::at(pi_root)),
     ];
     assert_eq!(store.sync_now(&providers).unwrap(), 2);
 
     let files: Vec<String> = store
-        .query_file_mods(None, None, &ResolvedFilter::default(), 10)
+        .query_file_mods(None, None, &ResolvedFilter::default(), 20)
         .unwrap()
         .into_iter()
         .map(|f| f.file_path)
         .collect();
+    assert!(files.contains(&"src/main.rs".to_string()));
+    assert!(files.contains(&"src/new_mod.rs".to_string()));
+    assert!(files.contains(&"src/fn_patch.rs".to_string()));
+    assert!(files.contains(&"src/cfg.rs".to_string()));
     assert!(
-        files.contains(&"src/parser.rs".to_string()),
-        "got {files:?}"
+        !files.contains(&"src/read_only.rs".to_string()),
+        "str_replace_editor view must not count as file modification"
     );
-    assert!(
-        files.contains(&"src/new_mod.rs".to_string()),
-        "got {files:?}"
+    assert_eq!(
+        files.iter().filter(|p| p.as_str() == "src/main.rs").count(),
+        1,
+        "absolute + relative src/main.rs must dedup"
     );
-    assert!(files.contains(&"src/main.rs".to_string()), "got {files:?}");
 
+    // Mentioning "merged https://github.com/other/repo/pull/42" must NOT create a PR link (M5).
+    let prs = store
+        .query_pr_links(None, &ResolvedFilter::default(), 10)
+        .unwrap();
+    assert!(
+        prs.is_empty(),
+        "mentioned/merged PR URL must not be recorded as created: {prs:?}"
+    );
+
+    // Whole-turn duration: Codex 10:00:01 → 10:00:11 (10s), Pi 11:00:01 → 11:00:08 (7s).
     let turns = store
         .query_turn_stats(None, &ResolvedFilter::default(), 10)
         .unwrap();
-    assert_eq!(turns.len(), 2, "both Codex and Pi should report turn stats");
+    let codex_turn = turns
+        .iter()
+        .find(|t| t.project.contains("demo-repo"))
+        .unwrap();
+    assert_eq!(codex_turn.max_duration_ms, 10_000);
+    let pi_turn = turns
+        .iter()
+        .find(|t| t.project.contains("pi-repo"))
+        .unwrap();
+    assert_eq!(pi_turn.max_duration_ms, 7_000);
 }
 
 #[test]
 fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     let tmp = TempDir::new().unwrap();
 
-    // Antigravity Helium + stop_reason + turn duration.
     let agy_root = tmp.path().join("agy");
     let agy_log = agy_root.join("brain/conv-helium-1/.system_generated/logs");
     fs::create_dir_all(&agy_log).unwrap();
@@ -209,9 +290,9 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     ];
     fs::write(agy_log.join("transcript.jsonl"), agy_lines.join("\n")).unwrap();
 
-    // Cursor CLI under `<root>/projects/<encoded>/agent-transcripts/*.jsonl`.
-    let cursor_root = tmp.path().join("cursor");
-    let cursor_tr = cursor_root.join("projects/Users-dev-Projects-demo/agent-transcripts");
+    // Direct `--session-dir cursor=<projects-dir>` without an extra `projects/` wrapper.
+    let cursor_projects = tmp.path().join("cursor-projects");
+    let cursor_tr = cursor_projects.join("Users-dev-Projects-demo/agent-transcripts");
     fs::create_dir_all(&cursor_tr).unwrap();
     let cursor_lines = [
         r#"{"role":"user","timestamp":"2026-12-30T12:00:00Z","content":"fix bug"}"#,
@@ -219,7 +300,6 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     ];
     fs::write(cursor_tr.join("cli-sess-1.jsonl"), cursor_lines.join("\n")).unwrap();
 
-    // Legacy Amazon Q JSONL under KiroProvider root.
     let q_root = tmp.path().join("amazonq");
     fs::create_dir_all(&q_root).unwrap();
     fs::write(
@@ -233,12 +313,11 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     let mut store = IndexStore::open_at(&db_path).unwrap();
     let providers = vec![
         Provider::Antigravity(AntigravityProvider::at(agy_root)),
-        Provider::Cursor(CursorProvider::at(cursor_root)),
+        Provider::Cursor(CursorProvider::at(cursor_projects)),
         Provider::Kiro(KiroProvider::at(q_root)),
     ];
     assert_eq!(store.sync_now(&providers).unwrap(), 3);
 
-    // Helium priced at $1.50 * 1M + $7.50 * 0.1M = $2.25.
     let agy_filter = ResolvedFilter {
         providers: vec!["antigravity".to_string()],
         ..Default::default()
@@ -249,7 +328,6 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     assert_eq!(agy_sum.median_turn_duration_ms, Some(6000.0));
     assert_eq!(agy_sum.top_stop_reasons, vec![("STOP".to_string(), 1)]);
 
-    // Cursor CLI + Kiro PR links extracted.
     let prs = store
         .query_pr_links(None, &ResolvedFilter::default(), 10)
         .unwrap();
@@ -258,47 +336,51 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
 }
 
 #[test]
-fn new_harnesses_qwen_continue_and_aider_index_and_query_cleanly() {
+fn qwen_continue_and_aider_real_formats_and_library_api_work() {
     let tmp = TempDir::new().unwrap();
 
-    // 1. Qwen Code (`~/.qwen/tmp/<hash>/chats/session-*.json`).
+    // 1. Qwen Code real current layout (`~/.qwen/projects/<encoded>/chats/<id>.jsonl`),
+    // plus ignored `logs.json` and `checkpoints/cp.json`.
     let qwen_root = tmp.path().join("qwen");
-    let qwen_proj = qwen_root.join("tmp/abc123");
+    let qwen_proj = qwen_root.join("projects/-tmp-qwen-repo");
     fs::create_dir_all(qwen_proj.join("chats")).unwrap();
-    fs::write(qwen_proj.join(".project_root"), "/tmp/qwen-repo\n").unwrap();
+    fs::create_dir_all(qwen_proj.join("checkpoints")).unwrap();
     fs::write(
-        qwen_proj.join("chats/session-2026-12-30.json"),
-        r#"{
-          "sessionId": "qwen-s1",
-          "startTime": "2026-12-30T10:00:00Z",
-          "lastUpdated": "2026-12-30T10:00:05Z",
-          "messages": [
-            {"type": "user", "timestamp": "2026-12-30T10:00:00Z", "content": "add qwen test"},
-            {"type": "qwen", "timestamp": "2026-12-30T10:00:05Z", "model": "dashscope/qwen3-coder",
-             "content": "Created https://github.com/utensils/scriber/pull/777",
-             "tokens": {"input": 2000, "cached": 500, "output": 400},
-             "toolCalls": [{"name": "write_file", "args": {"path": "src/qwen_demo.rs"}}]}
-          ]
-        }"#,
+        qwen_proj.join("logs.json"),
+        r#"[{"type":"user","content":"dup"}]"#,
     )
     .unwrap();
+    fs::write(qwen_proj.join("checkpoints/cp.json"), r#"{"messages":[]}"#).unwrap();
+    let qwen_jsonl = [
+        r#"{"type":"user","sessionId":"qwen-s1","cwd":"/tmp/qwen-repo","timestamp":"2026-12-30T10:00:00Z","message":{"role":"user","parts":[{"text":"add qwen test"}]}}"#,
+        r#"{"type":"assistant","sessionId":"qwen-s1","cwd":"/tmp/qwen-repo","timestamp":"2026-12-30T10:00:05Z","model":"dashscope/qwen3-coder","message":{"role":"model","parts":[{"thought":true,"text":"thinking..."},{"functionCall":{"name":"write_file","args":{"path":"/tmp/qwen-repo/src/qwen_demo.rs"}}},{"text":"Created https://github.com/utensils/scriber/pull/777"}]},"usageMetadata":{"promptTokenCount":2000,"cachedContentTokenCount":500,"candidatesTokenCount":400,"thoughtsTokenCount":100}}"#,
+    ];
+    fs::write(qwen_proj.join("chats/qwen-s1.jsonl"), qwen_jsonl.join("\n")).unwrap();
 
-    // 2. Continue (`~/.continue/sessions/*.json`, skipping `sessions.json`).
+    // 2. Continue real layout: `dateCreated` lives ONLY in `sessions.json`,
+    // `chatModelTitle` is `"Claude Opus 4.5"`, usage uses `promptTokensDetails`.
     let cont_root = tmp.path().join("continue-sessions");
     fs::create_dir_all(&cont_root).unwrap();
-    fs::write(cont_root.join("sessions.json"), "[]").unwrap();
+    fs::write(
+        cont_root.join("sessions.json"),
+        r#"[{"sessionId":"cont-s1","title":"Refactor","dateCreated":"1798624800000","workspaceDirectory":"/tmp/continue-repo"}]"#,
+    )
+    .unwrap();
     fs::write(
         cont_root.join("cont-s1.json"),
         r#"{
           "sessionId": "cont-s1",
-          "workspaceDirectory": "/tmp/continue-repo",
-          "dateCreated": "1798624800000",
-          "chatModelTitle": "claude-sonnet-5-6",
+          "chatModelTitle": "Claude Opus 4.5",
+          "usage": {"totalCost": 0.42},
           "history": [
-            {"timestamp": 1798624800000, "message": {"role": "user", "content": "refactor module"}},
-            {"timestamp": 1798624804000, "message": {
+            {"message": {"role": "user", "content": "refactor module"}},
+            {"message": {
               "role": "assistant", "content": "Done!",
-              "usage": {"promptTokens": 1000, "completionTokens": 200},
+              "usage": {
+                "promptTokens": 1500,
+                "completionTokens": 200,
+                "promptTokensDetails": {"cachedTokens": 400, "cacheWriteTokens": 100}
+              },
               "toolCalls": [{"function": {"name": "edit_file", "arguments": "{\"path\":\"src/cont.rs\"}"}}]
             }}
           ]
@@ -306,59 +388,120 @@ fn new_harnesses_qwen_continue_and_aider_index_and_query_cleanly() {
     )
     .unwrap();
 
-    // 3. Aider (`.aider.chat.history.md` under an explicit workspace root).
+    // 3. Aider real multi-session `.aider.chat.history.md` with multi-line prompts,
+    // `> Model:`, and `> Tokens: ... Cost: ...` lines.
     let aider_ws = tmp.path().join("aider-projects");
     let aider_repo = aider_ws.join("my-app");
     fs::create_dir_all(aider_repo.join("target")).unwrap();
     fs::write(aider_repo.join("target/.aider.chat.history.md"), "ignored").unwrap();
     fs::write(
         aider_repo.join(".aider.chat.history.md"),
-        "# aider chat started at 2026-12-30 14:00:00\n\
+        "# aider chat started at 2026-12-29 09:00:00\n\
+         > Model: claude-sonnet-5-6 with diff edit format\n\
+         #### first line of prompt\n\
+         #### second line of same prompt\n\
+         > Applied edit to src/first.rs\n\
+         > Tokens: 3.2k sent, 412 received. Cost: $0.01 message, $0.01 session.\n\
+         Finished first task.\n\
+         # aider chat started at 2026-12-30 14:00:00\n\
          > Main model: claude-sonnet-5-6\n\
          #### implement healthcheck\n\
          > Applied edit to src/health.rs\n\
-         Added healthcheck and opened https://github.com/utensils/scriber/pull/666\n",
+         > Tokens: 1.5k sent, 2.0k cache write, 10k cache hit, 500 received. Cost: $0.02 message, $0.02 session.\n\
+         Opened https://github.com/utensils/scriber/pull/666\n",
     )
     .unwrap();
 
-    let qwen = QwenProvider::at(qwen_root);
-    let cont = ContinueProvider::at(cont_root);
-    let aider = AiderProvider::at(aider_ws);
-    assert_eq!(qwen.enumerate().unwrap().len(), 1);
-    assert_eq!(cont.enumerate().unwrap().len(), 1);
-    assert_eq!(aider.enumerate().unwrap().len(), 1);
+    assert_eq!(
+        QwenProvider::at(qwen_root.clone())
+            .enumerate()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        ContinueProvider::at(cont_root.clone())
+            .enumerate()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        AiderProvider::at(aider_ws.clone())
+            .enumerate()
+            .unwrap()
+            .len(),
+        2,
+        "two aider headers must produce two distinct sessions"
+    );
 
-    let db_path = tmp.path().join("index.db");
-    let mut store = IndexStore::open_at(&db_path).unwrap();
-    let providers = vec![
-        Provider::Qwen(qwen),
-        Provider::Continue(cont),
-        Provider::Aider(aider),
-    ];
-    assert_eq!(store.sync_now(&providers).unwrap(), 3);
-    assert_eq!(store.check_rollup_drift().unwrap(), 0);
-
-    let by_prov = store
-        .query_cost_by_provider(None, &ResolvedFilter::default())
+    // Exercise the public `scriber::api::Scriber` library facade end-to-end!
+    let mut sources = SourceConfig::default();
+    sources
+        .add_directory(&format!("qwen={}", qwen_root.display()))
         .unwrap();
-    let prov_ids: Vec<&str> = by_prov.iter().map(|r| r.provider.as_str()).collect();
-    assert!(prov_ids.contains(&"qwen"));
-    assert!(prov_ids.contains(&"continue"));
-    assert!(prov_ids.contains(&"aider"));
+    sources
+        .add_directory(&format!("continue={}", cont_root.display()))
+        .unwrap();
+    sources
+        .add_directory(&format!("aider={}", aider_ws.display()))
+        .unwrap();
+    let cfg = ScriberConfig {
+        state_dir: Some(tmp.path().join("state")),
+        providers: vec![ApiProvider::Qwen, ApiProvider::Continue, ApiProvider::Aider],
+        pricing_overrides: BTreeMap::new(),
+    };
+    let mut client = Scriber::with_sources(cfg, &sources).unwrap();
+    assert_eq!(client.sync_now().unwrap(), 4);
+    assert_eq!(client.index().check_rollup_drift().unwrap(), 0);
 
-    let files: Vec<String> = store
-        .query_file_mods(None, None, &ResolvedFilter::default(), 10)
+    // Continue joined dateCreated from sessions.json so `--since 2026-12-01` finds it,
+    // and honored session-level `usage.totalCost` ($0.42).
+    let cont_cost = client
+        .costs_by_provider(
+            None,
+            Filter {
+                providers: vec![ApiProvider::Continue],
+                since: Some("2026-12-01".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(cont_cost.len(), 1);
+    assert!((cont_cost[0].cost_usd - 0.42).abs() < 1e-6);
+    assert_eq!(cont_cost[0].cache_read_tokens, 400);
+    assert_eq!(cont_cost[0].cache_creation_tokens, 100);
+
+    // Aider parsed tokens + embedded cost ($0.01 + $0.02 = $0.03) across 2 sessions.
+    let aider_cost = client
+        .costs_by_provider(
+            None,
+            Filter {
+                providers: vec![ApiProvider::Aider],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(aider_cost.len(), 1);
+    assert_eq!(aider_cost[0].session_count, 2);
+    assert!((aider_cost[0].cost_usd - 0.03).abs() < 1e-6);
+    assert_eq!(aider_cost[0].input_tokens, 4_700);
+    assert_eq!(aider_cost[0].cache_creation_tokens, 2_000);
+    assert_eq!(aider_cost[0].cache_read_tokens, 10_000);
+
+    // Qwen parsed usageMetadata (input=1500, cached=500, output=500) + normalized file path.
+    let files: Vec<String> = client
+        .files(None, None, Filter::default(), 10)
         .unwrap()
         .into_iter()
         .map(|f| f.file_path)
         .collect();
     assert!(files.contains(&"src/qwen_demo.rs".to_string()));
     assert!(files.contains(&"src/cont.rs".to_string()));
+    assert!(files.contains(&"src/first.rs".to_string()));
     assert!(files.contains(&"src/health.rs".to_string()));
 
-    let prs = store
-        .query_pr_links(None, &ResolvedFilter::default(), 10)
-        .unwrap();
+    let prs = client.prs(None, Filter::default(), 10).unwrap();
     assert!(prs.iter().any(|p| p.pr_number == 777));
     assert!(prs.iter().any(|p| p.pr_number == 666));
 }

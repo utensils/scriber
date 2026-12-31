@@ -221,8 +221,8 @@ pub const REMOTE_PROVIDER_SPECS: &[RemoteProviderSpec] = &[
     },
     RemoteProviderSpec {
         kind: ProviderKind::Qwen,
-        linux_roots: &[".qwen/tmp"],
-        macos_roots: &[".qwen/tmp"],
+        linux_roots: &[".qwen/projects", ".qwen/tmp"],
+        macos_roots: &[".qwen/projects", ".qwen/tmp"],
         has_sqlite: false,
     },
     RemoteProviderSpec {

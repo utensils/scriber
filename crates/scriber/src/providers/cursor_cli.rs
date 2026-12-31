@@ -1,5 +1,5 @@
 //! Cursor CLI (`cursor-agent`) transcript discovery and parsing for
-//! `~/.cursor/projects/<encoded-cwd>/agent-transcripts/*.jsonl` (and `.txt`).
+//! `~/.cursor/projects/<encoded-cwd>/agent-transcripts/*.{jsonl,json}`.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -14,9 +14,56 @@ use super::telemetry::{
 use super::{DiscoveredFile, MessageForFts, ProviderRecord};
 use crate::parser::stream_records;
 
-/// Enumerate Cursor CLI transcripts under `<projects_dir>/*/agent-transcripts/`.
+/// Resolve a Cursor CLI projects directory from a root passed to `CursorProvider::at`
+/// or `SCRIBER_CURSOR_DIR`. Supports:
+/// - `<root>/projects/<encoded>/agent-transcripts/...`
+/// - `<root>/<encoded>/agent-transcripts/...` (e.g. `--session-dir cursor=~/.cursor/projects`)
+/// - `<root>/agent-transcripts/...` or `<root>` itself named `agent-transcripts`
+pub(super) fn resolve_cli_projects_dir(root: &Path) -> Option<PathBuf> {
+    let nested = root.join("projects");
+    if nested.is_dir() {
+        return Some(nested);
+    }
+    if !root.is_dir() {
+        return None;
+    }
+    if root.file_name().and_then(|n| n.to_str()) == Some("agent-transcripts")
+        || root.join("agent-transcripts").is_dir()
+    {
+        return Some(root.to_path_buf());
+    }
+    let has_child_transcripts = std::fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().join("agent-transcripts").is_dir());
+    has_child_transcripts.then(|| root.to_path_buf())
+}
+
+/// Enumerate Cursor CLI transcripts under `<projects_dir>/*/agent-transcripts/`,
+/// `<projects_dir>/agent-transcripts/`, or directly inside `agent-transcripts/`.
 pub(super) fn enumerate_cursor_cli_transcripts(projects_dir: &Path) -> Vec<DiscoveredFile> {
     let mut files = Vec::new();
+    if projects_dir.file_name().and_then(|n| n.to_str()) == Some("agent-transcripts") {
+        let encoded = projects_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let project_display = decode_cursor_project(&encoded);
+        collect_cli_files(projects_dir, &project_display, &mut files);
+        return files;
+    }
+    let direct_tr = projects_dir.join("agent-transcripts");
+    if direct_tr.is_dir() {
+        let encoded = projects_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let project_display = decode_cursor_project(&encoded);
+        collect_cli_files(&direct_tr, &project_display, &mut files);
+    }
     let Ok(projects) = std::fs::read_dir(projects_dir) else {
         return files;
     };
@@ -58,7 +105,7 @@ fn collect_cli_files(dir: &Path, project_display: &str, out: &mut Vec<Discovered
                 project_display: project_display.to_string(),
                 parent_session_id: None,
                 archived: false,
-                source_key: sid.map(|s| format!("cli:{s}")),
+                source_key: sid,
             });
         }
     }

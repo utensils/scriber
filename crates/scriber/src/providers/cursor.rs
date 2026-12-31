@@ -30,15 +30,19 @@ pub struct CursorProvider {
 
 impl CursorProvider {
     pub fn new() -> Result<Self> {
-        let home = dirs::home_dir().context("could not find home directory")?;
-        let cli_projects_dir = Some(super::cursor_cli::cursor_cli_projects_dir(&home));
-        let user_dirs = if let Ok(v) = std::env::var("SCRIBER_CURSOR_DIR")
+        let (user_dirs, cli_projects_dir) = if let Ok(v) = std::env::var("SCRIBER_CURSOR_DIR")
             && !v.trim().is_empty()
         {
-            vec![expand_home(v.trim())?]
+            let dir = expand_home(v.trim())?;
+            let cli = super::cursor_cli::resolve_cli_projects_dir(&dir);
+            (vec![dir], cli)
         } else {
+            let home = dirs::home_dir().context("could not find home directory")?;
             let config = dirs::config_dir().context("could not find config directory")?;
-            vec![config.join("Cursor").join("User")]
+            (
+                vec![config.join("Cursor").join("User")],
+                Some(super::cursor_cli::cursor_cli_projects_dir(&home)),
+            )
         };
         Ok(Self {
             user_dirs,
@@ -48,10 +52,15 @@ impl CursorProvider {
     }
 
     pub fn at(user_dir: PathBuf) -> Self {
-        let cli_projects_dir = user_dir
-            .join("projects")
-            .is_dir()
-            .then(|| user_dir.join("projects"));
+        let cli_projects_dir = super::cursor_cli::resolve_cli_projects_dir(&user_dir);
+        Self {
+            user_dirs: vec![user_dir],
+            cli_projects_dir,
+            fingerprints: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn at_with_cli(user_dir: PathBuf, cli_projects_dir: Option<PathBuf>) -> Self {
         Self {
             user_dirs: vec![user_dir],
             cli_projects_dir,
@@ -174,7 +183,18 @@ impl SessionProvider for CursorProvider {
         if let Some(ref cli_dir) = self.cli_projects_dir
             && cli_dir.is_dir()
         {
-            files.extend(super::cursor_cli::enumerate_cursor_cli_transcripts(cli_dir));
+            let seen_ide: BTreeSet<String> =
+                files.iter().filter_map(|f| f.source_key.clone()).collect();
+            for cli_file in super::cursor_cli::enumerate_cursor_cli_transcripts(cli_dir) {
+                if cli_file
+                    .source_key
+                    .as_ref()
+                    .is_some_and(|k| seen_ide.contains(k))
+                {
+                    continue;
+                }
+                files.push(cli_file);
+            }
         }
 
         if let Ok(mut guard) = self.fingerprints.lock() {

@@ -111,7 +111,7 @@ pub fn parse_claude_session(path: &Path) -> Result<ProviderRecord> {
     {
         entry.duration_ms = last.signed_duration_since(first).num_milliseconds().max(0) as u64;
     }
-    super::telemetry::derive_turn_durations_if_empty(&mut entry);
+    super::telemetry::normalize_record_modified_files(&mut entry);
 
     Ok(entry)
 }
@@ -310,6 +310,7 @@ fn apply_assistant_record(
             cache_creation_tokens,
             cache_read_tokens,
         });
+        model_stats.fast_cache_creation_1h_tokens += cache_creation_1h_tokens;
     }
     if is_new_msg {
         model_stats.assistant_message_count += 1;

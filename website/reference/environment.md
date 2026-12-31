@@ -7,9 +7,17 @@ Environment variables and paths scriber reads.
 | Var                          | Effect                                                                                                                                         |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SCRIBER_CONFIG`             | Select a source configuration JSON file; global `--config FILE` takes precedence.                                                              |
-| `SCRIBER_DIR`                | Override the location of `~/.scriber/` (index, debug logs).                                                                                    |
+| `SCRIBER_REMOTES_CONFIG`     | Select a multi-host remotes JSON file; global `--remotes-config FILE` takes precedence.                                                        |
+| `SCRIBER_HOST`               | Override the display host label for local sessions (takes precedence over `remotes.json` `local_host` and OS hostname).                        |
+| `SCRIBER_DIR`                | Override the location of `~/.scriber/` (index, mirrors, debug logs).                                                                           |
 | `SCRIBER_COPILOT_DIR`        | GitHub Copilot CLI data root to read for the `copilot` provider. Default `~/.copilot`.                                                         |
 | `SCRIBER_VSCODE_USER_DIR`    | VS Code `User` directory to read for the `copilot-vscode` provider. Default: the platform config dir's `Code/User` and `Code - Insiders/User`. |
+| `SCRIBER_CURSOR_DIR`         | Override Cursor `User` or Cursor CLI `projects` directory for the `cursor` provider (isolates from default `~/.cursor/projects`).              |
+| `SCRIBER_ANTIGRAVITY_DIR`    | Override Antigravity state directory for the `antigravity` provider.                                                                           |
+| `SCRIBER_KIRO_DIR`           | Override Kiro / Amazon Q CLI sessions directory for the `kiro` provider.                                                                       |
+| `SCRIBER_QWEN_DIR`           | Override Qwen Code data root for the `qwen` provider. Default `~/.qwen`.                                                                       |
+| `SCRIBER_CONTINUE_DIR`       | Override Continue sessions directory for the `continue` provider. Default `~/.continue/sessions`.                                              |
+| `SCRIBER_AIDER_DIR`          | Override Aider history file or workspace directory to scan for `.aider.chat.history.md`. Default `~/.aider.chat.history.md`.                   |
 | `OMP_PROFILE` / `PI_PROFILE` | Select the OMP profile; OMP_PROFILE takes precedence.                                                                                          |
 | `PI_CODING_AGENT_DIR`        | Override OMP agent data directory for the default profile.                                                                                     |
 | `XDG_DATA_HOME`              | OpenCode data parent; OMP uses an adopted `omp/` data root when present.                                                                       |
@@ -33,19 +41,23 @@ by the `scriber` binary:
 
 ## Paths
 
-| Path                                                    | Purpose                                                                                                                         |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `~/.claude/projects/`                                   | Source of truth — Claude Code's session transcripts. **Read-only for scriber.**                                                 |
-| `${OPENCLAW_STATE_DIR:-~/.openclaw}/agents/*/sessions/` | Source of truth — OpenClaw transcripts and trajectory sidecars. **Read-only for scriber.**                                      |
-| `${SCRIBER_COPILOT_DIR:-~/.copilot}/session-state/`     | Source of truth — GitHub Copilot CLI event logs. **Read-only for scriber.**                                                     |
-| VS Code `User/workspaceStorage/*/chatSessions/`         | Source of truth — VS Code Copilot Chat sessions. **Read-only for scriber.**                                                     |
-| `~/.scriber/config.json`                                | Optional extra transcript directories for every provider; see [configuration](/guide/providers#additional-session-directories). |
-| `~/.omp/agent/sessions/`                                | OMP transcripts and nested subagents (read-only).                                                                               |
-| `~/.gemini/tmp/`                                        | Gemini CLI recordings (read-only).                                                                                              |
-| `~/.local/share/opencode/`                              | OpenCode SQLite database or legacy JSON storage (read-only).                                                                    |
-| `~/.scriber/index.db`                                   | SQLite index.                                                                                                                   |
-| `~/.scriber/debug/latest.log`                           | Default target for `scriber watch` + `claude --debug-file`.                                                                     |
-| `~/.cargo/bin/scriber`                                  | Binary, if installed via `cargo install`.                                                                                       |
+| Path                                                    | Purpose                                                                                                                |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `~/.claude/projects/`                                   | Source of truth — Claude Code's session transcripts. **Read-only for scriber.**                                        |
+| `${OPENCLAW_STATE_DIR:-~/.openclaw}/agents/*/sessions/` | Source of truth — OpenClaw transcripts and trajectory sidecars. **Read-only for scriber.**                             |
+| `${SCRIBER_COPILOT_DIR:-~/.copilot}/session-state/`     | Source of truth — GitHub Copilot CLI event logs. **Read-only for scriber.**                                            |
+| VS Code `User/workspaceStorage/*/chatSessions/`         | Source of truth — VS Code Copilot Chat sessions. **Read-only for scriber.**                                            |
+| `~/.scriber/config.json`                                | Optional extra transcript directories, project overrides, monthly budget, and `pricing_overrides`.                     |
+| `~/.scriber/remotes.json`                               | Optional multi-host SSH remote sync configuration (`local_host` and `remotes`).                                        |
+| `~/.qwen/projects/*/chats/`                             | Qwen Code CLI transcripts (read-only; legacy `~/.qwen/tmp/*/chats/` also supported).                                   |
+| `~/.continue/sessions/`                                 | Continue IDE & CLI saved sessions + `sessions.json` manifest (read-only).                                              |
+| `~/.aider.chat.history.md`                              | Default Aider Markdown history file (read-only; add workspace dirs via `SCRIBER_AIDER_DIR` or `--session-dir aider=`). |
+| `~/.omp/agent/sessions/`                                | OMP transcripts and nested subagents (read-only).                                                                      |
+| `~/.gemini/tmp/`                                        | Gemini CLI recordings (read-only).                                                                                     |
+| `~/.local/share/opencode/`                              | OpenCode SQLite database or legacy JSON storage (read-only).                                                           |
+| `~/.scriber/index.db`                                   | SQLite index.                                                                                                          |
+| `~/.scriber/debug/latest.log`                           | Default target for `scriber watch` + `claude --debug-file`.                                                            |
+| `~/.cargo/bin/scriber`                                  | Binary, if installed via `cargo install`.                                                                              |
 
 ## Running under direnv
 

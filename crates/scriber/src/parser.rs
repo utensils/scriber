@@ -18,6 +18,8 @@ pub struct ModelSessionStats {
     /// Subset of `usage.cache_creation_tokens` explicitly recorded as Claude
     /// 1-hour ephemeral cache writes (`ephemeral_1h_input_tokens`, 2.0× input).
     pub cache_creation_1h_tokens: u64,
+    /// Subset of `cache_creation_1h_tokens` recorded under `speed="fast"`.
+    pub fast_cache_creation_1h_tokens: u64,
     pub assistant_message_count: u64,
     pub inference_geos: BTreeSet<String>,
     pub service_tiers: BTreeSet<String>,
@@ -37,6 +39,22 @@ impl ModelSessionStats {
         } else {
             Some(self.speed_sum / self.speed_samples as f64)
         }
+    }
+
+    /// Authoritative cost calculation for this model bucket, honoring
+    /// `embedded_cost`, effective-date schedules, Claude fast mode, and 1-hour
+    /// ephemeral cache writes.
+    pub fn cost_usd(&self, model: Option<&str>, timestamp_ms: Option<i64>) -> f64 {
+        if let Some(c) = self.embedded_cost {
+            return c;
+        }
+        self.usage.cost_with_usage_details(
+            model,
+            &self.fast_usage,
+            self.cache_creation_1h_tokens,
+            self.fast_cache_creation_1h_tokens,
+            timestamp_ms,
+        )
     }
 }
 
@@ -81,12 +99,7 @@ impl SessionStats {
                 } else {
                     Some(model.as_str())
                 };
-                stats.usage.cost_with_details(
-                    model,
-                    &stats.fast_usage,
-                    stats.cache_creation_1h_tokens,
-                    ts_ms,
-                )
+                stats.cost_usd(model, ts_ms)
             })
             .sum()
     }
@@ -162,6 +175,7 @@ impl SessionStats {
             entry.service_tiers.extend(stats.service_tiers);
             entry.fast_usage.add(&stats.fast_usage);
             entry.cache_creation_1h_tokens += stats.cache_creation_1h_tokens;
+            entry.fast_cache_creation_1h_tokens += stats.fast_cache_creation_1h_tokens;
             entry.speed_sum += stats.speed_sum;
             entry.speed_samples += stats.speed_samples;
             entry.iterations += stats.iterations;

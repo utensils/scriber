@@ -6,9 +6,10 @@ use rusqlite::{OptionalExtension, params};
 
 use super::IndexStore;
 use super::helpers::{
-    CLAUDE_PROJECT_PATH_REVISION, CODEX_TOKEN_USAGE_REVISION, CURSOR_TURN_DURATION_REVISION,
-    backfill_cache_writes, compress_message, compute_logical_session_key, delete_session_derived,
-    encode_msg_type, now_unix_secs, session_model_label,
+    CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_TOKEN_USAGE_REVISION,
+    CURSOR_TURN_DURATION_REVISION, backfill_cache_writes, compress_message,
+    compute_logical_session_key, delete_session_derived, encode_msg_type, now_unix_secs,
+    session_model_label,
 };
 use super::merge::stable_session_identity_key;
 use super::sync_write::{
@@ -161,6 +162,7 @@ impl IndexStore {
         };
         let codex_rev_key = rev_key("codex_token_usage_revision");
         let claude_rev_key = rev_key("claude_project_path_revision");
+        let claude_usage_rev_key = rev_key("claude_usage_revision");
         let cursor_rev_key = rev_key("cursor_turn_duration_revision");
         let meta_ver = |key: &str| {
             self.meta_get(key)
@@ -171,15 +173,21 @@ impl IndexStore {
             provider_id == "codex" && meta_ver(&codex_rev_key) < CODEX_TOKEN_USAGE_REVISION;
         let rederive_claude =
             provider_id == "claude" && meta_ver(&claude_rev_key) < CLAUDE_PROJECT_PATH_REVISION;
+        let rederive_claude_usage =
+            provider_id == "claude" && meta_ver(&claude_usage_rev_key) < CLAUDE_USAGE_REVISION;
         let rederive_cursor =
             provider_id == "cursor" && meta_ver(&cursor_rev_key) < CURSOR_TURN_DURATION_REVISION;
         RederiveState {
             codex_rev_key,
             claude_rev_key,
+            claude_usage_rev_key,
             cursor_rev_key,
             rederive_claude_project_paths: rederive_claude,
             rederive_cursor_turn_durations: rederive_cursor,
-            rederive_any: rederive_codex || rederive_claude || rederive_cursor,
+            rederive_any: rederive_codex
+                || rederive_claude
+                || rederive_claude_usage
+                || rederive_cursor,
         }
     }
 
@@ -562,11 +570,17 @@ fn apply_parsed_task(
     } else {
         entry.project_display.clone()
     };
-    let pr_repo_hint = entry
-        .pr_links
-        .iter()
-        .find(|(_, _, repo, _)| !repo.is_empty())
-        .map(|(_, _, repo, _)| repo.as_str());
+    // Only use PR repository as a project hint for harnesses with structured
+    // or command-verified PR links (never free-text assistant prose).
+    let pr_repo_hint = matches!(ctx.provider_id, "claude" | "codex")
+        .then(|| {
+            entry
+                .pr_links
+                .iter()
+                .find(|(_, _, repo, _)| !repo.is_empty())
+                .map(|(_, _, repo, _)| repo.as_str())
+        })
+        .flatten();
     let resolved_proj = ctx
         .resolver
         .resolve(&raw_project, entry.repo_remote.as_deref().or(pr_repo_hint));

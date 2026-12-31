@@ -201,6 +201,7 @@ impl RemotesConfig {
 /// Initialize immutable CLI remotes configuration before running a command.
 pub fn configure_cli_remotes(path: Option<&Path>) -> Result<()> {
     let cfg = load_selected_remotes(path)?;
+    crate::set_cli_local_host_override(cfg.local_host.clone());
     CLI_REMOTES_CONFIG
         .set(cfg)
         .map_err(|_| anyhow::anyhow!("CLI remotes configuration already initialized"))

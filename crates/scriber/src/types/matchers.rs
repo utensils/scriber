@@ -116,11 +116,50 @@ pub(super) fn strip_effort_suffix(m: &str) -> Option<&str> {
     None
 }
 
+/// Commercial cloud-API provider prefixes required before pricing open-weight
+/// model families (DeepSeek V4, Kimi K2/K2.5, GLM 4.5–5.3, MiniMax M2/M2.5,
+/// Devstral, Qwen3) so bare self-hosted or quantized weights stay `$0`.
+pub(super) fn is_cloud_api_namespace(m: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "openrouter/",
+        "openrouter-",
+        "moonshot/",
+        "moonshotai/",
+        "z-ai/",
+        "zhipu/",
+        "bigmodel/",
+        "minimax/",
+        "deepseek/",
+        "mistral/",
+        "mistralai/",
+        "dashscope/",
+        "alibaba/",
+        "qwen/",
+        "together/",
+        "fireworks/",
+        "novita/",
+        "groq/",
+        "cerebras/",
+        "bedrock/",
+        "vertex/",
+        "azure/",
+    ];
+    PREFIXES
+        .iter()
+        .any(|p| m.starts_with(p) || m.contains(&format!("/{p}")))
+}
+
 pub(super) fn is_cloud_qwen_namespace(m: &str) -> bool {
-    m.starts_with("dashscope/")
-        || m.starts_with("alibaba/")
-        || m.starts_with("qwen/")
-        || m.starts_with("openrouter/qwen/")
+    [
+        "dashscope/",
+        "alibaba/",
+        "qwen/",
+        "openrouter/qwen/",
+        "together/qwen/",
+        "fireworks/qwen/",
+    ]
+    .iter()
+    .any(|p| m.starts_with(p) || m.contains(&format!("/{p}")))
 }
 
 pub(super) fn has_any(m: &str, needles: &[&str]) -> bool {

@@ -78,13 +78,17 @@ fn value_looks_like_gh_pr_command(value: &serde_json::Value, depth: usize) -> bo
 }
 
 pub(crate) fn looks_like_final_pr_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
     text.contains("::git-create-pr")
-        || (text.contains("https://github.com/")
-            && (lower.contains("opened ")
+        || text.lines().any(|line| {
+            if !line.contains("https://github.com/") || !line.contains("/pull/") {
+                return false;
+            }
+            let lower = line.to_ascii_lowercase();
+            lower.contains("opened ")
                 || lower.contains("created pr")
+                || lower.contains("created pull request")
                 || lower.contains("created https://github.com/")
-                || lower.contains("merged ")))
+        })
 }
 
 fn parse_pr_path(rest: &str) -> Option<(i64, String, String, usize)> {

@@ -58,6 +58,7 @@ pub(super) fn file_json(
     let turn_stats = build_turn_stats(project, &stats.turn_durations);
     let stop_reasons = stop_reason_rows(&stats.stop_reason_counts);
     let tools = tool_rows_from_names(&stats.tool_names);
+    let ts_ms = stats.first_timestamp.map(|d| d.timestamp_millis());
     serde_json::json!({
         "project": project,
         "file_path": path.to_string_lossy().into_owned(),
@@ -76,7 +77,7 @@ pub(super) fn file_json(
         "cost_usd": stats.cost_usd(),
         "thinking_block_count": stats.thinking_block_count,
         "turn_stats": turn_stats.as_ref().map(turn_stats_json),
-        "models": model_stats_rows(stats).iter().map(file_model_json).collect::<Vec<_>>(),
+        "models": model_stats_rows(stats).iter().map(|row| file_model_json(row, ts_ms)).collect::<Vec<_>>(),
         "tools": tools.iter().map(|t| serde_json::json!({"tool": t.tool_name, "count": t.count})).collect::<Vec<_>>(),
         "files_modified": stats.file_paths_modified,
         "pr_links": stats.pr_links.iter().map(|(pr_number, pr_url, pr_repository, timestamp)| serde_json::json!({
@@ -110,7 +111,10 @@ pub(super) fn indexed_model_json(row: &SessionModelUsageRow) -> serde_json::Valu
     })
 }
 
-pub(super) fn file_model_json((model, stats): &(String, ModelSessionStats)) -> serde_json::Value {
+pub(super) fn file_model_json(
+    (model, stats): &(String, ModelSessionStats),
+    timestamp_ms: Option<i64>,
+) -> serde_json::Value {
     serde_json::json!({
         "model": model,
         "model_family": ModelPricing::name(Some(model)),
@@ -120,7 +124,7 @@ pub(super) fn file_model_json((model, stats): &(String, ModelSessionStats)) -> s
         "cache_creation_tokens": stats.usage.cache_creation_tokens,
         "cache_write_coverage": stats.cache_write_coverage,
         "cache_read_tokens": stats.usage.cache_read_tokens,
-        "cost_usd": stats.usage.cost_with_fast_usage(Some(model), &stats.fast_usage),
+        "cost_usd": stats.cost_usd(Some(model), timestamp_ms),
         "inference_geos": stats.inference_geos.iter().cloned().collect::<Vec<_>>(),
         "service_tiers": stats.service_tiers.iter().cloned().collect::<Vec<_>>(),
         "avg_speed": stats.avg_speed(),
@@ -149,10 +153,10 @@ pub(super) fn model_stats_rows(stats: &SessionStats) -> Vec<(String, ModelSessio
         .filter(|(_, detail)| detail.usage.total_tokens() > 0)
         .map(|(model, detail)| (model.clone(), detail.clone()))
         .collect::<Vec<_>>();
+    let ts_ms = stats.first_timestamp.map(|d| d.timestamp_millis());
     rows.sort_by(|a, b| {
-        b.1.usage
-            .cost_with_fast_usage(Some(&b.0), &b.1.fast_usage)
-            .partial_cmp(&a.1.usage.cost_with_fast_usage(Some(&a.0), &a.1.fast_usage))
+        b.1.cost_usd(Some(&b.0), ts_ms)
+            .partial_cmp(&a.1.cost_usd(Some(&a.0), ts_ms))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     rows

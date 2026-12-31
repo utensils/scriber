@@ -7,8 +7,8 @@ use super::IndexStore;
 use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_FORK_MODEL_REVISION,
     CODEX_INHERIT_WRAPPER_MODEL_SQL, CODEX_TOKEN_USAGE_REVISION, CURSOR_TURN_DURATION_REVISION,
-    PR_LINK_DERIVATION_REVISION, PRICING_REVISION, STALE_SECS, codex_forked_from_id_from_file,
-    now_unix_secs, parse_usage_modifiers_json,
+    PR_LINK_DERIVATION_REVISION, PRICING_REVISION, PROVIDER_TELEMETRY_REVISION, STALE_SECS,
+    codex_forked_from_id_from_file, now_unix_secs, parse_usage_modifiers_json,
 };
 use super::pr_backfill::{backfill_codex_pr_links, backfill_pi_pr_links};
 use crate::providers::Provider;
@@ -55,32 +55,39 @@ impl IndexStore {
         let root = provider.source_stamp();
         let root_changed =
             self.meta_get(&format!("sessions_root:{id}")).as_deref() != Some(root.as_str());
-        let derivation_changed = match id {
-            "codex" => {
-                self.meta_get("codex_token_usage_revision")
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0)
-                    < CODEX_TOKEN_USAGE_REVISION
-            }
-            "claude" => {
-                self.meta_get("claude_project_path_revision")
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0)
-                    < CLAUDE_PROJECT_PATH_REVISION
-                    || self
-                        .meta_get("claude_usage_revision")
+        let telemetry_stale = matches!(id, "codex" | "pi" | "omp" | "antigravity")
+            && self
+                .meta_get(&format!("provider_telemetry_revision:{id}"))
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+                < PROVIDER_TELEMETRY_REVISION;
+        let derivation_changed = telemetry_stale
+            || match id {
+                "codex" => {
+                    self.meta_get("codex_token_usage_revision")
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(0)
-                        < CLAUDE_USAGE_REVISION
-            }
-            "cursor" => {
-                self.meta_get("cursor_turn_duration_revision")
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0)
-                    < CURSOR_TURN_DURATION_REVISION
-            }
-            _ => false,
-        };
+                        < CODEX_TOKEN_USAGE_REVISION
+                }
+                "claude" => {
+                    self.meta_get("claude_project_path_revision")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
+                        < CLAUDE_PROJECT_PATH_REVISION
+                        || self
+                            .meta_get("claude_usage_revision")
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0)
+                            < CLAUDE_USAGE_REVISION
+                }
+                "cursor" => {
+                    self.meta_get("cursor_turn_duration_revision")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
+                        < CURSOR_TURN_DURATION_REVISION
+                }
+                _ => false,
+            };
         match last_sync {
             Some(ls) => {
                 now_unix_secs().saturating_sub(ls) >= STALE_SECS

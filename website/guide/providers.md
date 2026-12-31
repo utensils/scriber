@@ -24,7 +24,7 @@ filter flags narrows the view.
 | **Roo Code** (`roo`)                        | Editor `globalStorage/rooveterinaryinc.roo-cline/tasks/`          | API history, UI usage/costs, and model metadata.                                                                                       |
 | **Kilo Code** (`kilo`)                      | Editor `kilocode.kilo-code/tasks/` & `kilo.db`                    | Both extension tasks and standalone Kilo CLI SQLite.                                                                                   |
 | **Factory Droid** (`droid`)                 | `~/.factory/sessions/**/*.jsonl`                                  | Transcripts plus `<stem>.settings.json` usage fallback.                                                                                |
-| **Kiro / Amazon Q** (`kiro`)                | `~/.kiro/sessions/cli/**`, `data.sqlite3`, `~/.aws/amazonq`       | JSONL and `conversations_v2` SQLite across Kiro CLI and legacy Amazon Q Developer CLI roots.                                           |
+| **Kiro / Amazon Q** (`kiro`)                | `~/.kiro/sessions/cli/**`, `data.sqlite3`, `~/.aws/amazonq`       | JSONL and SQLite (`conversations_v2` & legacy Amazon Q `conversations`) across Kiro CLI and Amazon Q Developer CLI.                    |
 | **Mistral Vibe** (`vibe`)                   | `$VIBE_HOME/logs/session/*/`                                      | `messages.jsonl` + `meta.json` tokens & embedded cost.                                                                                 |
 | **Crush** (`crush`)                         | `~/.local/share/crush/crush.db` or `.crush/crush.db`              | Read-only SQLite with project path inference from `.crush/`.                                                                           |
 | **OpenHands** (`openhands`)                 | `~/.openhands/conversations/`                                     | `base_state.json` metrics + `events/*.json` transcripts.                                                                               |
@@ -66,7 +66,7 @@ scriber sync --status --json
 ```
 
 CLI directories resolve from the current working directory and add to configured
-ones. `providers --json` includes every `root_dirs` entry. Changing the list
+ones. `scriber sync --status --json` includes every `root_dirs` entry. Changing the list
 invalidates the five-minute discovery window immediately. Overlapping directories
 and symlink aliases are deduplicated by canonical file path; symlink directory
 cycles are skipped. Removing a source retains its indexed history.

@@ -5,7 +5,7 @@ Accepted filter formats:
   --since/--until: YYYY-MM-DD, RFC3339, today/yesterday/mtd, or a span like 7d, 12h, 2w, 1mo
   --provider: claude, codex, copilot, copilot-vscode, openclaw, pi, omp, gemini, opencode,
               cline, roo, antigravity, cursor, goose, zed, kilo, droid, kiro, vibe, crush,
-              openhands (repeatable or comma-separated)
+              openhands, qwen, continue, aider (repeatable or comma-separated)
   --host: host label (e.g. hal9000, plato, local; repeatable or comma-separated)
   --model: substring match, for example opus, sonnet, gpt-6, or gemini-4";
 
@@ -230,7 +230,7 @@ pub fn error_help_for_message(bin: &str, err_msg: &str) -> String {
             );
         }
         if lower.contains("--provider") && !lower.contains("possible values:") {
-            hints.push("  --provider: claude, codex, copilot, copilot-vscode, openclaw, pi, omp, gemini,\n              opencode, cline, roo, antigravity, cursor, goose, zed, kilo, droid,\n              kiro, vibe, crush, openhands (comma-separated)");
+            hints.push("  --provider: claude, codex, copilot, copilot-vscode, openclaw, pi, omp, gemini,\n              opencode, cline, roo, antigravity, cursor, goose, zed, kilo, droid,\n              kiro, vibe, crush, openhands, qwen, continue, aider (comma-separated)");
         }
         if lower.contains("--host") {
             hints.push(

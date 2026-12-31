@@ -94,8 +94,9 @@ pub(crate) fn set_cli_local_host_override(local_host: Option<String>) {
 }
 
 /// Read only the optional `local_host` field from `remotes.json` without
-/// depending on `crate::remote`. Validates strictly identically to
-/// `RemotesConfig::validate` (rejecting unknown keys and reserved `"all"`).
+/// depending on `crate::remote`. Rejects unknown top-level keys and reserved
+/// `"all"` (full per-remote validation runs when `remote::remotes_config()`
+/// loads the file).
 fn configured_local_host_from_remotes_file() -> Option<String> {
     if let Some(cli_override) = CLI_LOCAL_HOST_OVERRIDE.get() {
         return cli_override

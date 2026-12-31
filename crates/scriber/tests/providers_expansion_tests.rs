@@ -206,9 +206,25 @@ fn codex_apply_patch_json_escaping_pi_whole_turns_and_str_replace_view_skip() {
         r#"{"timestamp":"2026-12-30T10:00:05Z","type":"event_msg","payload":{"type":"agent_message","message":"Working on it..."}}"#,
         r#"{"timestamp":"2026-12-30T10:00:11Z","type":"event_msg","payload":{"type":"agent_message","message":"All done! Note we previously merged https://github.com/other/repo/pull/42"}}"#,
     ];
+    let mut codex_lines_1_with_cargo = codex_lines.to_vec();
+    codex_lines_1_with_cargo.push(
+        r#"{"timestamp":"2026-12-30T10:00:06Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: /tmp/demo-repo/Cargo.toml\n*** End Patch"}}"#,
+    );
     fs::write(
         codex_sess_dir.join("rollout-2026-12-30-cdx-1.jsonl"),
-        codex_lines.join("\n"),
+        codex_lines_1_with_cargo.join("\n"),
+    )
+    .unwrap();
+    // Second Codex repo also editing `Cargo.toml` (#8) with a 45-minute turn (#10).
+    let codex_lines_2 = [
+        r#"{"timestamp":"2026-12-30T10:00:00Z","type":"session_meta","payload":{"id":"cdx-2","cwd":"/tmp/other-repo"}}"#,
+        r#"{"timestamp":"2026-12-30T10:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"long refactor"}}"#,
+        r#"{"timestamp":"2026-12-30T10:05:00Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch\n*** Update File: /tmp/other-repo/Cargo.toml\n*** End Patch"}}"#,
+        r#"{"timestamp":"2026-12-30T10:45:00Z","type":"event_msg","payload":{"type":"agent_message","message":"Completed 45-minute refactor"}}"#,
+    ];
+    fs::write(
+        codex_sess_dir.join("rollout-2026-12-30-cdx-2.jsonl"),
+        codex_lines_2.join("\n"),
     )
     .unwrap();
 
@@ -230,14 +246,12 @@ fn codex_apply_patch_json_escaping_pi_whole_turns_and_str_replace_view_skip() {
         Provider::Codex(CodexProvider::at(codex_root)),
         Provider::Pi(PiProvider::at(pi_root)),
     ];
-    assert_eq!(store.sync_now(&providers).unwrap(), 2);
+    assert_eq!(store.sync_now(&providers).unwrap(), 3);
 
-    let files: Vec<String> = store
+    let file_rows = store
         .query_file_mods(None, None, &ResolvedFilter::default(), 20)
-        .unwrap()
-        .into_iter()
-        .map(|f| f.file_path)
-        .collect();
+        .unwrap();
+    let files: Vec<String> = file_rows.iter().map(|f| f.file_path.clone()).collect();
     assert!(files.contains(&"src/main.rs".to_string()));
     assert!(files.contains(&"src/new_mod.rs".to_string()));
     assert!(files.contains(&"src/fn_patch.rs".to_string()));
@@ -251,6 +265,15 @@ fn codex_apply_patch_json_escaping_pi_whole_turns_and_str_replace_view_skip() {
         1,
         "absolute + relative src/main.rs must dedup"
     );
+    let cargo_rows: Vec<_> = file_rows
+        .iter()
+        .filter(|f| f.file_path == "Cargo.toml")
+        .collect();
+    assert_eq!(
+        cargo_rows.len(),
+        2,
+        "Cargo.toml across 2 repos must not merge"
+    );
 
     // Mentioning "merged https://github.com/other/repo/pull/42" must NOT create a PR link (M5).
     let prs = store
@@ -261,7 +284,7 @@ fn codex_apply_patch_json_escaping_pi_whole_turns_and_str_replace_view_skip() {
         "mentioned/merged PR URL must not be recorded as created: {prs:?}"
     );
 
-    // Whole-turn duration: Codex 10:00:01 → 10:00:11 (10s), Pi 11:00:01 → 11:00:08 (7s).
+    // Whole-turn duration: Codex demo-repo 10s, Codex other-repo 45m, Pi 7s.
     let turns = store
         .query_turn_stats(None, &ResolvedFilter::default(), 10)
         .unwrap();
@@ -270,6 +293,11 @@ fn codex_apply_patch_json_escaping_pi_whole_turns_and_str_replace_view_skip() {
         .find(|t| t.project.contains("demo-repo"))
         .unwrap();
     assert_eq!(codex_turn.max_duration_ms, 10_000);
+    let long_turn = turns
+        .iter()
+        .find(|t| t.project.contains("other-repo"))
+        .unwrap();
+    assert_eq!(long_turn.max_duration_ms, 45 * 60 * 1000);
     let pi_turn = turns
         .iter()
         .find(|t| t.project.contains("pi-repo"))
@@ -290,16 +318,18 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
     ];
     fs::write(agy_log.join("transcript.jsonl"), agy_lines.join("\n")).unwrap();
 
-    // Direct `--session-dir cursor=<projects-dir>` without an extra `projects/` wrapper.
+    // Direct `--session-dir cursor=<projects-dir>` without `timestamp` field:
+    // inline `<timestamp>` tag and file mtime fallback (#7).
     let cursor_projects = tmp.path().join("cursor-projects");
     let cursor_tr = cursor_projects.join("Users-dev-Projects-demo/agent-transcripts");
     fs::create_dir_all(&cursor_tr).unwrap();
     let cursor_lines = [
-        r#"{"role":"user","timestamp":"2026-12-30T12:00:00Z","content":"fix bug"}"#,
-        r#"{"role":"assistant","timestamp":"2026-12-30T12:00:03Z","model":"claude-sonnet-5-6","content":[{"type":"tool_use","name":"write_file","input":{"path":"src/fix.rs"}},{"type":"text","text":"Opened https://github.com/utensils/scriber/pull/999"}]}"#,
+        r#"{"role":"user","content":"<timestamp>2026-12-30T12:00:00Z</timestamp> fix bug"}"#,
+        r#"{"role":"assistant","model":"claude-sonnet-5-6","content":[{"type":"tool_use","name":"write_file","input":{"path":"src/fix.rs"}},{"type":"text","text":"Opened https://github.com/utensils/scriber/pull/999"}]}"#,
     ];
     fs::write(cursor_tr.join("cli-sess-1.jsonl"), cursor_lines.join("\n")).unwrap();
 
+    // Legacy Amazon Q Developer CLI SQLite (`conversations` table, #6) + JSONL.
     let q_root = tmp.path().join("amazonq");
     fs::create_dir_all(&q_root).unwrap();
     fs::write(
@@ -308,6 +338,16 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
 {"role":"assistant","timestamp":"2026-12-30T12:00:02Z","content":"Opened https://github.com/utensils/scriber/pull/888"}"#,
     )
     .unwrap();
+    let q_db = rusqlite::Connection::open(q_root.join("data.sqlite3")).unwrap();
+    q_db.execute_batch(
+        "CREATE TABLE conversations (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO conversations (key, value) VALUES (
+           '/tmp/amazonq-repo',
+           '{\"conversation_id\":\"q-sql-1\",\"history\":[{\"user\":{\"content\":{\"Prompt\":{\"prompt\":\"hello q\"}},\"timestamp\":\"2026-12-30T12:10:00Z\"},\"assistant\":{\"Response\":{\"content\":\"hi from amazon q\"}}}]}'
+         );",
+    )
+    .unwrap();
+    drop(q_db);
 
     let db_path = tmp.path().join("index.db");
     let mut store = IndexStore::open_at(&db_path).unwrap();
@@ -316,7 +356,35 @@ fn antigravity_helium_cursor_cli_and_amazonq_kiro_fallback_work() {
         Provider::Cursor(CursorProvider::at(cursor_projects)),
         Provider::Kiro(KiroProvider::at(q_root)),
     ];
-    assert_eq!(store.sync_now(&providers).unwrap(), 3);
+    assert_eq!(store.sync_now(&providers).unwrap(), 4);
+
+    let cursor_sessions = store
+        .query_sessions(
+            None,
+            None,
+            &ResolvedFilter {
+                providers: vec!["cursor".to_string()],
+                since_ms: Some(1_796_083_200_000),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(cursor_sessions.len(), 1);
+    assert!(cursor_sessions[0].first_timestamp_ms.is_some());
+
+    let kiro_sessions = store
+        .query_sessions(
+            None,
+            None,
+            &ResolvedFilter {
+                providers: vec!["kiro".to_string()],
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(kiro_sessions.len(), 2);
 
     let agy_filter = ResolvedFilter {
         providers: vec!["antigravity".to_string()],
@@ -357,39 +425,27 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
     ];
     fs::write(qwen_proj.join("chats/qwen-s1.jsonl"), qwen_jsonl.join("\n")).unwrap();
 
-    // 2. Continue real layout: `dateCreated` lives ONLY in `sessions.json`,
-    // `chatModelTitle` is `"Claude Opus 4.5"`, usage uses `promptTokensDetails`.
+    // 2. Continue real layout: `dateCreated` in `sessions.json`, reversed title
+    // `"Claude 4.5 Opus"` ($5/$25), and cost-only `usage.totalCost: 0.42` (#5).
     let cont_root = tmp.path().join("continue-sessions");
     fs::create_dir_all(&cont_root).unwrap();
     fs::write(
         cont_root.join("sessions.json"),
-        r#"[{"sessionId":"cont-s1","title":"Refactor","dateCreated":"1798624800000","workspaceDirectory":"/tmp/continue-repo"}]"#,
+        r#"[{"sessionId":"cont-s1","dateCreated":"1798624800000","workspaceDirectory":"/tmp/continue-repo"},{"sessionId":"cont-s2","dateCreated":"1798624900000","workspaceDirectory":"/tmp/continue-repo"}]"#,
     )
     .unwrap();
     fs::write(
         cont_root.join("cont-s1.json"),
-        r#"{
-          "sessionId": "cont-s1",
-          "chatModelTitle": "Claude Opus 4.5",
-          "usage": {"totalCost": 0.42},
-          "history": [
-            {"message": {"role": "user", "content": "refactor module"}},
-            {"message": {
-              "role": "assistant", "content": "Done!",
-              "usage": {
-                "promptTokens": 1500,
-                "completionTokens": 200,
-                "promptTokensDetails": {"cachedTokens": 400, "cacheWriteTokens": 100}
-              },
-              "toolCalls": [{"function": {"name": "edit_file", "arguments": "{\"path\":\"src/cont.rs\"}"}}]
-            }}
-          ]
-        }"#,
+        r#"{"sessionId":"cont-s1","chatModelTitle":"Claude 4.5 Opus","history":[{"message":{"role":"user","content":"refactor module"}},{"message":{"role":"assistant","content":"Done!","usage":{"promptTokens":1500,"completionTokens":200,"promptTokensDetails":{"cachedTokens":400,"cacheWriteTokens":100}},"toolCalls":[{"function":{"name":"edit_file","arguments":"{\"path\":\"src/cont.rs\"}"}}]}}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        cont_root.join("cont-s2.json"),
+        r#"{"sessionId":"cont-s2","chatModelTitle":"Claude Opus 4.5","usage":{"totalCost":0.42},"history":[{"message":{"role":"user","content":"check"}},{"message":{"role":"assistant","content":"ok"}}]}"#,
     )
     .unwrap();
 
-    // 3. Aider real multi-session `.aider.chat.history.md` with multi-line prompts,
-    // `> Model:`, and `> Tokens: ... Cost: ...` lines.
+    // 3. Aider real two-line `> Tokens: ...\nCost: ...` format & non-double-counted `sent` (#3).
     let aider_ws = tmp.path().join("aider-projects");
     let aider_repo = aider_ws.join("my-app");
     fs::create_dir_all(aider_repo.join("target")).unwrap();
@@ -398,8 +454,7 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
         aider_repo.join(".aider.chat.history.md"),
         "# aider chat started at 2026-12-29 09:00:00\n\
          > Model: claude-sonnet-5-6 with diff edit format\n\
-         #### first line of prompt\n\
-         #### second line of same prompt\n\
+         #### first line\n#### second line\n\
          > Applied edit to src/first.rs\n\
          > Tokens: 3.2k sent, 412 received. Cost: $0.01 message, $0.01 session.\n\
          Finished first task.\n\
@@ -407,7 +462,8 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
          > Main model: claude-sonnet-5-6\n\
          #### implement healthcheck\n\
          > Applied edit to src/health.rs\n\
-         > Tokens: 1.5k sent, 2.0k cache write, 10k cache hit, 500 received. Cost: $0.02 message, $0.02 session.\n\
+         > Tokens: 13.5k sent, 2.0k cache write, 10k cache hit, 500 received.\n\
+         Cost: $0.09 message, $0.09 session.\n\
          Opened https://github.com/utensils/scriber/pull/666\n",
     )
     .unwrap();
@@ -424,18 +480,16 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
             .enumerate()
             .unwrap()
             .len(),
-        1
+        2
     );
     assert_eq!(
         AiderProvider::at(aider_ws.clone())
             .enumerate()
             .unwrap()
             .len(),
-        2,
-        "two aider headers must produce two distinct sessions"
+        2
     );
 
-    // Exercise the public `scriber::api::Scriber` library facade end-to-end!
     let mut sources = SourceConfig::default();
     sources
         .add_directory(&format!("qwen={}", qwen_root.display()))
@@ -452,11 +506,28 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
         pricing_overrides: BTreeMap::new(),
     };
     let mut client = Scriber::with_sources(cfg, &sources).unwrap();
-    assert_eq!(client.sync_now().unwrap(), 4);
+    assert_eq!(client.sync_now().unwrap(), 5);
     assert_eq!(client.index().check_rollup_drift().unwrap(), 0);
 
-    // Continue joined dateCreated from sessions.json so `--since 2026-12-01` finds it,
-    // and honored session-level `usage.totalCost` ($0.42).
+    // Appending a 3rd chat to Aider reparses ONLY the 1 new section (#12).
+    let mut appended = fs::read_to_string(aider_repo.join(".aider.chat.history.md")).unwrap();
+    appended.push_str("# aider chat started at 2026-12-31 08:00:00\n> Model: claude-sonnet-5-6\n#### third\nDone.\n");
+    fs::write(aider_repo.join(".aider.chat.history.md"), appended).unwrap();
+    assert_eq!(client.sync_now().unwrap(), 1);
+
+    // Qwen `candidatesTokenCount` (400) does NOT double-count `thoughtsTokenCount` (#4).
+    let qwen_cost = client
+        .costs_by_provider(
+            None,
+            Filter {
+                providers: vec![ApiProvider::Qwen],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(qwen_cost[0].output_tokens, 400);
+
+    // Continue: cont-s1 priced at Claude Opus 4.5 ($5/$25) + cont-s2 persisted $0.42 (#5).
     let cont_cost = client
         .costs_by_provider(
             None,
@@ -467,12 +538,12 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
             },
         )
         .unwrap();
-    assert_eq!(cont_cost.len(), 1);
-    assert!((cont_cost[0].cost_usd - 0.42).abs() < 1e-6);
+    assert_eq!(cont_cost[0].session_count, 2);
+    assert!((cont_cost[0].cost_usd - 0.430825).abs() < 1e-6);
     assert_eq!(cont_cost[0].cache_read_tokens, 400);
     assert_eq!(cont_cost[0].cache_creation_tokens, 100);
 
-    // Aider parsed tokens + embedded cost ($0.01 + $0.02 = $0.03) across 2 sessions.
+    // Aider: two-line `Cost: $0.09` parsed ($0.10 total) and `sent` not double-counted (#3).
     let aider_cost = client
         .costs_by_provider(
             None,
@@ -482,9 +553,8 @@ fn qwen_continue_and_aider_real_formats_and_library_api_work() {
             },
         )
         .unwrap();
-    assert_eq!(aider_cost.len(), 1);
-    assert_eq!(aider_cost[0].session_count, 2);
-    assert!((aider_cost[0].cost_usd - 0.03).abs() < 1e-6);
+    assert_eq!(aider_cost[0].session_count, 3);
+    assert!((aider_cost[0].cost_usd - 0.10).abs() < 1e-6);
     assert_eq!(aider_cost[0].input_tokens, 4_700);
     assert_eq!(aider_cost[0].cache_creation_tokens, 2_000);
     assert_eq!(aider_cost[0].cache_read_tokens, 10_000);

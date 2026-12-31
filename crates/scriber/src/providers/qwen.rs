@@ -341,13 +341,13 @@ fn apply_qwen_tokens(record: &mut ProviderRecord, msg: &Value) {
             .get("cachedContentTokenCount")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        // Qwen Code's OpenAI-compatible converter already includes reasoning
+        // tokens inside `candidatesTokenCount`; do not add `thoughtsTokenCount`
+        // on top or completion tokens are double-counted.
         let out = um
             .get("candidatesTokenCount")
             .and_then(Value::as_u64)
-            .unwrap_or(0)
-            + um.get("thoughtsTokenCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            .unwrap_or(0);
         (raw_in, cached, out)
     } else {
         let usage = if msg["tokens"].is_object() {

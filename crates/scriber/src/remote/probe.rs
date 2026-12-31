@@ -110,6 +110,25 @@ emit_file() {
   f="$2"
   [ -f "$f" ] && printf '%s\t%s\0' "$prov" "$f"
 }
+emit_find_aider() {
+  root="$1"
+  if [ -f "$root" ]; then
+    emit_file aider "$root"
+    return 0
+  fi
+  [ -d "$root" ] || return 0
+  tmp_out=$(mktemp)
+  find "$root" -maxdepth 6 '(' -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name dist -o -name build -o -name .next -o -name .cache -o -name vendor ')' -prune -o -type f -name '.aider.chat.history.md' -print >"$tmp_out" 2>/dev/null
+  rc=$?
+  while IFS= read -r f; do
+    f="${f#./}"
+    [ -n "$f" ] && printf 'aider\t%s\0' "$f"
+  done <"$tmp_out"
+  rm -f "$tmp_out"
+  if [ "$rc" -ne 0 ]; then
+    printf 'ROOT_ERR\taider\0'
+  fi
+}
 "#,
     );
 
@@ -267,9 +286,7 @@ done
             let clean = validate_remote_rel_path(dir)?;
             let escaped = sh_single_quote(&clean);
             if kind == ProviderKind::Aider {
-                s.push_str(&format!(
-                    "if [ -d {escaped} ]; then find {escaped} -maxdepth 4 '(' -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name dist -o -name build -o -name .next -o -name .cache ')' -prune -o -type f -name '.aider.chat.history.md' -print 2>/dev/null | while IFS= read -r p; do [ -n \"$p\" ] && printf 'aider\\t%s\\n' \"$p\"; done; elif [ -f {escaped} ]; then emit_file aider {escaped}; fi\n"
-                ));
+                s.push_str(&format!("emit_find_aider {escaped}\n"));
             } else {
                 s.push_str(&format!(
                     "emit_find {prov_id} {escaped} '(' -name '*.jsonl' -o -name '*.jsonl.zst' -o -name '*.json' -o -name '*.db' -o -name '*.db-wal' ')'\n"

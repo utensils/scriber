@@ -249,6 +249,12 @@ pub(super) const CLAUDE_PROJECT_PATH_REVISION: i64 = 6;
 /// retained-only off-disk project paths.
 pub(super) const CLAUDE_USAGE_REVISION: i64 = 1;
 
+/// Revision for non-Claude telemetry derivation (Codex `apply_patch` edits &
+/// whole-turn durations, Pi/OMP `write`/`edit` files & turns, Antigravity
+/// `stop_reason` & turns, and cwd-normalized file paths). Bumping this reparses
+/// on-disk transcripts once per affected provider.
+pub(super) const PROVIDER_TELEMETRY_REVISION: i64 = 1;
+
 /// Revision for Cursor turn-duration derivation. Earlier builds subtracted
 /// `performance.now()` (`clientStartTime`) from epoch milliseconds
 /// (`clientEndTime`), producing ~55-year turn durations. A bump reparses

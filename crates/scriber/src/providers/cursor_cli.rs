@@ -165,6 +165,15 @@ pub(super) fn parse_cursor_cli_transcript(file: &DiscoveredFile) -> Result<Provi
         })?;
     }
 
+    if entry.first_timestamp.is_none()
+        && let Ok(meta) = std::fs::metadata(&file.path)
+        && let Ok(modified) = meta.modified()
+    {
+        let dt = DateTime::<Utc>::from(modified);
+        entry.first_timestamp = Some(dt);
+        entry.last_timestamp = Some(dt);
+    }
+
     if entry.duration_ms == 0
         && let (Some(first), Some(last)) = (entry.first_timestamp, entry.last_timestamp)
     {
@@ -244,11 +253,38 @@ fn apply_cli_record(entry: &mut ProviderRecord, rec: &Value, seen_files: &mut BT
             }
         }
     }
+    let effective_ts = ts.or_else(|| extract_inline_timestamp(&text));
+    if let Some(dt) = effective_ts {
+        if entry.first_timestamp.is_none_or(|p| dt < p) {
+            entry.first_timestamp = Some(dt);
+        }
+        if entry.last_timestamp.is_none_or(|p| dt > p) {
+            entry.last_timestamp = Some(dt);
+        }
+    }
     if !text.trim().is_empty() {
         entry.messages.push(MessageForFts {
             msg_type: role.to_string(),
             content: text,
-            timestamp_ms: ts.map(|d| d.timestamp_millis()),
+            timestamp_ms: effective_ts.map(|d| d.timestamp_millis()),
         });
     }
+}
+
+/// Extract `<timestamp>...</timestamp>` embedded in Cursor CLI prompt text.
+fn extract_inline_timestamp(text: &str) -> Option<DateTime<Utc>> {
+    let start = text.find("<timestamp>")? + "<timestamp>".len();
+    let end = text[start..].find("</timestamp>")?;
+    let raw = text[start..start + end].trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(n) = raw.parse::<i64>() {
+        return if n > 100_000_000_000 {
+            DateTime::<Utc>::from_timestamp_millis(n)
+        } else {
+            DateTime::<Utc>::from_timestamp(n, 0)
+        };
+    }
+    None
 }

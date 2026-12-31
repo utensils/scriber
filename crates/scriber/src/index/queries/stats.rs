@@ -395,17 +395,18 @@ impl IndexStore {
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let unfiltered = project_filter.is_none() && filter.is_unfiltered();
         let top_sql = Self::sql_file_mods_top(unfiltered, &pred);
+        let candidate_limit = limit.saturating_mul(4).max(32);
         let top_binds = if unfiltered {
             vec![
                 path_pat.clone(),
                 path_pat.clone(),
-                SqlValue::Integer(limit as i64),
+                SqlValue::Integer(candidate_limit as i64),
             ]
         } else {
             let fp = opt_like(project_filter);
             let mut b: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp, path_pat.clone(), path_pat];
             b.extend(pred_params.clone());
-            b.push(SqlValue::Integer(limit as i64));
+            b.push(SqlValue::Integer(candidate_limit as i64));
             b
         };
         let mut top_stmt = self.conn.prepare(&top_sql)?;
@@ -419,11 +420,14 @@ impl IndexStore {
             return Ok(Vec::new());
         }
 
-        // Pass 2: enrich only the winning `<= limit` files with `last_touched`
-        // and dominant `top_project` via `idx_file_mods_path`.
+        // Pass 2: split each winning `file_path` by `s.project_name` so
+        // repo-relative paths like `Cargo.toml` or `src/lib.rs` in different
+        // repositories never merge into a single row credited to one project.
         let fp = opt_like(project_filter);
         let detail_sql = format!(
-            r#"SELECT s.project_name, COUNT(*) AS proj_cnt, MAX(s.last_timestamp) AS last_ts
+            r#"SELECT s.project_name, COUNT(*) AS proj_cnt,
+                      COUNT(DISTINCT fm.session_rowid) AS proj_ds,
+                      MAX(s.last_timestamp) AS last_ts
                FROM file_modifications fm
                JOIN sessions s ON s.id = fm.session_rowid
                WHERE fm.file_path = ?
@@ -433,7 +437,7 @@ impl IndexStore {
         );
         let mut detail_stmt = self.conn.prepare(&detail_sql)?;
         let mut out = Vec::with_capacity(top_files.len());
-        for (file_path, modification_count, distinct_session_count) in top_files {
+        for (file_path, _, _) in top_files {
             let mut b: Vec<SqlValue> = vec![
                 SqlValue::Text(file_path.clone()),
                 fp.clone(),
@@ -441,27 +445,28 @@ impl IndexStore {
                 fp.clone(),
             ];
             b.extend(pred_params.clone());
-            let mut top_project: Option<String> = None;
-            let mut last_touched: Option<i64> = None;
             let mut rows = detail_stmt.query(params_from_iter(b))?;
             while let Some(r) = rows.next()? {
                 let proj: String = r.get(0)?;
-                let ts: Option<i64> = r.get(2)?;
-                if top_project.is_none() {
-                    top_project = Some(proj);
-                }
-                if let Some(t) = ts {
-                    last_touched = Some(last_touched.map_or(t, |prev| prev.max(t)));
-                }
+                let proj_cnt: i64 = r.get(1)?;
+                let proj_ds: i64 = r.get(2)?;
+                let last_touched: Option<i64> = r.get(3)?;
+                out.push(FileModRow {
+                    file_path: file_path.clone(),
+                    modification_count: proj_cnt,
+                    distinct_session_count: proj_ds,
+                    last_touched_timestamp_ms: last_touched,
+                    top_project: (!proj.is_empty()).then_some(proj),
+                });
             }
-            out.push(FileModRow {
-                file_path,
-                modification_count,
-                distinct_session_count,
-                last_touched_timestamp_ms: last_touched,
-                top_project,
-            });
         }
+        out.sort_by(|a, b| {
+            b.modification_count
+                .cmp(&a.modification_count)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.top_project.cmp(&b.top_project))
+        });
+        out.truncate(limit);
         Ok(out)
     }
 

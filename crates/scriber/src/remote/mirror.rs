@@ -143,12 +143,29 @@ pub fn build_mirror_providers(
         ".continue/sessions",
         |r| Provider::Continue(ContinueProvider::at(r)),
     );
-    b.push_single(
-        ProviderKind::Aider,
-        "aider",
-        ".aider.chat.history.md",
-        |r| Provider::Aider(AiderProvider::at(r)),
-    );
+    if b.want(ProviderKind::Aider) {
+        let mut aider_roots = Vec::new();
+        let default_file = mirror_dir.join(".aider.chat.history.md");
+        if default_file.exists() {
+            aider_roots.push(default_file);
+        }
+        if let Some(extras) = extra_dirs.get("aider") {
+            for rel in extras {
+                if let Ok(clean) = validate_remote_rel_path(rel) {
+                    let p = mirror_dir.join(clean);
+                    if p.exists() {
+                        aider_roots.push(p);
+                    }
+                }
+            }
+        }
+        if !aider_roots.is_empty() {
+            b.out.push(Provider::Aider(AiderProvider::at_mirrored(
+                aider_roots,
+                mirror_dir.to_path_buf(),
+            )));
+        }
+    }
 
     Ok(b.out)
 }

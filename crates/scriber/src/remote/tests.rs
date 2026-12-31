@@ -163,19 +163,82 @@ fn mirror_builder_indexes_mirrored_cursor_cli_and_qwen_projects() {
 }
 
 #[test]
-fn probe_script_scopes_aider_extra_dirs_and_includes_amazonq_wal() {
+fn probe_script_executes_end_to_end_for_multiple_aider_repos_and_omp() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path();
+
+    // Two Aider repos + one ignored node_modules history + one OMP extra dir.
+    let repo_a = home.join("Projects/repo-a");
+    let repo_b = home.join("Projects/repo-b");
+    let ignored = home.join("Projects/repo-a/node_modules/pkg");
+    let omp_dir = home.join("extra-omp");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+    std::fs::create_dir_all(&ignored).unwrap();
+    std::fs::create_dir_all(&omp_dir).unwrap();
+    std::fs::write(
+        repo_a.join(".aider.chat.history.md"),
+        "# aider chat started at 2026-12-30 10:00:00\n#### hi a\nhello a\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_b.join(".aider.chat.history.md"),
+        "# aider chat started at 2026-12-30 11:00:00\n#### hi b\nhello b\n",
+    )
+    .unwrap();
+    std::fs::write(ignored.join(".aider.chat.history.md"), "ignored").unwrap();
+    std::fs::write(repo_a.join("package.json"), "{}").unwrap();
+    std::fs::write(omp_dir.join("s1.jsonl"), "{}\n").unwrap();
+
     let mut extras = BTreeMap::new();
     extras.insert("aider".to_string(), vec!["Projects".to_string()]);
+    extras.insert("omp".to_string(), vec!["extra-omp".to_string()]);
+
     let script = probe::build_probe_script(&[], &extras).unwrap();
-    assert!(
-        script.contains("-maxdepth 4") && script.contains("-name '.aider.chat.history.md'"),
-        "aider extra_dirs must be depth-limited and filename-scoped"
-    );
-    assert!(
-        !script.contains("emit_find aider 'Projects'"),
-        "aider extra_dirs must not run generic json/db find over source trees"
-    );
     assert!(script.contains(".aws/amazonq/data.sqlite3-wal"));
     assert!(script.contains(".local/share/amazon-q/data.sqlite3-wal"));
     assert!(script.contains("Library/Application Support/amazon-q/data.sqlite3-wal"));
+
+    // Run the actual generated POSIX shell probe against the temp HOME and feed
+    // its stdout directly into `parse_probe_output` (end-to-end NUL framing check).
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .env("HOME", home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "probe script failed: {:?}", out);
+    let parsed = parse_probe_output(&out.stdout, &[], &extras).unwrap();
+
+    let mut aider_files = parsed
+        .files_by_provider
+        .get("aider")
+        .cloned()
+        .unwrap_or_default();
+    aider_files.sort();
+    assert_eq!(
+        aider_files,
+        vec![
+            "Projects/repo-a/.aider.chat.history.md".to_string(),
+            "Projects/repo-b/.aider.chat.history.md".to_string(),
+        ],
+        "both aider repos must survive NUL framing without swallowing package.json or node_modules"
+    );
+    assert_eq!(
+        parsed.files_by_provider.get("omp").unwrap(),
+        &vec!["extra-omp/s1.jsonl".to_string()],
+        "omp extra_dir must not be swallowed by preceding aider records"
+    );
+
+    // Mirrored Aider provider must strip mirror_dir prefix (`~/Projects/repo-a`, not local mirror path).
+    let providers = build_mirror_providers(home, RemoteOs::Linux, &extras, &[]).unwrap();
+    let aider = providers.iter().find(|p| p.id() == "aider").unwrap();
+    let discovered = aider.enumerate().unwrap();
+    assert_eq!(discovered.len(), 2);
+    let projects: Vec<&str> = discovered
+        .iter()
+        .map(|d| d.project_display.as_str())
+        .collect();
+    assert!(projects.contains(&"~/Projects/repo-a"), "{projects:?}");
+    assert!(projects.contains(&"~/Projects/repo-b"), "{projects:?}");
 }

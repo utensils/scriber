@@ -152,7 +152,7 @@ Run `scriber <command> --help` for full flags.
 
 ## Pricing Notes
 
-Providers that emit their own cost (`pi`, `omp`, `opencode`, `kilo`, `vibe`, `crush`, `openhands`, `openclaw`) store `'provider'` costs verbatim. Other providers (`claude`, `codex`, `copilot`, `antigravity`, `cursor`, `goose`, `zed`, `droid`, `kiro`, `gemini`, `cline`, `roo`) are priced from the built-in per-model rate card (local/Ollama/`:free` models price at `$0`; Copilot USD is an API-equivalent estimate; VS Code Copilot Chat lacks token counts and reports `$0`).
+Providers that emit their own cost (`pi`, `omp`, `opencode`, `kilo`, `vibe`, `crush`, `openhands`, `openclaw`, plus `continue` and `aider` when cost lines/totals are recorded) store `'provider'` costs verbatim. Other providers (`claude`, `codex`, `copilot`, `antigravity`, `cursor`, `goose`, `zed`, `droid`, `kiro`, `gemini`, `cline`, `roo`, `qwen`, and token-only `continue`/`aider` sessions) are priced from the built-in per-model rate card (bare open-weight and local/Ollama/`:free` models price at `$0`; Copilot USD is an API-equivalent estimate; VS Code Copilot Chat lacks token counts and reports `$0`).
 "#
     )
 }

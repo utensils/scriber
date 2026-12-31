@@ -12,9 +12,10 @@ use serde_json::Value;
 use super::pr::{append_github_pr_links, looks_like_final_pr_text};
 use super::{MessageForFts, ProviderRecord};
 
-/// Maximum plausible single-turn wall-clock duration (30 minutes) when deriving
-/// turn durations from user → assistant message timestamp pairs.
-const MAX_DERIVED_TURN_MS: i64 = 30 * 60 * 1000;
+/// Maximum plausible single-turn wall-clock duration (4 hours) when deriving
+/// turn durations from user → assistant message timestamp pairs. Long enough
+/// for multi-step autonomous coding runs while discarding multi-day idle gaps.
+const MAX_DERIVED_TURN_MS: i64 = 4 * 60 * 60 * 1000;
 
 /// Extract modified file paths from a Codex/OpenAI `apply_patch` unified patch
 /// payload (`*** Update File: path`, `*** Add File: path`, `*** Delete File: path`,

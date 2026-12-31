@@ -191,9 +191,10 @@ fn file_mtime_utc(path: &Path) -> Option<DateTime<Utc>> {
     Some(DateTime::<Utc>::from(modified))
 }
 
-/// Normalize Continue display titles (e.g. `"Claude Opus 4.5"` → `"claude-opus-4-5"`,
-/// `"Claude 3.7 Sonnet (Anthropic)"` → `"claude-3.7-sonnet"`) so display titles
-/// resolve to the right pricing tier instead of falling through to legacy rates.
+/// Normalize Continue display titles (e.g. `"Claude Opus 4.5"` → `"claude-opus-4.5"`,
+/// `"Claude 4.5 Opus"` → `"claude-opus-4.5"`, `"Claude 3.7 Sonnet (Anthropic)"` →
+/// `"claude-sonnet-3.7"`) so display titles resolve to the right pricing tier
+/// instead of falling through to legacy rates.
 fn normalize_continue_model(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.contains('/') || !trimmed.contains(' ') {
@@ -203,20 +204,26 @@ fn normalize_continue_model(raw: &str) -> String {
         .split_once(" (")
         .map(|(head, _)| head.trim())
         .unwrap_or(trimmed);
-    let mut out = String::with_capacity(without_paren.len());
-    let mut prev_dash = false;
-    for ch in without_paren.chars() {
-        if ch.is_ascii_whitespace() {
-            if !prev_dash && !out.is_empty() {
-                out.push('-');
-                prev_dash = true;
-            }
-        } else {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = ch == '-';
+    let words: Vec<String> = without_paren
+        .split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    // Reorder `"claude <ver> <opus|sonnet|haiku|fable|mythos>"` to
+    // `"claude-<family>-<ver>"` (keeping `"3"` / `"3.5"` haiku intact).
+    if words.len() == 3
+        && words[0] == "claude"
+        && matches!(
+            words[2].as_str(),
+            "opus" | "sonnet" | "haiku" | "fable" | "mythos"
+        )
+        && words[1].chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        if words[2] == "haiku" && matches!(words[1].as_str(), "3" | "3.0" | "3.5") {
+            return format!("claude-{}-haiku", words[1].replace('.', "-"));
         }
+        return format!("claude-{}-{}", words[2], words[1]);
     }
-    out.trim_end_matches('-').to_string()
+    words.join("-")
 }
 
 fn apply_continue_history_item(

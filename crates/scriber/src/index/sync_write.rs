@@ -7,7 +7,7 @@ use rusqlite::params;
 use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_TOKEN_USAGE_REVISION,
     CORRUPT_EPOCH_DURATION_THRESHOLD_MS, CURSOR_TURN_DURATION_REVISION,
-    claude_project_from_stored_path, encode_usage_modifiers_json,
+    PROVIDER_TELEMETRY_REVISION, claude_project_from_stored_path, encode_usage_modifiers_json,
     inherit_codex_exec_wrapper_models_tx, join_strings, now_unix_secs, reconcile_codex_copies,
 };
 use super::types::KnownFile;
@@ -18,6 +18,7 @@ pub(super) struct RederiveState {
     pub(super) claude_rev_key: String,
     pub(super) claude_usage_rev_key: String,
     pub(super) cursor_rev_key: String,
+    pub(super) telemetry_rev_key: String,
     pub(super) rederive_claude_project_paths: bool,
     pub(super) rederive_cursor_turn_durations: bool,
     pub(super) rederive_any: bool,
@@ -101,6 +102,16 @@ pub(super) fn stamp_provider_sync_meta(
         )?;
     }
 
+    if matches!(provider_id, "codex" | "pi" | "omp" | "antigravity") {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                rederive.telemetry_rev_key,
+                PROVIDER_TELEMETRY_REVISION.to_string()
+            ],
+        )?;
+    }
+
     if host.is_empty() {
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
@@ -150,7 +161,9 @@ fn write_token_usage(
 ) -> Result<()> {
     let first_ts = entry.first_timestamp.map(|dt| dt.timestamp_millis());
     if entry.model_usage.is_empty()
-        && (entry.usage.total_tokens() > 0 || entry.cache_write_coverage.reported > 0)
+        && (entry.usage.total_tokens() > 0
+            || entry.cache_write_coverage.reported > 0
+            || entry.embedded_cost.is_some())
     {
         let coverage = entry.cache_write_coverage.for_usage(&entry.usage);
         let (cost, cost_source) = match entry.embedded_cost {
@@ -205,7 +218,10 @@ fn write_token_usage(
         models_sorted.sort_by(|a, b| a.0.cmp(b.0));
         for (model, usage) in models_sorted {
             let coverage = usage.cache_write_coverage.for_usage(&usage.usage);
-            if usage.usage.total_tokens() == 0 && (session_total_tokens > 0 || model.is_empty()) {
+            if usage.usage.total_tokens() == 0
+                && usage.embedded_cost.is_none()
+                && (session_total_tokens > 0 || model.is_empty())
+            {
                 continue;
             }
             let model_opt = if model.is_empty() {

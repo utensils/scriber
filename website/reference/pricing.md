@@ -186,7 +186,8 @@ start date):
   `2026-12-01T00:00:00Z`, and $4.00 / $20.00 / $0.20 from `2026-12-01` onward
   (or when no timestamp is available).
 - `gemini-3.6-flash`, `3.7-flash`, `3.8-flash`: $0.75 / $3.75 / $0.075 before
-  `2027-01-01T00:00:00Z`, and $1.50 / $7.50 / $0.15 from `2027-01-01` onward.
+  `2027-01-01T00:00:00Z` (and for undated calls where `timestamp = None`), and
+  $1.50 / $7.50 / $0.15 from `2027-01-01` onward.
 
 | Model match                                  | Input                | Output                 | Cache read            |
 | -------------------------------------------- | -------------------- | ---------------------- | --------------------- |

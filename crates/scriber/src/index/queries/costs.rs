@@ -31,7 +31,7 @@ impl IndexStore {
                  AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                GROUP BY s.project_name
-               ORDER BY COALESCE(SUM(s.total_cost_usd), 0.0) DESC
+               ORDER BY COALESCE(SUM(s.total_cost_usd), 0.0) DESC, s.project_name ASC
                LIMIT ?"#
         )
     }
@@ -93,14 +93,8 @@ impl IndexStore {
         Ok(result)
     }
 
-    pub fn query_cost_by_provider(
-        &self,
-        project_filter: Option<&str>,
-        filter: &ResolvedFilter,
-    ) -> Result<Vec<ProviderCostRow>> {
-        let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
+    pub(super) fn sql_cost_by_provider(pred: &str) -> String {
+        format!(
             r#"SELECT s.provider,
                       COUNT(DISTINCT s.logical_session_key) AS session_count,
                       COALESCE(SUM(s.total_input_tokens), 0),
@@ -118,7 +112,17 @@ impl IndexStore {
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                GROUP BY s.provider
                ORDER BY COALESCE(SUM(s.total_cost_usd), 0.0) DESC, session_count DESC, s.provider ASC"#
-        );
+        )
+    }
+
+    pub fn query_cost_by_provider(
+        &self,
+        project_filter: Option<&str>,
+        filter: &ResolvedFilter,
+    ) -> Result<Vec<ProviderCostRow>> {
+        let fp = opt_like(project_filter);
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = Self::sql_cost_by_provider(&pred);
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
         let mut stmt = self.conn.prepare(&sql)?;
@@ -165,15 +169,8 @@ impl IndexStore {
         Ok(result)
     }
 
-    /// Cost and token breakdown grouped by host (`scriber cost --by host`).
-    pub fn query_cost_by_host(
-        &self,
-        project_filter: Option<&str>,
-        filter: &ResolvedFilter,
-    ) -> Result<Vec<HostCostRow>> {
-        let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
+    pub(super) fn sql_cost_by_host(pred: &str) -> String {
+        format!(
             r#"SELECT s.host,
                       COUNT(DISTINCT s.logical_session_key) AS session_count,
                       GROUP_CONCAT(s.provider || char(30) || s.total_cost_usd, char(31)),
@@ -192,7 +189,18 @@ impl IndexStore {
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                GROUP BY s.host
                ORDER BY COALESCE(SUM(s.total_cost_usd), 0.0) DESC, session_count DESC, s.host ASC"#
-        );
+        )
+    }
+
+    /// Cost and token breakdown grouped by host (`scriber cost --by host`).
+    pub fn query_cost_by_host(
+        &self,
+        project_filter: Option<&str>,
+        filter: &ResolvedFilter,
+    ) -> Result<Vec<HostCostRow>> {
+        let fp = opt_like(project_filter);
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = Self::sql_cost_by_host(&pred);
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
         let mut stmt = self.conn.prepare(&sql)?;
@@ -243,15 +251,8 @@ impl IndexStore {
         Ok(result)
     }
 
-    pub fn query_cost_per_session(
-        &self,
-        project_filter: Option<&str>,
-        filter: &ResolvedFilter,
-        limit: usize,
-    ) -> Result<Vec<SessionCostRow>> {
-        let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
+    pub(super) fn sql_cost_per_session(pred: &str) -> String {
+        format!(
             r#"SELECT s.host, s.provider, s.project_name,
                       COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS display_session_id,
                       MIN(s.first_timestamp),
@@ -270,9 +271,20 @@ impl IndexStore {
                  AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                GROUP BY s.host, s.project_name, s.logical_session_key
-               ORDER BY SUM(s.total_cost_usd) DESC
+               ORDER BY SUM(s.total_cost_usd) DESC, s.host ASC, s.project_name ASC, display_session_id ASC
                LIMIT ?"#
-        );
+        )
+    }
+
+    pub fn query_cost_per_session(
+        &self,
+        project_filter: Option<&str>,
+        filter: &ResolvedFilter,
+        limit: usize,
+    ) -> Result<Vec<SessionCostRow>> {
+        let fp = opt_like(project_filter);
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = Self::sql_cost_per_session(&pred);
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
         binds.push(SqlValue::Integer(limit as i64));

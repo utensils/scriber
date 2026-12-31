@@ -6,8 +6,10 @@ use rusqlite::{Connection, params};
 use super::helpers::{
     CLAUDEX_TWIN_DEDUP_REVISION, CODEX_FORK_MODEL_REVISION, CORRUPT_EPOCH_DURATION_THRESHOLD_MS,
     CURSOR_CORRUPT_TURN_CLEANUP_REVISION, PRICING_REVISION, PROJECT_NORMALIZATION_REVISION,
-    SCHEMA_VERSION, TRIGGER_REVISION, logical_key_expr_sql, session_rollup_update_sql,
+    SCHEMA_VERSION, TRIGGER_REVISION, V14_COVERING_INDEXES_SQL, logical_key_expr_sql,
+    refresh_usage_primary, session_rollup_update_sql,
 };
+use super::migrate::v14_backfill_sql;
 use super::{IndexLockGuard, IndexStore};
 
 impl IndexStore {
@@ -151,17 +153,39 @@ impl IndexStore {
         self.conn.execute_batch(BASE_SCHEMA_SQL)?;
 
         // Apply forward-only migrations for DBs created before the current schema.
-        let migrated_v9 = if stored_version.is_some() || has_existing_sessions_table {
-            self.migrate_schema(stored_version)?
-        } else {
-            // Brand-new DB: create the contentless FTS5 table + covering indexes directly.
-            self.conn.execute_batch(FRESH_DB_INDEXES_SQL)?;
-            false
-        };
+        let (migrated_v9, backfilled_v14) =
+            if stored_version.is_some() || has_existing_sessions_table {
+                self.migrate_schema(stored_version)?
+            } else {
+                // Brand-new DB: create the contentless FTS5 table + covering indexes directly.
+                self.conn.execute_batch(FRESH_DB_BASE_INDEXES_SQL)?;
+                self.conn.execute_batch(V14_COVERING_INDEXES_SQL)?;
+                (false, false)
+            };
 
         // Ensure FTS, per-session token rollups, and logical_session_key stay
-        // transactionally in sync even across ON DELETE CASCADE or direct SQL updates.
-        self.install_rollup_triggers()?;
+        // transactionally in sync. If triggers were missing or upgraded on an
+        // existing DB that didn't just run v14 backfill, recompute rollups in
+        // the same atomic transaction so stale trigger output never lingers.
+        let stored_trigger_rev = self
+            .meta_get("trigger_revision")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let trigger_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'trigger'
+                   AND name IN ('trg_messages_ad', 'trg_tu_ai', 'trg_tu_au', 'trg_tu_ad',
+                                'trg_sessions_lsk_ai', 'trg_sessions_lsk_au')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let triggers_need_backfill = has_existing_sessions_table
+            && !backfilled_v14
+            && (stored_trigger_rev < TRIGGER_REVISION || trigger_count < 6);
+        self.install_rollup_triggers(triggers_need_backfill)?;
 
         if stored_version != Some(SCHEMA_VERSION) {
             self.conn.execute(
@@ -293,7 +317,7 @@ impl IndexStore {
             && cursor_turn_ok)
     }
 
-    pub(super) fn install_rollup_triggers(&self) -> Result<()> {
+    pub(super) fn install_rollup_triggers(&self, backfill_existing: bool) -> Result<()> {
         let upd_new = session_rollup_update_sql("NEW.session_id", "");
         let upd_old_moved =
             session_rollup_update_sql("OLD.session_id", " AND OLD.session_id <> NEW.session_id");
@@ -302,6 +326,9 @@ impl IndexStore {
 
         // Always drop and recreate all triggers when installing/upgrading so
         // trigger body fixes (tracked by `TRIGGER_REVISION`) reach existing DBs.
+        // `trg_tu_ai` uses O(1) incremental arithmetic (zero `token_usage`
+        // re-scan per insert) so bulk ingest stays fast even on multi-model
+        // sessions; `trg_tu_au` / `trg_tu_ad` recompute via the covering index.
         let ddl = format!(
             "DROP TRIGGER IF EXISTS trg_messages_ad;
              CREATE TRIGGER trg_messages_ad AFTER DELETE ON messages BEGIN
@@ -309,7 +336,22 @@ impl IndexStore {
              END;
              DROP TRIGGER IF EXISTS trg_tu_ai;
              CREATE TRIGGER trg_tu_ai AFTER INSERT ON token_usage BEGIN
-                 {upd_new}
+                 UPDATE sessions
+                 SET total_cost_usd = total_cost_usd + COALESCE(NEW.cost_usd, 0.0),
+                     total_input_tokens = total_input_tokens + NEW.input_tokens,
+                     total_output_tokens = total_output_tokens + NEW.output_tokens,
+                     total_cache_creation_tokens = total_cache_creation_tokens + NEW.cache_creation_tokens,
+                     total_cache_read_tokens = total_cache_read_tokens + NEW.cache_read_tokens,
+                     cw_reported = cw_reported + COALESCE(NEW.cache_write_reported, 0),
+                     cw_unreported = cw_unreported + COALESCE(NEW.cache_write_unreported, 0),
+                     cw_unknown = cw_unknown + CASE WHEN NEW.cache_write_reported IS NULL THEN 1 ELSE 0 END,
+                     models_summary = CASE
+                         WHEN NEW.model IS NULL THEN models_summary
+                         WHEN models_summary IS NULL OR models_summary = ''
+                             THEN NEW.model || char(30) || COALESCE(NEW.cost_usd, 0)
+                         ELSE models_summary || char(31) || NEW.model || char(30) || COALESCE(NEW.cost_usd, 0)
+                     END
+                 WHERE id = NEW.session_id;
              END;
              DROP TRIGGER IF EXISTS trg_tu_au;
              CREATE TRIGGER trg_tu_au AFTER UPDATE OF session_id, model, input_tokens,
@@ -333,11 +375,17 @@ impl IndexStore {
                  UPDATE sessions SET logical_session_key = {lsk_new} WHERE id = NEW.id;
              END;"
         );
-        self.conn.execute_batch(&ddl)?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(&ddl)?;
+        if backfill_existing {
+            tx.execute_batch(&v14_backfill_sql())?;
+            refresh_usage_primary(&tx)?;
+        }
+        tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('trigger_revision', ?)",
             params![TRIGGER_REVISION.to_string()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -464,7 +512,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
 "#;
 
-const FRESH_DB_INDEXES_SQL: &str = r#"
+const FRESH_DB_BASE_INDEXES_SQL: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,
     content = '',
@@ -474,12 +522,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 CREATE INDEX IF NOT EXISTS idx_sessions_present  ON sessions(present_on_disk);
 CREATE INDEX IF NOT EXISTS idx_sessions_source   ON sessions(provider, source_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);
-CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
-    ON sessions(superseded_by, is_usage_primary, provider, host);
-CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
-    ON sessions(superseded_by, first_timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
-    ON sessions(superseded_by, session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_active_provider_ts
     ON sessions(superseded_by, provider, first_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_activity_ts
@@ -489,20 +531,6 @@ CREATE INDEX IF NOT EXISTS idx_sessions_active_activity
 CREATE INDEX IF NOT EXISTS idx_token_usage_cost_source ON token_usage(cost_source);
 CREATE INDEX IF NOT EXISTS idx_token_usage_model_session
     ON token_usage(model, session_id);
-CREATE INDEX IF NOT EXISTS idx_token_usage_covering
-    ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported, service_tier, inference_geo, speed, iterations);
-CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
-    ON tool_calls(session_id, tool_name, count);
-CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
-    ON stop_reasons(session_rowid, stop_reason, count);
-CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
-    ON file_modifications(session_rowid, file_path);
-CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
-    ON pr_links(session_rowid, pr_number, pr_url, pr_repository, timestamp);
-CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
-    ON thinking_usage(session_rowid, thinking_blocks);
-CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
-    ON turn_durations(session_rowid, duration_ms);
 CREATE INDEX IF NOT EXISTS idx_turn_durations_duration
     ON turn_durations(duration_ms, session_rowid);
 "#;

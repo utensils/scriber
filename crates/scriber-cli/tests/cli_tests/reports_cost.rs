@@ -426,3 +426,46 @@ fn cost_json_has_no_totals_object() {
 }
 
 // --- clean, scoped CLI error rendering ---
+
+#[test]
+fn sync_repair_rollups_fixes_drift_non_destructively_via_cli() {
+    let home = fixture_home();
+    // Initial sync populates the v14 index.
+    let init = run(home.path(), &["sync", "--local-only"]);
+    assert!(init.status.success());
+
+    let db_path = home.path().join(".scriber/index.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    // Mark one session off-disk (retained) and corrupt its materialized cost.
+    conn.execute(
+        "UPDATE sessions SET present_on_disk = 0, archived_at = 1700000000, total_cost_usd = 99999.0
+         WHERE id = (SELECT MIN(id) FROM sessions)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // `--status --deep --json` must report the 1 drifted session and recommend `--repair-rollups`.
+    let deep = run(home.path(), &["sync", "--status", "--deep", "--json"]);
+    assert!(deep.status.success());
+    let deep_json = json_of(&deep);
+    assert_eq!(deep_json["rollup_drift_sessions"].as_u64(), Some(1));
+
+    // `--repair-rollups` must repair the drift while preserving retained rows.
+    let repair = run(home.path(), &["sync", "--repair-rollups"]);
+    assert!(repair.status.success());
+    let repair_out = stdout_of(&repair);
+    assert!(
+        repair_out.contains("1 drifted session repaired"),
+        "expected repair count in output:\n{repair_out}"
+    );
+
+    let after = run(home.path(), &["sync", "--status", "--deep", "--json"]);
+    assert!(after.status.success());
+    let after_json = json_of(&after);
+    assert_eq!(after_json["rollup_drift_sessions"].as_u64(), Some(0));
+    assert_eq!(
+        after_json["retention"]["retained_sessions"].as_u64(),
+        Some(1)
+    );
+}

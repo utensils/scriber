@@ -207,7 +207,31 @@ impl ResolvedFilter {
         alias: &str,
         local_host: &str,
     ) -> (String, Vec<SqlValue>) {
-        let mut sql = format!(" AND {alias}.superseded_by IS NULL");
+        self.build_sql_predicates(alias, local_host, false)
+    }
+
+    /// Like [`Self::sql_predicates_for_local_host`], but keeps superseded
+    /// physical aliases in scope (used by destructive pruning so removing a
+    /// canonical copy never resurrects an older alias).
+    pub(crate) fn sql_predicates_including_superseded(
+        &self,
+        alias: &str,
+        local_host: &str,
+    ) -> (String, Vec<SqlValue>) {
+        self.build_sql_predicates(alias, local_host, true)
+    }
+
+    fn build_sql_predicates(
+        &self,
+        alias: &str,
+        local_host: &str,
+        include_superseded: bool,
+    ) -> (String, Vec<SqlValue>) {
+        let mut sql = if include_superseded {
+            String::new()
+        } else {
+            format!(" AND {alias}.superseded_by IS NULL")
+        };
         let mut params: Vec<SqlValue> = Vec::new();
 
         if !self.providers.is_empty() {

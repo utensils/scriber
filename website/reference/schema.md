@@ -1,6 +1,6 @@
 # Index schema
 
-The SQLite index at `~/.scriber/index.db`. **Schema version: 13.**
+The SQLite index at `~/.scriber/index.db`. **Schema version: 14.**
 
 ::: warning Not a stable surface
 Table and column names may change between releases. Use `scriber <cmd> --json`
@@ -30,31 +30,37 @@ to the most complete indexed token snapshot; standard reports exclude aliases.
 For direct SQL totals, add `sessions.superseded_by IS NULL` when joining usage.
 Fork ancestry does not merge Codex billing identities.
 
-| Column              | Type        | Notes                                                                                                                                 |
-| ------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`                | INTEGER PK  | Surrogate key.                                                                                                                        |
-| `project_name`      | TEXT        | Decoded project name, with `(worktree)` for worktree sessions.                                                                        |
-| `file_path`         | TEXT UNIQUE | Absolute path to the transcript.                                                                                                      |
-| `file_size`         | INTEGER     | Bytes. Part of the incremental-sync key.                                                                                              |
-| `file_mtime`        | INTEGER     | Unix seconds. Part of the sync key.                                                                                                   |
-| `session_id`        | TEXT        | Session id from the provider.                                                                                                         |
-| `parent_session_id` | TEXT        | Set for Claude subagent transcripts (roll up to parent).                                                                              |
-| `first_timestamp`   | INTEGER     | Unix ms.                                                                                                                              |
-| `last_timestamp`    | INTEGER     | Unix ms.                                                                                                                              |
-| `duration_ms`       | INTEGER     | Last minus first.                                                                                                                     |
-| `message_count`     | INTEGER     | User + assistant.                                                                                                                     |
-| `model`             | TEXT        | Sole model tag, or `mixed` when a session switched models.                                                                            |
-| `indexed_at`        | INTEGER     | Unix seconds.                                                                                                                         |
-| `provider`          | TEXT        | `claude` / `codex` / `copilot` / `copilot-vscode` / `pi` / `openclaw`.                                                                |
-| `present_on_disk`   | INTEGER     | `1` if the source file still exists, `0` if retained-after-delete.                                                                    |
-| `archived_at`       | INTEGER     | Unix seconds when the file was archived/removed (NULL if live).                                                                       |
-| `last_seen`         | INTEGER     | Unix seconds of the last sync that observed the file.                                                                                 |
-| `extras`            | TEXT        | Provider-specific metadata as a JSON object (cli_version, git, …).                                                                    |
-| `source_key`        | TEXT        | Provider-scoped logical source id; OpenClaw uses this to de-duplicate trajectory-only rows with later transcripts.                    |
-| `host`              | TEXT        | Host label (`''` sentinel for local machine, resolved to `local_host` at query time; remote host label such as `hal9000` or `plato`). |
+| Column                                                       | Type              | Notes                                                                                                                                                                                         |
+| ------------------------------------------------------------ | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                                                         | INTEGER PK        | Surrogate key.                                                                                                                                                                                |
+| `project_name`                                               | TEXT              | Decoded project name, with `(worktree)` for worktree sessions.                                                                                                                                |
+| `file_path`                                                  | TEXT UNIQUE       | Absolute path to the transcript.                                                                                                                                                              |
+| `file_size`                                                  | INTEGER           | Bytes. Part of the incremental-sync key.                                                                                                                                                      |
+| `file_mtime`                                                 | INTEGER           | Unix seconds. Part of the sync key.                                                                                                                                                           |
+| `session_id`                                                 | TEXT              | Session id from the provider.                                                                                                                                                                 |
+| `parent_session_id`                                          | TEXT              | Set for Claude subagent transcripts (roll up to parent).                                                                                                                                      |
+| `first_timestamp`                                            | INTEGER           | Unix ms.                                                                                                                                                                                      |
+| `last_timestamp`                                             | INTEGER           | Unix ms.                                                                                                                                                                                      |
+| `duration_ms`                                                | INTEGER           | Last minus first.                                                                                                                                                                             |
+| `message_count`                                              | INTEGER           | User + assistant.                                                                                                                                                                             |
+| `model`                                                      | TEXT              | Sole model tag, or `mixed` when a session switched models.                                                                                                                                    |
+| `indexed_at`                                                 | INTEGER           | Unix seconds.                                                                                                                                                                                 |
+| `provider`                                                   | TEXT              | `claude` / `codex` / `copilot` / `copilot-vscode` / `pi` / `openclaw`.                                                                                                                        |
+| `present_on_disk`                                            | INTEGER           | `1` if the source file still exists, `0` if retained-after-delete.                                                                                                                            |
+| `archived_at`                                                | INTEGER           | Unix seconds when the file was archived/removed (NULL if live).                                                                                                                               |
+| `last_seen`                                                  | INTEGER           | Unix seconds of the last sync that observed the file.                                                                                                                                         |
+| `extras`                                                     | TEXT              | Provider-specific metadata as a JSON object (cli_version, git, …).                                                                                                                            |
+| `source_key`                                                 | TEXT              | Provider-scoped logical source id; OpenClaw uses this to de-duplicate trajectory-only rows with later transcripts.                                                                            |
+| `host`                                                       | TEXT              | Host label (`''` sentinel for local machine, resolved to `local_host` at query time; remote host label such as `hal9000` or `plato`).                                                         |
+| `is_usage_primary`                                           | INTEGER           | `1` for every active non-Codex row and the primary copy of each Codex rollout; `0` for superseded or duplicate-rank copies.                                                                   |
+| `logical_session_key`                                        | TEXT              | Precomputed provider-scoped logical key (`provider\x1f<parent_or_session_or_path>`), trigger-maintained (`trg_sessions_lsk_*`).                                                               |
+| `total_cost_usd`, `total_*_tokens`, `cw_*`, `models_summary` | REAL / INT / TEXT | Trigger-maintained per-session rollups (`trg_tu_ai`/`au`/`ad`) backed by `token_usage`, verifiable with `sync --status --deep` and repairable non-destructively with `sync --repair-rollups`. |
 
 Indexes: `idx_sessions_project`, `idx_sessions_timestamp`, `idx_sessions_parent`,
-`idx_sessions_provider`, `idx_sessions_present`, `idx_sessions_source`, `idx_sessions_host`, `idx_sessions_host_provider`.
+`idx_sessions_present`, `idx_sessions_source`, `idx_sessions_host_provider`,
+`idx_sessions_active_primary`, `idx_sessions_active_ts`, `idx_sessions_active_sid`,
+`idx_sessions_active_provider_ts`, `idx_sessions_activity_ts`,
+`idx_sessions_active_activity`.
 
 ## `token_usage`
 
@@ -77,7 +83,7 @@ multiple rows.
 `fast_usage` is nullable JSON containing the four token counters explicitly
 recorded as Claude fast usage. Repricing uses it to preserve mixed-speed costs.
 
-Index: `idx_token_usage_session`.
+Indexes: `idx_token_usage_covering`, `idx_token_usage_cost_source`, `idx_token_usage_model_session`.
 
 ## `tool_calls`
 
@@ -89,7 +95,7 @@ One row per `(session, tool_name)` pair.
 | `tool_name`  | Tool name as reported (e.g. `Edit`, `Bash`, `mcp__*__*`). |
 | `count`      | Invocations.                                              |
 
-Index: `idx_tool_calls_session`.
+Index: `idx_tool_calls_session_covering`.
 
 ## `turn_durations`
 
@@ -102,7 +108,7 @@ One row per turn.
 | `duration_ms`   | Wall-clock from user message to assistant reply. |
 | `timestamp`     | ISO-8601 string of the user message.             |
 
-Index: `idx_turn_durations_session`.
+Indexes: `idx_turn_durations_session_covering`, `idx_turn_durations_duration`.
 
 ## `pr_links`
 
@@ -116,6 +122,8 @@ One row per PR URL detected in the session.
 | `pr_repository` | `owner/repo`.          |
 | `timestamp`     | When the URL appeared. |
 
+Index: `idx_pr_links_session_covering`.
+
 ## `file_modifications`
 
 One row per file edit event.
@@ -126,7 +134,7 @@ One row per file edit event.
 | `file_path`          | As recorded.                                    |
 | `is_snapshot_update` | 1 for standard Edit/Write; 0 for special cases. |
 
-Indexes: `idx_file_mods_session`, `idx_file_mods_path`.
+Indexes: `idx_file_mods_session_covering`, `idx_file_mods_path`.
 
 ## `thinking_usage`
 

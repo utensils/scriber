@@ -54,7 +54,7 @@ impl IndexStore {
             &pred_params,
             canonical_tools_and_stops,
         )?;
-        let most_recent = self.query_summary_most_recent(&pred, &pred_params);
+        let most_recent = self.query_summary_most_recent(filter, &pred, &pred_params);
         let ext = self.query_summary_extended_metrics(unfiltered, &pred, &pred_params)?;
         let model_distribution = self.query_summary_model_distribution(&pred, pred_params)?;
 
@@ -82,6 +82,26 @@ impl IndexStore {
         })
     }
 
+    pub(super) fn sql_summary_session_totals(pred: &str) -> String {
+        format!(
+            r#"SELECT
+                   COUNT(DISTINCT s.logical_session_key),
+                   COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?1 THEN s.logical_session_key END),
+                   COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.logical_session_key END),
+                   COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
+                   COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 AND COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
+                   COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_input_tokens ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_output_tokens ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_creation_tokens ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_read_tokens ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_reported ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unreported ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unknown ELSE 0 END), 0)
+               FROM sessions s
+               WHERE s.superseded_by IS NULL {pred}"#
+        )
+    }
+
     fn query_summary_session_totals(
         &self,
         today_start_ms: i64,
@@ -97,23 +117,7 @@ impl IndexStore {
         sess_binds.extend(pred_params.iter().cloned());
         self.conn
             .query_row(
-                &format!(
-                    r#"SELECT
-                           COUNT(DISTINCT s.logical_session_key),
-                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?1 THEN s.logical_session_key END),
-                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.logical_session_key END),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 AND COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_input_tokens ELSE 0 END), 0),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_output_tokens ELSE 0 END), 0),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_creation_tokens ELSE 0 END), 0),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_read_tokens ELSE 0 END), 0),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_reported ELSE 0 END), 0),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unreported ELSE 0 END), 0),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unknown ELSE 0 END), 0)
-                       FROM sessions s
-                       WHERE s.superseded_by IS NULL {pred}"#
-                ),
+                &Self::sql_summary_session_totals(pred),
                 params_from_iter(sess_binds),
                 |row| {
                     Ok(SummarySessionTotals {
@@ -143,7 +147,7 @@ impl IndexStore {
                FROM sessions s
                WHERE s.superseded_by IS NULL {pred}
                GROUP BY s.project_name
-               ORDER BY cnt DESC
+               ORDER BY cnt DESC, s.project_name ASC
                LIMIT 5"#
         ))?;
         top_stmt
@@ -203,7 +207,7 @@ impl IndexStore {
              FROM tool_calls
              WHERE session_id NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)
              GROUP BY tool_name
-             ORDER BY total DESC
+             ORDER BY total DESC, tool_name ASC
              LIMIT 5"
                 .to_string()
         } else {
@@ -213,7 +217,7 @@ impl IndexStore {
                    JOIN sessions s ON s.id = tc.session_id
                    WHERE 1 = 1 {pred}
                    GROUP BY tc.tool_name
-                   ORDER BY total DESC
+                   ORDER BY total DESC, tc.tool_name ASC
                    LIMIT 5"#
             )
         };
@@ -275,7 +279,7 @@ impl IndexStore {
              FROM stop_reasons
              WHERE session_rowid NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)
              GROUP BY stop_reason
-             ORDER BY total DESC
+             ORDER BY total DESC, stop_reason ASC
              LIMIT 5"
                 .to_string()
         } else {
@@ -285,7 +289,7 @@ impl IndexStore {
                    JOIN sessions s ON s.id = sr.session_rowid
                    WHERE 1 = 1 {pred}
                    GROUP BY sr.stop_reason
-                   ORDER BY total DESC
+                   ORDER BY total DESC, sr.stop_reason ASC
                    LIMIT 5"#
             )
         };
@@ -298,27 +302,35 @@ impl IndexStore {
             .map_err(Into::into)
     }
 
-    pub(super) fn sql_summary_most_recent(pred: &str) -> String {
+    pub(super) fn sql_summary_most_recent(pred: &str, pred2: &str) -> String {
         format!(
             r#"SELECT s.project_name, s.session_id,
                       COALESCE(s.last_timestamp, s.first_timestamp) AS activity_ts,
                       s.model, s.message_count
                FROM sessions s
                WHERE s.superseded_by IS NULL
-                 AND COALESCE(s.last_timestamp, s.first_timestamp) IS NOT NULL{pred}
-               ORDER BY COALESCE(s.last_timestamp, s.first_timestamp) DESC
+                 AND COALESCE(s.last_timestamp, s.first_timestamp) = (
+                     SELECT MAX(COALESCE(s2.last_timestamp, s2.first_timestamp))
+                     FROM sessions s2
+                     WHERE s2.superseded_by IS NULL{pred2}
+                 ){pred}
+               ORDER BY COALESCE(s.session_id, s.file_path) ASC
                LIMIT 1"#
         )
     }
 
     fn query_summary_most_recent(
         &self,
+        filter: &ResolvedFilter,
         pred: &str,
         pred_params: &[SqlValue],
     ) -> Option<MostRecentSession> {
-        let sql = Self::sql_summary_most_recent(pred);
+        let (pred2, pred2_params) = filter.sql_predicates_for_local_host("s2", &self.local_host);
+        let sql = Self::sql_summary_most_recent(pred, &pred2);
+        let mut binds = pred2_params;
+        binds.extend(pred_params.iter().cloned());
         self.conn
-            .query_row(&sql, params_from_iter(pred_params.iter().cloned()), |row| {
+            .query_row(&sql, params_from_iter(binds), |row| {
                 Ok(MostRecentSession {
                     project: row.get(0)?,
                     session_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -516,10 +528,20 @@ impl IndexStore {
             .into_iter()
             .map(|(family, (sessions, cost))| (family, sessions.len() as i64, cost))
             .collect();
-        model_distribution
-            .sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        model_distribution.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         model_distribution.truncate(5);
         Ok(model_distribution)
+    }
+
+    pub(super) fn sql_timeline_buckets(bucket_expr: &str, pred: &str) -> String {
+        format!(
+            r#"SELECT {bucket_expr} AS bucket,
+                      MIN(COALESCE(s.last_timestamp, s.first_timestamp)) AS min_ts
+               FROM sessions s
+               WHERE COALESCE(s.last_timestamp, s.first_timestamp) IS NOT NULL{pred}
+               GROUP BY bucket
+               ORDER BY bucket DESC"#
+        )
     }
 
     pub fn query_timeline(
@@ -548,14 +570,7 @@ impl IndexStore {
         };
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
 
-        let bucket_sql = format!(
-            r#"SELECT {bucket_expr} AS bucket,
-                      MIN(COALESCE(s.last_timestamp, s.first_timestamp)) AS min_ts
-               FROM sessions s
-               WHERE COALESCE(s.last_timestamp, s.first_timestamp) IS NOT NULL{pred}
-               GROUP BY bucket
-               ORDER BY bucket DESC"#
-        );
+        let bucket_sql = Self::sql_timeline_buckets(bucket_expr, &pred);
         let mut bstmt = self.conn.prepare(&bucket_sql)?;
         let all_buckets: Vec<(String, i64)> = bstmt
             .query_map(params_from_iter(pred_params.clone()), |r| {

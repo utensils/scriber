@@ -188,7 +188,10 @@ fn write_token_usage(
             inference_geo, speed, service_tier, iterations, cost_source, fast_usage, cache_write_reported, cache_write_unreported)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )?;
-        for (model, usage) in &entry.model_usage {
+        let mut models_sorted: Vec<(&String, &crate::parser::ModelSessionStats)> =
+            entry.model_usage.iter().collect();
+        models_sorted.sort_by(|a, b| a.0.cmp(b.0));
+        for (model, usage) in models_sorted {
             let coverage = usage.cache_write_coverage.for_usage(&usage.usage);
             if usage.usage.total_tokens() == 0 && (session_total_tokens > 0 || model.is_empty()) {
                 continue;

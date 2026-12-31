@@ -8,6 +8,7 @@ use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CODEX_FORK_MODEL_REVISION, CODEX_INHERIT_WRAPPER_MODEL_SQL,
     CODEX_TOKEN_USAGE_REVISION, CURSOR_TURN_DURATION_REVISION, PR_LINK_DERIVATION_REVISION,
     PRICING_REVISION, STALE_SECS, codex_forked_from_id_from_file, now_unix_secs,
+    parse_fast_usage_json,
 };
 use super::pr_backfill::{backfill_codex_pr_links, backfill_pi_pr_links};
 use crate::providers::Provider;
@@ -315,15 +316,7 @@ impl IndexStore {
                     cache_creation_tokens: *cache_w as u64,
                     cache_read_tokens: *cache_r as u64,
                 };
-                let fast = match fast_json.as_deref() {
-                    Some(s)
-                        if !s.is_empty()
-                            && s != "{\"input_tokens\":0,\"output_tokens\":0,\"cache_creation_tokens\":0,\"cache_read_tokens\":0}" =>
-                    {
-                        serde_json::from_str::<crate::types::TokenUsage>(s)?
-                    }
-                    _ => crate::types::TokenUsage::default(),
-                };
+                let fast = parse_fast_usage_json(fast_json.as_deref())?;
                 let cost = usage.cost_with_fast_usage(model.as_deref(), &fast);
                 if !old_cost.is_finite() || (cost - *old_cost).abs() > 1e-12 {
                     upd.execute(params![cost, rowid])?;

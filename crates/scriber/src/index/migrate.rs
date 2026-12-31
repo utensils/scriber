@@ -7,8 +7,8 @@ use rusqlite::params;
 use super::IndexStore;
 use super::helpers::{
     CLAUDEX_TWIN_DEDUP_REVISION, PROJECT_NORMALIZATION_REVISION, SESSION_ROLLUP_COLS_SQL,
-    SESSION_ROLLUP_SELECT_SQL, compress_message, encode_msg_type, logical_key_expr_sql,
-    reconcile_codex_copies, refresh_usage_primary,
+    SESSION_ROLLUP_SELECT_SQL, V14_COVERING_INDEXES_SQL, compress_message, encode_msg_type,
+    logical_key_expr_sql, reconcile_codex_copies, refresh_usage_primary,
 };
 use crate::project::ProjectResolver;
 
@@ -215,9 +215,10 @@ impl IndexStore {
 
     /// Forward-only migration ladder keyed on the stored `schema_version`. Each
     /// step is additive and idempotent so retained data is never lost. Returns
-    /// `true` when the heavy v8 → v9 FTS compression migration ran (signaling
-    /// `ensure_wal_and_schema` to reclaim freed pages once via `VACUUM`).
-    pub(super) fn migrate_schema(&self, from: Option<i64>) -> Result<bool> {
+    /// `(migrated_fts_v9, backfilled_v14)` so `ensure_wal_and_schema` knows
+    /// whether to reclaim freed v8 pages via `VACUUM` and whether v14 rollups
+    /// were already computed on this open.
+    pub(super) fn migrate_schema(&self, from: Option<i64>) -> Result<(bool, bool)> {
         let from_ver = from.unwrap_or(0);
         // v4 → v5: provider awareness + additive retention metadata.
         if from_ver < 5 {
@@ -321,7 +322,7 @@ impl IndexStore {
         if needs_v14_upgrade {
             self.migrate_to_v14()?;
         }
-        Ok(migrated_fts)
+        Ok((migrated_fts, needs_v14_upgrade))
     }
 
     fn migrate_to_v14(&self) -> Result<()> {
@@ -356,28 +357,9 @@ impl IndexStore {
              DROP INDEX IF EXISTS idx_thinking_session;
              DROP INDEX IF EXISTS idx_turn_durations_session;
              DROP INDEX IF EXISTS idx_token_usage_covering;
-             DROP INDEX IF EXISTS idx_pr_links_session_covering;
-             CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
-                 ON sessions(superseded_by, is_usage_primary, provider, host);
-             CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
-                 ON sessions(superseded_by, first_timestamp DESC);
-             CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
-                 ON sessions(superseded_by, session_id);
-             CREATE INDEX IF NOT EXISTS idx_token_usage_covering
-                 ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported, service_tier, inference_geo, speed, iterations);
-             CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
-                 ON tool_calls(session_id, tool_name, count);
-             CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
-                 ON stop_reasons(session_rowid, stop_reason, count);
-             CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
-                 ON file_modifications(session_rowid, file_path);
-             CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
-                 ON pr_links(session_rowid, pr_number, pr_url, pr_repository, timestamp);
-             CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
-                 ON thinking_usage(session_rowid, thinking_blocks);
-             CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
-                 ON turn_durations(session_rowid, duration_ms);",
+             DROP INDEX IF EXISTS idx_pr_links_session_covering;",
         )?;
+        tx.execute_batch(V14_COVERING_INDEXES_SQL)?;
         tx.execute_batch(&v14_backfill_sql())?;
         refresh_usage_primary(&tx)?;
         tx.commit()?;
@@ -398,7 +380,7 @@ impl IndexStore {
         tx.execute_batch(&v14_backfill_sql())?;
         refresh_usage_primary(&tx)?;
         tx.commit()?;
-        self.install_rollup_triggers()?;
+        self.install_rollup_triggers(false)?;
         Ok(drifted)
     }
 

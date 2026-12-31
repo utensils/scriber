@@ -615,15 +615,7 @@ pub(super) fn reprice_merged_sessions(
                 cache_creation_tokens: cache_w as u64,
                 cache_read_tokens: cache_r as u64,
             };
-            let fast = match fast_json.as_deref() {
-                Some(s)
-                    if !s.is_empty()
-                        && s != "{\"input_tokens\":0,\"output_tokens\":0,\"cache_creation_tokens\":0,\"cache_read_tokens\":0}" =>
-                {
-                    serde_json::from_str::<crate::types::TokenUsage>(s).unwrap_or_default()
-                }
-                _ => crate::types::TokenUsage::default(),
-            };
+            let fast = super::helpers::parse_fast_usage_json(fast_json.as_deref())?;
             let cost = usage.cost_with_fast_usage(model.as_deref(), &fast);
             if !old_cost.is_finite() || (cost - old_cost).abs() > 1e-12 {
                 upd.execute(params![cost, rowid])?;

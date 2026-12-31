@@ -25,7 +25,7 @@ impl IndexStore {
                FROM sessions s
                WHERE s.superseded_by IS NULL{pred}
                GROUP BY s.project_name
-               ORDER BY cnt DESC"#
+               ORDER BY cnt DESC, s.project_name ASC"#
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(pred_params), |r| {
@@ -35,19 +35,8 @@ impl IndexStore {
             .map_err(Into::into)
     }
 
-    /// Canonical projects overview rolling up all worktrees, subdirectories,
-    /// and providers belonging to each base repository.
-    pub fn query_projects(
-        &self,
-        project_filter: Option<&str>,
-        filter: &ResolvedFilter,
-        limit: usize,
-    ) -> Result<Vec<ProjectSummaryRow>> {
-        let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        // Single-table scan over `sessions` (zero `token_usage` join or CTE)
-        // using trigger-maintained per-session token/cost rollup columns.
-        let sql = format!(
+    pub(super) fn sql_projects(pred: &str) -> String {
+        format!(
             r#"SELECT s.project_name,
                       COALESCE(NULLIF(s.raw_cwd, ''), s.project_name) AS raw_cwd,
                       s.worktree_name,
@@ -68,7 +57,22 @@ impl IndexStore {
                FROM sessions s
                WHERE s.superseded_by IS NULL
                  AND (? IS NULL OR s.project_name LIKE ? OR COALESCE(s.raw_cwd, '') LIKE ? OR COALESCE(s.repo_remote, '') LIKE ?){pred}"#
-        );
+        )
+    }
+
+    /// Canonical projects overview rolling up all worktrees, subdirectories,
+    /// and providers belonging to each base repository.
+    pub fn query_projects(
+        &self,
+        project_filter: Option<&str>,
+        filter: &ResolvedFilter,
+        limit: usize,
+    ) -> Result<Vec<ProjectSummaryRow>> {
+        let fp = opt_like(project_filter);
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        // Single-table scan over `sessions` (zero `token_usage` join or CTE)
+        // using trigger-maintained per-session token/cost rollup columns.
+        let sql = Self::sql_projects(&pred);
         let mut binds = vec![fp.clone(), fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
 

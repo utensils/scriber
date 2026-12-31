@@ -231,16 +231,17 @@ impl FileSummaryAcc {
                 self.week_cost += session_cost;
             }
 
+            let sid = stats.session_id.unwrap_or_default();
             let is_newer = self
                 .most_recent
                 .as_ref()
-                .map(|r| active_dt > r.date)
+                .map(|r| active_dt > r.date || (active_dt == r.date && sid < r.session_id))
                 .unwrap_or(true);
             if is_newer {
                 self.most_recent = Some(RecentSession {
                     date: active_dt,
                     project: display_project_name(&decode_project_name(project_raw)),
-                    session_id: stats.session_id.unwrap_or_default(),
+                    session_id: sid,
                     model: stats.model.clone(),
                     message_count: stats.message_count,
                 });
@@ -328,15 +329,15 @@ pub(super) fn run_from_files(
     }
 
     let mut top_projects: Vec<(String, usize)> = acc.project_counts.into_iter().collect();
-    top_projects.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+    top_projects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top_projects.truncate(5);
 
     let mut top_tools: Vec<(String, u64)> = acc.tool_counts.into_iter().collect();
-    top_tools.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+    top_tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top_tools.truncate(5);
 
     let mut top_stop_reasons: Vec<(String, u64)> = acc.stop_reason_counts.into_iter().collect();
-    top_stop_reasons.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+    top_stop_reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top_stop_reasons.truncate(5);
 
     let mut model_distribution: Vec<(String, u64, f64)> = acc
@@ -344,7 +345,7 @@ pub(super) fn run_from_files(
         .into_iter()
         .map(|(model, (sessions, cost))| (model, sessions, cost))
         .collect();
-    model_distribution.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    model_distribution.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     model_distribution.truncate(5);
     let avg_turn_duration_ms = if acc.total_turn_count == 0 {
         None

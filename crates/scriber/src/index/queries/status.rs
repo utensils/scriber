@@ -110,26 +110,45 @@ impl IndexStore {
                    FROM sessions s
                    WHERE s.superseded_by IS NULL AND s.provider = 'codex'
                )
-               SELECT COUNT(*) FROM sessions s
+               SELECT
+                   CASE WHEN ABS(s.total_cost_usd - COALESCE((SELECT SUM(t.cost_usd) FROM token_usage t WHERE t.session_id = s.id), 0.0)) > 1e-6
+                          OR s.total_input_tokens != COALESCE((SELECT SUM(t.input_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
+                          OR s.total_output_tokens != COALESCE((SELECT SUM(t.output_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
+                          OR s.total_cache_creation_tokens != COALESCE((SELECT SUM(t.cache_creation_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
+                          OR s.total_cache_read_tokens != COALESCE((SELECT SUM(t.cache_read_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
+                          OR s.cw_reported != COALESCE((SELECT SUM(t.cache_write_reported) FROM token_usage t WHERE t.session_id = s.id), 0)
+                          OR s.cw_unreported != COALESCE((SELECT SUM(t.cache_write_unreported) FROM token_usage t WHERE t.session_id = s.id), 0)
+                          OR s.cw_unknown != COALESCE((SELECT COUNT(*) - COUNT(t.cache_write_reported) FROM token_usage t WHERE t.session_id = s.id), 0)
+                          OR s.logical_session_key != ({lsk_expr})
+                          OR s.is_usage_primary != CASE
+                                 WHEN s.superseded_by IS NOT NULL THEN 0
+                                 WHEN s.provider <> 'codex' THEN 1
+                                 ELSE COALESCE(cr.exp_prim, 0)
+                             END
+                        THEN 1 ELSE 0 END AS scalar_drift,
+                   COALESCE(s.models_summary, '') AS stored_models,
+                   COALESCE((SELECT GROUP_CONCAT(CASE WHEN t.model IS NOT NULL THEN t.model || char(30) || COALESCE(t.cost_usd, 0) END, char(31)) FROM token_usage t WHERE t.session_id = s.id), '') AS exp_models
+               FROM sessions s
                LEFT JOIN codex_ranked cr ON cr.id = s.id
-               WHERE ABS(s.total_cost_usd - COALESCE((SELECT SUM(t.cost_usd) FROM token_usage t WHERE t.session_id = s.id), 0.0)) > 1e-6
-                  OR s.total_input_tokens != COALESCE((SELECT SUM(t.input_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
-                  OR s.total_output_tokens != COALESCE((SELECT SUM(t.output_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
-                  OR s.total_cache_creation_tokens != COALESCE((SELECT SUM(t.cache_creation_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
-                  OR s.total_cache_read_tokens != COALESCE((SELECT SUM(t.cache_read_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
-                  OR s.cw_reported != COALESCE((SELECT SUM(t.cache_write_reported) FROM token_usage t WHERE t.session_id = s.id), 0)
-                  OR s.cw_unreported != COALESCE((SELECT SUM(t.cache_write_unreported) FROM token_usage t WHERE t.session_id = s.id), 0)
-                  OR s.cw_unknown != COALESCE((SELECT COUNT(*) - COUNT(t.cache_write_reported) FROM token_usage t WHERE t.session_id = s.id), 0)
-                  OR COALESCE(s.models_summary, '') != COALESCE((SELECT GROUP_CONCAT(CASE WHEN t.model IS NOT NULL THEN t.model || char(30) || COALESCE(t.cost_usd, 0) END, char(31)) FROM token_usage t WHERE t.session_id = s.id), '')
-                  OR s.logical_session_key != ({lsk_expr})
-                  OR s.is_usage_primary != CASE
-                         WHEN s.superseded_by IS NOT NULL THEN 0
-                         WHEN s.provider <> 'codex' THEN 1
-                         ELSE COALESCE(cr.exp_prim, 0)
-                     END"#
+               WHERE scalar_drift = 1
+                  OR stored_models != exp_models"#
         );
-        let drifted: i64 = self.conn.query_row(&sql, [], |r| r.get(0))?;
-        Ok(drifted.max(0) as usize)
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut drifted = 0usize;
+        for row in rows {
+            let (scalar_drift, stored_models, exp_models) = row?;
+            if scalar_drift != 0 || !models_summary_multiset_eq(&stored_models, &exp_models) {
+                drifted += 1;
+            }
+        }
+        Ok(drifted)
     }
 
     pub(super) fn sql_host_status(pred: &str) -> String {
@@ -266,10 +285,9 @@ impl IndexStore {
     ) -> Result<usize> {
         let _lock = self.acquire_write_lock()?;
         let cutoff = now_unix_secs() as i64 - older_than_secs;
-        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         // Pruning is explicitly destructive and must include retained physical
         // aliases, otherwise pruning a canonical copy would resurrect an old one.
-        let pred = pred.replace(" AND s.superseded_by IS NULL", "");
+        let (pred, pred_params) = filter.sql_predicates_including_superseded("s", &self.local_host);
         let sql = format!(
             r#"SELECT s.id FROM sessions s
                WHERE s.present_on_disk = 0
@@ -302,8 +320,8 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Return `(name, sql, explain_plan_lines)` for the actual production SQL
-    /// statements used by hot queries (consumed by regression guardrail tests).
+    /// Return `(name, sql, explain_plan_lines)` for every production hot-path
+    /// report query (consumed by regression guardrail tests).
     #[doc(hidden)]
     pub fn explain_hot_query_plans(
         &self,
@@ -315,6 +333,10 @@ impl IndexStore {
         cost_sum_binds.extend(pred_params.clone());
         let mut cost_proj_binds = cost_sum_binds.clone();
         cost_proj_binds.push(SqlValue::Integer(10));
+        let mut projects_binds = vec![SqlValue::Null; 4];
+        projects_binds.extend(pred_params.clone());
+        let mut summary_totals_binds = vec![SqlValue::Integer(0), SqlValue::Integer(0)];
+        summary_totals_binds.extend(pred_params.clone());
         let mut sessions_binds = pred_params.clone();
         sessions_binds.push(SqlValue::Integer(20));
         let mut median_binds = pred_params.clone();
@@ -332,6 +354,11 @@ impl IndexStore {
             b.push(SqlValue::Integer(10));
             b
         };
+        let (pred2, pred2_params) = filter.sql_predicates_for_local_host("s2", &self.local_host);
+        let mut most_recent_binds = pred2_params;
+        most_recent_binds.extend(pred_params.clone());
+        let daily_bucket =
+            "date(COALESCE(s.last_timestamp, s.first_timestamp) / 1000, 'unixepoch', 'localtime')";
 
         let queries: Vec<(&'static str, String, Vec<SqlValue>)> = vec![
             (
@@ -339,14 +366,35 @@ impl IndexStore {
                 Self::SQL_DASHBOARD_KPIS.to_string(),
                 vec![SqlValue::Integer(0), SqlValue::Integer(0)],
             ),
+            ("projects", Self::sql_projects(&pred), projects_binds),
             (
                 "cost_summary",
                 Self::sql_cost_summary(&pred),
-                cost_sum_binds,
+                cost_sum_binds.clone(),
             ),
             (
                 "cost_by_project",
                 Self::sql_cost_by_project(&pred),
+                cost_proj_binds.clone(),
+            ),
+            (
+                "cost_by_model",
+                Self::sql_model_usage(&pred),
+                cost_sum_binds.clone(),
+            ),
+            (
+                "cost_by_provider",
+                Self::sql_cost_by_provider(&pred),
+                cost_sum_binds.clone(),
+            ),
+            (
+                "cost_by_host",
+                Self::sql_cost_by_host(&pred),
+                cost_sum_binds,
+            ),
+            (
+                "cost_by_session",
+                Self::sql_cost_per_session(&pred),
                 cost_proj_binds,
             ),
             (
@@ -360,9 +408,14 @@ impl IndexStore {
                 vec![SqlValue::Text("11111111".to_string())],
             ),
             (
+                "summary_totals",
+                Self::sql_summary_session_totals(&pred),
+                summary_totals_binds,
+            ),
+            (
                 "summary_most_recent",
-                Self::sql_summary_most_recent(&pred),
-                pred_params.clone(),
+                Self::sql_summary_most_recent(&pred, &pred2),
+                most_recent_binds,
             ),
             (
                 "summary_median_turn",
@@ -377,6 +430,11 @@ impl IndexStore {
             (
                 "summary_files_count",
                 Self::sql_summary_files_count(unfiltered, &pred),
+                pred_params.clone(),
+            ),
+            (
+                "timeline",
+                Self::sql_timeline_buckets(daily_bucket, &pred),
                 pred_params.clone(),
             ),
             (
@@ -406,4 +464,18 @@ impl IndexStore {
         }
         Ok(out)
     }
+}
+
+/// Compare two `\x1f`-delimited `models_summary` strings as multisets so
+/// O(1) incremental `trg_tu_ai` appends match `GROUP_CONCAT` regardless of
+/// raw-SQL insert ordering while still catching any corrupted model or cost.
+fn models_summary_multiset_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut lhs: Vec<&str> = a.split('\x1f').filter(|s| !s.is_empty()).collect();
+    let mut rhs: Vec<&str> = b.split('\x1f').filter(|s| !s.is_empty()).collect();
+    lhs.sort_unstable();
+    rhs.sort_unstable();
+    lhs == rhs
 }

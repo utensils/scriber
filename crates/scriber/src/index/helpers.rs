@@ -68,6 +68,45 @@ pub(super) fn session_rollup_update_sql(target_expr: &str, extra_where: &str) ->
     )
 }
 
+/// Single source of truth for Schema v14 covering indexes shared by fresh
+/// database creation (`schema.rs`) and v13→v14 migration (`migrate.rs`).
+pub(super) const V14_COVERING_INDEXES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
+    ON sessions(superseded_by, is_usage_primary, provider, host);
+CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
+    ON sessions(superseded_by, first_timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
+    ON sessions(superseded_by, session_id);
+CREATE INDEX IF NOT EXISTS idx_token_usage_covering
+    ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported, service_tier, inference_geo, speed, iterations);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
+    ON tool_calls(session_id, tool_name, count);
+CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
+    ON stop_reasons(session_rowid, stop_reason, count);
+CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
+    ON file_modifications(session_rowid, file_path);
+CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
+    ON pr_links(session_rowid, pr_number, pr_url, pr_repository, timestamp);
+CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
+    ON thinking_usage(session_rowid, thinking_blocks);
+CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
+    ON turn_durations(session_rowid, duration_ms);
+"#;
+
+/// Canonical `fast_usage` JSON parser shared by in-place repricing (`reprice.rs`)
+/// and cross-database merging (`merge_copy.rs`).
+pub(super) fn parse_fast_usage_json(fast_json: Option<&str>) -> Result<crate::types::TokenUsage> {
+    match fast_json {
+        Some(s)
+            if !s.is_empty()
+                && s != "{\"input_tokens\":0,\"output_tokens\":0,\"cache_creation_tokens\":0,\"cache_read_tokens\":0}" =>
+        {
+            Ok(serde_json::from_str::<crate::types::TokenUsage>(s)?)
+        }
+        _ => Ok(crate::types::TokenUsage::default()),
+    }
+}
+
 // Count legacy usage rows only, excluding the empty side of LEFT JOINs.
 pub(super) const COVERAGE_SQL: &str = "SUM(t.cache_write_reported), SUM(t.cache_write_unreported),
                             COUNT(t.session_id) - COUNT(t.cache_write_reported)";

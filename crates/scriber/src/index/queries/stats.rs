@@ -22,7 +22,7 @@ impl IndexStore {
                  FROM tool_calls
                  WHERE session_id NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)
                  GROUP BY tool_name
-                 ORDER BY total DESC{lim}"
+                 ORDER BY total DESC, tool_name ASC{lim}"
             )
         } else {
             format!(
@@ -31,7 +31,7 @@ impl IndexStore {
                    JOIN sessions s ON s.id = tc.session_id
                    WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                    GROUP BY tc.tool_name
-                   ORDER BY total DESC{lim}"#
+                   ORDER BY total DESC, tc.tool_name ASC{lim}"#
             )
         }
     }
@@ -106,7 +106,7 @@ impl IndexStore {
              FROM stop_reasons
              WHERE session_rowid NOT IN (SELECT id FROM sessions WHERE superseded_by IS NOT NULL)
              GROUP BY stop_reason
-             ORDER BY total DESC"
+             ORDER BY total DESC, stop_reason ASC"
                 .to_string()
         } else {
             format!(
@@ -115,7 +115,7 @@ impl IndexStore {
                    JOIN sessions s ON s.id = sr.session_rowid
                    WHERE 1 = 1 {pred}
                    GROUP BY sr.stop_reason
-                   ORDER BY total DESC"#
+                   ORDER BY total DESC, sr.stop_reason ASC"#
             )
         };
         let mut stmt = self.conn.prepare(&sql)?;
@@ -280,6 +280,7 @@ impl IndexStore {
                         .partial_cmp(&a.avg_duration_ms)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
+                .then_with(|| a.project.cmp(&b.project))
         });
         result.truncate(limit);
         Ok(result)
@@ -498,14 +499,8 @@ impl IndexStore {
         Ok(count.max(0) as usize)
     }
 
-    pub fn query_model_usage(
-        &self,
-        project_filter: Option<&str>,
-        filter: &ResolvedFilter,
-    ) -> Result<Vec<ModelUsageRow>> {
-        let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
+    pub(super) fn sql_model_usage(pred: &str) -> String {
+        format!(
             r#"SELECT t.model,
                       s.project_name || char(31) || s.logical_session_key,
                       COALESCE(t.input_tokens, 0),
@@ -523,7 +518,17 @@ impl IndexStore {
                WHERE s.superseded_by IS NULL
                  AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}"#
-        );
+        )
+    }
+
+    pub fn query_model_usage(
+        &self,
+        project_filter: Option<&str>,
+        filter: &ResolvedFilter,
+    ) -> Result<Vec<ModelUsageRow>> {
+        let fp = opt_like(project_filter);
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = Self::sql_model_usage(&pred);
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
         let mut stmt = self.conn.prepare(&sql)?;

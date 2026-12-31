@@ -199,7 +199,7 @@ impl IndexStore {
     /// Forward-only migration ladder keyed on the stored `schema_version`. Each
     /// step is additive and idempotent so retained data is never lost. Returns
     /// `true` when the heavy v8 → v9 FTS compression migration ran (signaling
-    /// `create_schema` to reclaim freed pages once via `VACUUM`).
+    /// `ensure_wal_and_schema` to reclaim freed pages once via `VACUUM`).
     pub(super) fn migrate_schema(&self, from: Option<i64>) -> Result<bool> {
         let from_ver = from.unwrap_or(0);
         // v4 → v5: provider awareness + additive retention metadata.
@@ -295,11 +295,13 @@ impl IndexStore {
                  CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);",
             )?;
         }
-        // v13 → v14: materialize `sessions.is_usage_primary` + per-session token/cost
-        // rollups (kept ACID-consistent by `trg_tu_ai/au/ad`) + covering indexes
-        // so hot cost/project/dashboard/timeline/tool/file/PR queries avoid table
-        // joins and `ROW_NUMBER()` window CTEs on every read.
-        if from_ver < 14 {
+        // v13 → v14: materialize `sessions.is_usage_primary`, `logical_session_key`,
+        // and per-session token/cost rollups (kept ACID-consistent by triggers) +
+        // covering indexes, dropping superseded single-column prefix indexes.
+        // Also upgrades pre-release v14 DBs that lack `logical_session_key`.
+        let needs_v14_upgrade =
+            from_ver < 14 || !self.column_exists("sessions", "logical_session_key")?;
+        if needs_v14_upgrade {
             self.add_column_if_missing(
                 "sessions",
                 "is_usage_primary",
@@ -330,15 +332,31 @@ impl IndexStore {
             self.add_column_if_missing("sessions", "cw_unreported", "INTEGER NOT NULL DEFAULT 0")?;
             self.add_column_if_missing("sessions", "cw_unknown", "INTEGER NOT NULL DEFAULT 0")?;
             self.add_column_if_missing("sessions", "models_summary", "TEXT")?;
+            self.add_column_if_missing(
+                "sessions",
+                "logical_session_key",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
             self.conn.execute_batch(
-                "CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
+                "DROP INDEX IF EXISTS idx_token_usage_session;
+                 DROP INDEX IF EXISTS idx_token_usage_session_model;
+                 DROP INDEX IF EXISTS idx_tool_calls_session;
+                 DROP INDEX IF EXISTS idx_tool_calls_session_name;
+                 DROP INDEX IF EXISTS idx_stop_reasons_session;
+                 DROP INDEX IF EXISTS idx_file_mods_session;
+                 DROP INDEX IF EXISTS idx_pr_links_session;
+                 DROP INDEX IF EXISTS idx_thinking_session;
+                 DROP INDEX IF EXISTS idx_turn_durations_session;
+                 DROP INDEX IF EXISTS idx_token_usage_covering;
+                 DROP INDEX IF EXISTS idx_pr_links_session_covering;
+                 CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
                      ON sessions(superseded_by, is_usage_primary, provider, host);
                  CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
                      ON sessions(superseded_by, first_timestamp DESC);
                  CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
                      ON sessions(superseded_by, session_id);
                  CREATE INDEX IF NOT EXISTS idx_token_usage_covering
-                     ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported);
+                     ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported, service_tier, inference_geo, speed, iterations);
                  CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
                      ON tool_calls(session_id, tool_name, count);
                  CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
@@ -346,34 +364,30 @@ impl IndexStore {
                  CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
                      ON file_modifications(session_rowid, file_path);
                  CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
-                     ON pr_links(session_rowid, pr_url, timestamp);
+                     ON pr_links(session_rowid, pr_number, pr_url, pr_repository, timestamp);
                  CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
                      ON thinking_usage(session_rowid, thinking_blocks);
                  CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
                      ON turn_durations(session_rowid, duration_ms);
-                 WITH agg AS (
-                     SELECT session_id,
-                            COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
-                            COALESCE(SUM(input_tokens), 0) AS inp,
-                            COALESCE(SUM(output_tokens), 0) AS outp,
-                            COALESCE(SUM(cache_creation_tokens), 0) AS cc,
-                            COALESCE(SUM(cache_read_tokens), 0) AS cr,
-                            COALESCE(SUM(cache_write_reported), 0) AS rep,
-                            COALESCE(SUM(cache_write_unreported), 0) AS unrep,
-                            COUNT(*) - COUNT(cache_write_reported) AS unk,
-                            GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31)) AS models
-                     FROM token_usage
-                     GROUP BY session_id
-                 )
                  UPDATE sessions
-                 SET (total_cost_usd, total_input_tokens, total_output_tokens,
+                 SET logical_session_key = provider || char(31)
+                     || COALESCE(CASE WHEN provider <> 'codex' THEN parent_session_id END,
+                                 session_id, file_path),
+                     (total_cost_usd, total_input_tokens, total_output_tokens,
                       total_cache_creation_tokens, total_cache_read_tokens,
                       cw_reported, cw_unreported, cw_unknown, models_summary) = (
-                     SELECT agg.cost_usd, agg.inp, agg.outp, agg.cc, agg.cr,
-                            agg.rep, agg.unrep, agg.unk, agg.models
-                     FROM agg WHERE agg.session_id = sessions.id
-                 )
-                 WHERE EXISTS (SELECT 1 FROM agg WHERE agg.session_id = sessions.id);",
+                     SELECT COALESCE(SUM(cost_usd), 0.0),
+                            COALESCE(SUM(input_tokens), 0),
+                            COALESCE(SUM(output_tokens), 0),
+                            COALESCE(SUM(cache_creation_tokens), 0),
+                            COALESCE(SUM(cache_read_tokens), 0),
+                            COALESCE(SUM(cache_write_reported), 0),
+                            COALESCE(SUM(cache_write_unreported), 0),
+                            COUNT(*) - COUNT(cache_write_reported),
+                            GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
+                     FROM token_usage
+                     WHERE session_id = sessions.id
+                 );",
             )?;
             refresh_usage_primary(&self.conn)?;
             let _ = self.conn.execute_batch("ANALYZE;");
@@ -588,6 +602,7 @@ impl IndexStore {
                 ])?;
             }
         }
+        refresh_usage_primary(&tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('project_normalization_revision', ?)",
             params![PROJECT_NORMALIZATION_REVISION.to_string()],

@@ -13,17 +13,10 @@ use crate::filter::ResolvedFilter;
 use crate::time_utils::local_day_start_ms;
 
 impl IndexStore {
-    pub fn query_cost_by_project(
-        &self,
-        project_filter: Option<&str>,
-        filter: &ResolvedFilter,
-        limit: usize,
-    ) -> Result<Vec<ProjectCostRow>> {
-        let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
+    pub(crate) fn sql_cost_by_project(pred: &str) -> String {
+        format!(
             r#"SELECT s.project_name,
-                      COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)),
+                      COUNT(DISTINCT s.logical_session_key),
                       COALESCE(SUM(s.total_input_tokens), 0),
                       COALESCE(SUM(s.total_output_tokens), 0),
                       COALESCE(SUM(s.total_cache_creation_tokens), 0),
@@ -40,7 +33,18 @@ impl IndexStore {
                GROUP BY s.project_name
                ORDER BY COALESCE(SUM(s.total_cost_usd), 0.0) DESC
                LIMIT ?"#
-        );
+        )
+    }
+
+    pub fn query_cost_by_project(
+        &self,
+        project_filter: Option<&str>,
+        filter: &ResolvedFilter,
+        limit: usize,
+    ) -> Result<Vec<ProjectCostRow>> {
+        let fp = opt_like(project_filter);
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = Self::sql_cost_by_project(&pred);
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
         binds.push(SqlValue::Integer(limit as i64));
@@ -98,7 +102,7 @@ impl IndexStore {
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"SELECT s.provider,
-                      COUNT(DISTINCT COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)) AS session_count,
+                      COUNT(DISTINCT s.logical_session_key) AS session_count,
                       COALESCE(SUM(s.total_input_tokens), 0),
                       COALESCE(SUM(s.total_output_tokens), 0),
                       COALESCE(SUM(s.total_cache_creation_tokens), 0),
@@ -171,7 +175,7 @@ impl IndexStore {
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"SELECT s.host,
-                      COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)) AS session_count,
+                      COUNT(DISTINCT s.logical_session_key) AS session_count,
                       GROUP_CONCAT(s.provider || char(30) || s.total_cost_usd, char(31)),
                       COALESCE(SUM(s.total_input_tokens), 0),
                       COALESCE(SUM(s.total_output_tokens), 0),
@@ -265,7 +269,7 @@ impl IndexStore {
                  AND s.superseded_by IS NULL
                  AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
-               GROUP BY s.host, s.project_name, s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)
+               GROUP BY s.host, s.project_name, s.logical_session_key
                ORDER BY SUM(s.total_cost_usd) DESC
                LIMIT ?"#
         );
@@ -294,24 +298,16 @@ impl IndexStore {
             .map_err(Into::into)
     }
 
-    /// Unlimited grand totals for the `cost` views. Uses the same `LEFT JOIN`
-    /// population as [`Self::query_cost_by_project`] (no `GROUP BY`/`LIMIT`) so
-    /// the by-project `TOTAL`/caption counts line up with the displayed rows,
-    /// even for zero-usage projects. `usage_session_count` re-counts only
-    /// token-bearing sessions to match [`Self::query_cost_per_session`]. The
-    /// summed cost is population-independent (zero rows contribute nothing), so
-    /// it still equals what `models` reports.
-    pub fn query_cost_summary(
-        &self,
-        project_filter: Option<&str>,
-        filter: &ResolvedFilter,
-    ) -> Result<CostSummary> {
-        let fp = opt_like(project_filter);
-        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let session_key = "s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)";
-        let sql = format!(
-            r#"SELECT COUNT(DISTINCT {session_key}),
-                      COUNT(DISTINCT CASE WHEN (s.total_input_tokens + s.total_output_tokens + s.total_cache_creation_tokens + s.total_cache_read_tokens) > 0 THEN {session_key} END),
+    /// Unlimited grand totals for the `cost` views. Reads the same primary
+    /// `sessions` population as [`Self::query_cost_by_project`] (no
+    /// `GROUP BY`/`LIMIT`) so the by-project `TOTAL`/caption counts line up
+    /// with the displayed rows, even for zero-usage projects.
+    /// `usage_session_count` re-counts only token-bearing sessions to match
+    /// [`Self::query_cost_per_session`].
+    pub(crate) fn sql_cost_summary(pred: &str) -> String {
+        format!(
+            r#"SELECT COUNT(DISTINCT s.logical_session_key),
+                      COUNT(DISTINCT CASE WHEN (s.total_input_tokens + s.total_output_tokens + s.total_cache_creation_tokens + s.total_cache_read_tokens) > 0 THEN s.logical_session_key END),
                       COUNT(DISTINCT s.project_name),
                       COALESCE(SUM(s.total_input_tokens), 0),
                       COALESCE(SUM(s.total_output_tokens), 0),
@@ -325,7 +321,17 @@ impl IndexStore {
                WHERE s.superseded_by IS NULL
                  AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}"#
-        );
+        )
+    }
+
+    pub fn query_cost_summary(
+        &self,
+        project_filter: Option<&str>,
+        filter: &ResolvedFilter,
+    ) -> Result<CostSummary> {
+        let fp = opt_like(project_filter);
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = Self::sql_cost_summary(&pred);
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
         let mut stmt = self.conn.prepare(&sql)?;
@@ -345,24 +351,23 @@ impl IndexStore {
         Ok(summary)
     }
 
+    pub(crate) const SQL_DASHBOARD_KPIS: &'static str = r#"SELECT
+            COUNT(DISTINCT s.logical_session_key),
+            COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?1 THEN s.logical_session_key END),
+            COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.logical_session_key END),
+            COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
+            COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 AND COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.total_cost_usd ELSE 0.0 END), 0.0)
+        FROM sessions s
+        WHERE s.superseded_by IS NULL"#;
+
     /// Single-pass KPI query for bare `scriber` dashboard (zero `token_usage`
     /// join — reads directly from trigger-maintained `sessions` rollup columns).
     pub fn query_dashboard_kpis(&self, week_since_ms: i64) -> Result<DashboardKpis> {
         let today = Local::now().date_naive();
         let today_start_ms = local_day_start_ms(today);
-        let session_key = "s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)";
         self.conn
             .query_row(
-                &format!(
-                    r#"SELECT
-                           COUNT(DISTINCT {session_key}),
-                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?1 THEN {session_key} END),
-                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN {session_key} END),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
-                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 AND COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.total_cost_usd ELSE 0.0 END), 0.0)
-                       FROM sessions s
-                       WHERE s.superseded_by IS NULL"#
-                ),
+                Self::SQL_DASHBOARD_KPIS,
                 params![today_start_ms, week_since_ms],
                 |r| {
                     Ok(DashboardKpis {
@@ -387,7 +392,7 @@ impl IndexStore {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
-            r#"SELECT COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)),
+            r#"SELECT COUNT(DISTINCT s.logical_session_key),
                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0)
                FROM sessions s
                WHERE s.superseded_by IS NULL

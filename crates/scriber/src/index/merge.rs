@@ -5,7 +5,9 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 
 use super::IndexStore;
-use super::helpers::{delete_session_derived, now_unix_secs, reconcile_codex_copies};
+use super::helpers::{
+    compute_logical_session_key, delete_session_derived, now_unix_secs, reconcile_codex_copies,
+};
 use super::merge_copy::{
     MergeTableFlags, copy_legacy_fts_messages, copy_session_derived, reprice_merged_sessions,
 };
@@ -525,14 +527,21 @@ impl IndexStore {
                         (norm.project_root, norm.worktree_name, norm.repo_remote)
                     };
 
+                let logical_key = compute_logical_session_key(
+                    &s.provider,
+                    s.parent_session_id.as_deref(),
+                    s.session_id.as_deref(),
+                    &fpath,
+                );
                 tx.execute(
                     "INSERT INTO sessions (
                         project_name, file_path, file_size, file_mtime,
                         session_id, parent_session_id, first_timestamp, last_timestamp,
                         duration_ms, message_count, model, indexed_at,
                         provider, present_on_disk, archived_at, last_seen,
-                        extras, superseded_by, source_key, raw_cwd, worktree_name, repo_remote, host
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
+                        extras, superseded_by, source_key, raw_cwd, worktree_name, repo_remote, host,
+                        logical_session_key
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
                     params![
                         project_name,
                         fpath,
@@ -556,6 +565,7 @@ impl IndexStore {
                         worktree_name,
                         repo_remote,
                         inserted_host,
+                        logical_key,
                     ],
                 )?;
                 let new_id = tx.last_insert_rowid();

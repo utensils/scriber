@@ -115,6 +115,10 @@ pub(super) fn finish_sync(
             if data.vacuumed {
                 payload["vacuumed"] = serde_json::json!(true);
             }
+            if opts.deep {
+                let drifted = idx.check_rollup_drift()?;
+                payload["rollup_drift_sessions"] = serde_json::json!(drifted);
+            }
             println!("{}", serde_json::to_string_pretty(&payload)?);
             return Ok(());
         }
@@ -326,6 +330,17 @@ pub(super) fn finish_sync(
                     ui::print_advisory_note(&format!(
                         "{hidden_total} inactive {} hidden ({detail}) · --deep for all {total_known}.",
                         ui::plural(hidden_total as u64, "provider", "providers"),
+                    ));
+                }
+            }
+            if opts.deep {
+                let drifted = idx.check_rollup_drift()?;
+                if drifted == 0 {
+                    ui::print_advisory_note("Rollup integrity: OK (0 drifted sessions).");
+                } else {
+                    ui::print_advisory_note(&format!(
+                        "Rollup integrity: {drifted} drifted {} detected — run `scriber sync --rebuild` to repair.",
+                        ui::plural(drifted as u64, "session", "sessions"),
                     ));
                 }
             }

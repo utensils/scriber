@@ -17,7 +17,41 @@ impl IndexStore {
         deep: bool,
         filter: &ResolvedFilter,
     ) -> Result<Vec<ProviderStatusRow>> {
-        let mut rows = Vec::new();
+        // Single `GROUP BY s.provider` query instead of N per-provider scans.
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let local_scope = if filter.hosts.is_empty() {
+            " AND s.host = ''"
+        } else {
+            ""
+        };
+        let mut counts_by_provider: HashMap<String, (i64, i64, i64, i64)> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(&format!(
+                r#"SELECT s.provider,
+                          COUNT(*),
+                          SUM(CASE WHEN s.present_on_disk = 1 AND s.archived_at IS NULL THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN s.present_on_disk = 0 THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END)
+                   FROM sessions s
+                   WHERE 1 = 1{local_scope}{pred}
+                   GROUP BY s.provider"#
+            ))?;
+            let rows = stmt.query_map(params_from_iter(pred_params), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                ))
+            })?;
+            for row in rows {
+                let (prov, indexed, live, retained, archived) = row?;
+                counts_by_provider.insert(prov, (indexed, live, retained, archived));
+            }
+        }
+
+        let mut rows = Vec::with_capacity(providers.len());
         for provider in providers {
             let id = provider.id();
             let discovered = provider.enumerate()?;
@@ -32,33 +66,8 @@ impl IndexStore {
             } else {
                 None
             };
-            let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-            let local_scope = if filter.hosts.is_empty() {
-                " AND s.host = ''"
-            } else {
-                ""
-            };
-            let mut params = vec![SqlValue::Text(id.to_string())];
-            params.extend(pred_params);
-            let (indexed, live, retained, archived): (i64, i64, i64, i64) =
-                self.conn.query_row(
-                    &format!(
-                        r#"SELECT COUNT(*),
-                                  SUM(CASE WHEN s.present_on_disk = 1 AND s.archived_at IS NULL THEN 1 ELSE 0 END),
-                                  SUM(CASE WHEN s.present_on_disk = 0 THEN 1 ELSE 0 END),
-                                  SUM(CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END)
-                           FROM sessions s WHERE s.provider = ?{local_scope}{pred}"#
-                    ),
-                    params_from_iter(params),
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                            row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                            row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                        ))
-                    },
-                )?;
+            let (indexed, live, retained, archived) =
+                counts_by_provider.get(id).copied().unwrap_or((0, 0, 0, 0));
             rows.push(ProviderStatusRow {
                 provider: id.to_string(),
                 root_dir: provider.root_dir().to_string_lossy().into_owned(),
@@ -75,6 +84,20 @@ impl IndexStore {
             });
         }
         Ok(rows)
+    }
+
+    /// Count active sessions whose materialized rollup columns disagree with
+    /// live `token_usage` sums (used by `sync --status --deep` and guardrail tests).
+    pub fn check_rollup_drift(&self) -> Result<usize> {
+        let drifted: i64 = self.conn.query_row(
+            r#"SELECT COUNT(*) FROM sessions s
+               WHERE ABS(s.total_cost_usd - COALESCE((SELECT SUM(t.cost_usd) FROM token_usage t WHERE t.session_id = s.id), 0.0)) > 1e-6
+                  OR s.total_input_tokens != COALESCE((SELECT SUM(t.input_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)
+                  OR s.total_output_tokens != COALESCE((SELECT SUM(t.output_tokens) FROM token_usage t WHERE t.session_id = s.id), 0)"#,
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(drifted.max(0) as usize)
     }
 
     /// Per-host session & sync health summary (`scriber sync --status`).

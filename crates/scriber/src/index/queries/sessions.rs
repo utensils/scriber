@@ -126,7 +126,7 @@ impl IndexStore {
 
     /// Return the shortest unique prefix (`>= 8` chars) of `session_id` among
     /// all active sessions, using two O(log N) B-tree neighbor seeks on
-    /// `idx_sessions_session_id`. Guarantees that time-ordered UUIDv7 IDs
+    /// `idx_sessions_active_sid`. Guarantees that time-ordered UUIDv7 IDs
     /// (e.g. Codex) are always long enough to copy straight into `scriber show`.
     pub fn unique_short_session_id(&self, session_id: Option<&str>) -> String {
         let Some(sid) = session_id.filter(|s| !s.is_empty()) else {

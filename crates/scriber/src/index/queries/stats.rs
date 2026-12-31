@@ -20,20 +20,35 @@ impl IndexStore {
         filter: &ResolvedFilter,
         limit: usize,
     ) -> Result<Vec<ToolRow>> {
-        let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
-            r#"SELECT tc.tool_name, SUM(tc.count) AS total
-               FROM tool_calls tc
-               JOIN sessions s ON s.id = tc.session_id
-               WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
-               GROUP BY tc.tool_name
-               ORDER BY total DESC
-               LIMIT ?"#
-        );
-        let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
-        binds.extend(pred_params);
-        binds.push(SqlValue::Integer(limit as i64));
+        let (sql, binds) = if project_filter.is_none() && pred.is_empty() {
+            (
+                "SELECT tool_name, SUM(count) AS total
+                 FROM tool_calls
+                 GROUP BY tool_name
+                 ORDER BY total DESC
+                 LIMIT ?"
+                    .to_string(),
+                vec![SqlValue::Integer(limit as i64)],
+            )
+        } else {
+            let fp = opt_like(project_filter);
+            let mut b: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
+            b.extend(pred_params);
+            b.push(SqlValue::Integer(limit as i64));
+            (
+                format!(
+                    r#"SELECT tc.tool_name, SUM(tc.count) AS total
+                       FROM tool_calls tc
+                       JOIN sessions s ON s.id = tc.session_id
+                       WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
+                       GROUP BY tc.tool_name
+                       ORDER BY total DESC
+                       LIMIT ?"#
+                ),
+                b,
+            )
+        };
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
             Ok(ToolRow {
@@ -52,18 +67,32 @@ impl IndexStore {
         project_filter: Option<&str>,
         filter: &ResolvedFilter,
     ) -> Result<Vec<ToolRow>> {
-        let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
-            r#"SELECT tc.tool_name, SUM(tc.count) AS total
-               FROM tool_calls tc
-               JOIN sessions s ON s.id = tc.session_id
-               WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
-               GROUP BY tc.tool_name
-               ORDER BY total DESC"#
-        );
-        let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
-        binds.extend(pred_params);
+        let (sql, binds) = if project_filter.is_none() && pred.is_empty() {
+            (
+                "SELECT tool_name, SUM(count) AS total
+                 FROM tool_calls
+                 GROUP BY tool_name
+                 ORDER BY total DESC"
+                    .to_string(),
+                Vec::new(),
+            )
+        } else {
+            let fp = opt_like(project_filter);
+            let mut b: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
+            b.extend(pred_params);
+            (
+                format!(
+                    r#"SELECT tc.tool_name, SUM(tc.count) AS total
+                       FROM tool_calls tc
+                       JOIN sessions s ON s.id = tc.session_id
+                       WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
+                       GROUP BY tc.tool_name
+                       ORDER BY total DESC"#
+                ),
+                b,
+            )
+        };
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
             Ok(ToolRow {
@@ -82,14 +111,22 @@ impl IndexStore {
         filter: &ResolvedFilter,
     ) -> Result<Vec<(String, i64)>> {
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
-            r#"SELECT sr.stop_reason, SUM(sr.count) AS total
-               FROM stop_reasons sr
-               JOIN sessions s ON s.id = sr.session_rowid
-               WHERE 1 = 1 {pred}
-               GROUP BY sr.stop_reason
-               ORDER BY total DESC"#
-        );
+        let sql = if pred.is_empty() {
+            "SELECT stop_reason, SUM(count) AS total
+             FROM stop_reasons
+             GROUP BY stop_reason
+             ORDER BY total DESC"
+                .to_string()
+        } else {
+            format!(
+                r#"SELECT sr.stop_reason, SUM(sr.count) AS total
+                   FROM stop_reasons sr
+                   JOIN sessions s ON s.id = sr.session_rowid
+                   WHERE 1 = 1 {pred}
+                   GROUP BY sr.stop_reason
+                   ORDER BY total DESC"#
+            )
+        };
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(pred_params), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -107,7 +144,7 @@ impl IndexStore {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
-            r#"SELECT s.provider || char(31) || s.project_name || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS group_key,
+            r#"SELECT s.project_name || char(31) || s.logical_session_key AS group_key,
                       s.project_name,
                       COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS display_session_id,
                       MIN(s.first_timestamp),
@@ -307,19 +344,25 @@ impl IndexStore {
         project_filter: Option<&str>,
         filter: &ResolvedFilter,
     ) -> Result<usize> {
-        let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
-            r#"SELECT COUNT(DISTINCT p.pr_url)
-               FROM pr_links p
-               JOIN sessions s ON s.id = p.session_rowid
-               WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}"#
-        );
-        let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
-        binds.extend(pred_params);
-        let count: i64 = self
-            .conn
-            .query_row(&sql, params_from_iter(binds), |r| r.get(0))?;
+        let count: i64 = if project_filter.is_none() && pred.is_empty() {
+            self.conn
+                .query_row("SELECT COUNT(DISTINCT pr_url) FROM pr_links", [], |r| {
+                    r.get(0)
+                })?
+        } else {
+            let fp = opt_like(project_filter);
+            let sql = format!(
+                r#"SELECT COUNT(DISTINCT p.pr_url)
+                   FROM pr_links p
+                   JOIN sessions s ON s.id = p.session_rowid
+                   WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}"#
+            );
+            let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
+            binds.extend(pred_params);
+            self.conn
+                .query_row(&sql, params_from_iter(binds), |r| r.get(0))?
+        };
         Ok(count.max(0) as usize)
     }
 
@@ -330,53 +373,100 @@ impl IndexStore {
         filter: &ResolvedFilter,
         limit: usize,
     ) -> Result<Vec<FileModRow>> {
-        let fp = opt_like(project_filter);
         let path_pat = opt_like(path_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
-            r#"WITH filtered AS (
-                   SELECT fm.file_path, fm.session_rowid, s.project_name, s.last_timestamp
-                   FROM file_modifications fm
-                   JOIN sessions s ON s.id = fm.session_rowid
-                   WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?)
-                     AND (? IS NULL OR fm.file_path LIKE ?){pred}
-               ),
-               ranked_projects AS (
-                   SELECT file_path, project_name, COUNT(*) AS project_events,
-                          ROW_NUMBER() OVER (
-                              PARTITION BY file_path
-                              ORDER BY COUNT(*) DESC, project_name ASC
-                          ) AS rn
-                   FROM filtered
-                   GROUP BY file_path, project_name
-               )
-               SELECT f.file_path,
-                      COUNT(*) AS cnt,
-                      COUNT(DISTINCT f.session_rowid) AS distinct_sessions,
-                      MAX(f.last_timestamp) AS last_touched,
-                      rp.project_name
-               FROM filtered f
-               LEFT JOIN ranked_projects rp
-                 ON rp.file_path = f.file_path AND rp.rn = 1
-               GROUP BY f.file_path
-               ORDER BY cnt DESC, f.file_path ASC
-               LIMIT ?"#
+
+        // Pass 1: find the top `limit` file paths in a single pass (zero
+        // `JOIN sessions` when unfiltered, avoiding the double CTE evaluation).
+        let (top_sql, top_binds) = if project_filter.is_none() && pred.is_empty() {
+            (
+                "SELECT fm.file_path, COUNT(*) AS cnt, COUNT(DISTINCT fm.session_rowid) AS ds
+                 FROM file_modifications fm
+                 WHERE (? IS NULL OR fm.file_path LIKE ?)
+                 GROUP BY fm.file_path
+                 ORDER BY cnt DESC, fm.file_path ASC
+                 LIMIT ?"
+                    .to_string(),
+                vec![
+                    path_pat.clone(),
+                    path_pat.clone(),
+                    SqlValue::Integer(limit as i64),
+                ],
+            )
+        } else {
+            let fp = opt_like(project_filter);
+            let mut b: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp, path_pat.clone(), path_pat];
+            b.extend(pred_params.clone());
+            b.push(SqlValue::Integer(limit as i64));
+            (
+                format!(
+                    r#"SELECT fm.file_path, COUNT(*) AS cnt, COUNT(DISTINCT fm.session_rowid) AS ds
+                       FROM file_modifications fm
+                       JOIN sessions s ON s.id = fm.session_rowid
+                       WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?)
+                         AND (? IS NULL OR fm.file_path LIKE ?){pred}
+                       GROUP BY fm.file_path
+                       ORDER BY cnt DESC, fm.file_path ASC
+                       LIMIT ?"#
+                ),
+                b,
+            )
+        };
+        let mut top_stmt = self.conn.prepare(&top_sql)?;
+        let top_files: Vec<(String, i64, i64)> = top_stmt
+            .query_map(params_from_iter(top_binds), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if top_files.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pass 2: enrich only the winning `<= limit` files with `last_touched`
+        // and dominant `top_project` via `idx_file_mods_path`.
+        let fp = opt_like(project_filter);
+        let detail_sql = format!(
+            r#"SELECT s.project_name, COUNT(*) AS proj_cnt, MAX(s.last_timestamp) AS last_ts
+               FROM file_modifications fm
+               JOIN sessions s ON s.id = fm.session_rowid
+               WHERE fm.file_path = ?
+                 AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
+               GROUP BY s.project_name
+               ORDER BY proj_cnt DESC, s.project_name ASC"#
         );
-        let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp, path_pat.clone(), path_pat];
-        binds.extend(pred_params);
-        binds.push(SqlValue::Integer(limit as i64));
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(binds), |row| {
-            Ok(FileModRow {
-                file_path: row.get(0)?,
-                modification_count: row.get(1)?,
-                distinct_session_count: row.get(2)?,
-                last_touched_timestamp_ms: row.get(3)?,
-                top_project: row.get(4)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let mut detail_stmt = self.conn.prepare(&detail_sql)?;
+        let mut out = Vec::with_capacity(top_files.len());
+        for (file_path, modification_count, distinct_session_count) in top_files {
+            let mut b: Vec<SqlValue> = vec![
+                SqlValue::Text(file_path.clone()),
+                fp.clone(),
+                fp.clone(),
+                fp.clone(),
+            ];
+            b.extend(pred_params.clone());
+            let mut top_project: Option<String> = None;
+            let mut last_touched: Option<i64> = None;
+            let mut rows = detail_stmt.query(params_from_iter(b))?;
+            while let Some(r) = rows.next()? {
+                let proj: String = r.get(0)?;
+                let ts: Option<i64> = r.get(2)?;
+                if top_project.is_none() {
+                    top_project = Some(proj);
+                }
+                if let Some(t) = ts {
+                    last_touched = Some(last_touched.map_or(t, |prev| prev.max(t)));
+                }
+            }
+            out.push(FileModRow {
+                file_path,
+                modification_count,
+                distinct_session_count,
+                last_touched_timestamp_ms: last_touched,
+                top_project,
+            });
+        }
+        Ok(out)
     }
 
     pub fn query_file_mods_count(
@@ -385,21 +475,30 @@ impl IndexStore {
         path_filter: Option<&str>,
         filter: &ResolvedFilter,
     ) -> Result<usize> {
-        let fp = opt_like(project_filter);
         let path_pat = opt_like(path_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        let sql = format!(
-            r#"SELECT COUNT(DISTINCT fm.file_path)
-               FROM file_modifications fm
-               JOIN sessions s ON s.id = fm.session_rowid
-               WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?)
-                 AND (? IS NULL OR fm.file_path LIKE ?){pred}"#
-        );
-        let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp, path_pat.clone(), path_pat];
-        binds.extend(pred_params);
-        let count: i64 = self
-            .conn
-            .query_row(&sql, params_from_iter(binds), |r| r.get(0))?;
+        let count: i64 = if project_filter.is_none() && pred.is_empty() {
+            self.conn.query_row(
+                "SELECT COUNT(DISTINCT file_path) FROM file_modifications
+                 WHERE (? IS NULL OR file_path LIKE ?)",
+                params_from_iter(vec![path_pat.clone(), path_pat]),
+                |r| r.get(0),
+            )?
+        } else {
+            let fp = opt_like(project_filter);
+            let sql = format!(
+                r#"SELECT COUNT(DISTINCT fm.file_path)
+                   FROM file_modifications fm
+                   JOIN sessions s ON s.id = fm.session_rowid
+                   WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?)
+                     AND (? IS NULL OR fm.file_path LIKE ?){pred}"#
+            );
+            let mut binds: Vec<SqlValue> =
+                vec![fp.clone(), fp.clone(), fp, path_pat.clone(), path_pat];
+            binds.extend(pred_params);
+            self.conn
+                .query_row(&sql, params_from_iter(binds), |r| r.get(0))?
+        };
         Ok(count.max(0) as usize)
     }
 
@@ -412,7 +511,7 @@ impl IndexStore {
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"SELECT t.model,
-                      s.provider || char(31) || s.project_name || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path),
+                      s.project_name || char(31) || s.logical_session_key,
                       COALESCE(t.input_tokens, 0),
                       COALESCE(t.output_tokens, 0),
                       COALESCE(t.cache_creation_tokens, 0),

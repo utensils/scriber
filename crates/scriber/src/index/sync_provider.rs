@@ -8,7 +8,7 @@ use super::IndexStore;
 use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CODEX_TOKEN_USAGE_REVISION, CORRUPT_EPOCH_DURATION_THRESHOLD_MS,
     CURSOR_TURN_DURATION_REVISION, backfill_cache_writes, claude_project_from_stored_path,
-    compress_message, delete_session_derived, encode_msg_type,
+    compress_message, compute_logical_session_key, delete_session_derived, encode_msg_type,
     inherit_codex_exec_wrapper_models_tx, now_unix_secs, reconcile_codex_copies,
     session_model_label,
 };
@@ -487,6 +487,12 @@ impl IndexStore {
                 let first_ts = entry.first_timestamp.map(|d| d.timestamp_millis());
                 let last_ts = entry.last_timestamp.map(|d| d.timestamp_millis());
                 let session_model = session_model_label(entry.model.as_deref(), &entry.model_usage);
+                let logical_key = compute_logical_session_key(
+                    provider_id,
+                    parent_session_id,
+                    entry.session_id.as_deref(),
+                    path_str,
+                );
 
                 let row_id = if let Some(old_id) = reuse_id {
                     let mut stmt = tx.prepare_cached(
@@ -496,7 +502,7 @@ impl IndexStore {
                            duration_ms = ?, message_count = ?, model = ?, indexed_at = ?,
                            provider = ?, present_on_disk = 1, archived_at = ?, last_seen = ?, extras = ?,
                            source_key = ?, file_path = ?, raw_cwd = ?, worktree_name = ?, repo_remote = ?,
-                           cache_write_backfill_fp = NULL
+                           cache_write_backfill_fp = NULL, logical_session_key = ?
                        WHERE id = ?"#,
                 )?;
                     stmt.execute(params![
@@ -520,6 +526,7 @@ impl IndexStore {
                         resolved_proj.raw_cwd,
                         resolved_proj.worktree_name,
                         resolved_proj.repo_remote,
+                        logical_key,
                         old_id,
                     ])?;
                     old_id
@@ -529,8 +536,8 @@ impl IndexStore {
                        (project_name, file_path, file_size, file_mtime, session_id, parent_session_id,
                         first_timestamp, last_timestamp, duration_ms, message_count, model, indexed_at,
                         provider, present_on_disk, archived_at, last_seen, extras, source_key,
-                        raw_cwd, worktree_name, repo_remote, host)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+                        raw_cwd, worktree_name, repo_remote, host, logical_session_key)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
                 )?;
                     stmt.execute(params![
                         project_display,
@@ -554,6 +561,7 @@ impl IndexStore {
                         resolved_proj.worktree_name,
                         resolved_proj.repo_remote,
                         host,
+                        logical_key,
                     ])?;
                     tx.last_insert_rowid()
                 };
@@ -648,6 +656,22 @@ impl IndexStore {
             )?;
         }
         tx.commit()?;
+
+        // Populate SQLite query planner statistics once after a fresh DB's
+        // initial bulk sync so newly created databases match upgraded DB plans.
+        if indexed_count >= 50 {
+            let has_stats: bool = self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !has_stats {
+                let _ = self.conn.execute_batch("ANALYZE;");
+            }
+        }
 
         Ok(indexed_count)
     }

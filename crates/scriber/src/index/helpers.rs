@@ -199,32 +199,56 @@ pub(super) fn delete_session_derived(tx: &rusqlite::Transaction, session_id: i64
     Ok(())
 }
 
+/// Compute the canonical provider-scoped logical session key stored in
+/// `sessions.logical_session_key` so `COUNT(DISTINCT s.logical_session_key)`
+/// avoids repeating `provider || char(31) || COALESCE(...)` across queries.
+pub(super) fn compute_logical_session_key(
+    provider: &str,
+    parent_session_id: Option<&str>,
+    session_id: Option<&str>,
+    file_path: &str,
+) -> String {
+    let tail = if provider != "codex" {
+        parent_session_id.or(session_id).unwrap_or(file_path)
+    } else {
+        session_id.unwrap_or(file_path)
+    };
+    format!("{provider}\x1f{tail}")
+}
+
 /// Keep every physical snapshot and its derived history. Only the most complete
 /// copy of each rollout contributes to reports; aliases remain recoverable.
 /// Also refreshes the materialized `sessions.is_usage_primary` flag so hot read
 /// queries filter via `idx_sessions_active_primary` instead of running a full
 /// `ROW_NUMBER() OVER (...)` window sort on every query.
 pub(super) fn reconcile_codex_copies(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    tx.execute_batch("WITH copies AS (
-        SELECT s.id, FIRST_VALUE(s.id) OVER (
-            PARTITION BY s.session_id
-            ORDER BY COALESCE((SELECT SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens)
-                FROM token_usage WHERE session_id = s.id), 0) DESC,
-                s.present_on_disk DESC, s.last_timestamp DESC, s.id ASC
-        ) AS canonical_id
-        FROM sessions s WHERE s.provider = 'codex' AND s.session_id IS NOT NULL
-    )
-    UPDATE sessions SET superseded_by = (
-        SELECT CASE WHEN copies.id != copies.canonical_id THEN copies.canonical_id END
-        FROM copies WHERE copies.id = sessions.id
-    ) WHERE provider = 'codex';")?;
+    tx.execute_batch(
+        "WITH copies AS (
+             SELECT s.id,
+                    FIRST_VALUE(s.id) OVER (
+                        PARTITION BY s.session_id
+                        ORDER BY (s.total_input_tokens + s.total_output_tokens
+                                  + s.total_cache_creation_tokens + s.total_cache_read_tokens) DESC,
+                                 s.present_on_disk DESC, s.last_timestamp DESC, s.id ASC
+                    ) AS canonical_id
+             FROM sessions s
+             WHERE s.provider = 'codex' AND s.session_id IS NOT NULL
+         )
+         UPDATE sessions
+         SET superseded_by = CASE WHEN copies.id != copies.canonical_id THEN copies.canonical_id END
+         FROM copies
+         WHERE sessions.id = copies.id
+           AND sessions.superseded_by IS NOT (
+               CASE WHEN copies.id != copies.canonical_id THEN copies.canonical_id END
+           );",
+    )?;
     refresh_usage_primary(tx)?;
     Ok(())
 }
 
 /// Materialize `sessions.is_usage_primary` (`1` for every active non-Codex row
 /// and rank-1 copy of each Codex rollout; `0` for superseded or duplicate-rank
-/// Codex copies). Only updates rows whose value actually changes.
+/// Codex copies). Uses `UPDATE ... FROM` for linear single-pass updates.
 pub(super) fn refresh_usage_primary(conn: &rusqlite::Connection) -> Result<()> {
     conn.execute_batch(
         "UPDATE sessions SET is_usage_primary = 0
@@ -233,29 +257,24 @@ pub(super) fn refresh_usage_primary(conn: &rusqlite::Connection) -> Result<()> {
          UPDATE sessions SET is_usage_primary = 1
          WHERE superseded_by IS NULL AND provider <> 'codex' AND is_usage_primary != 1;
 
-         WITH token_totals AS (
-             SELECT session_id,
-                    SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens) AS tot
-             FROM token_usage
-             GROUP BY session_id
-         ),
-         codex_ranked AS (
+         WITH codex_ranked AS (
              SELECT s.id,
                     CASE WHEN ROW_NUMBER() OVER (
                         PARTITION BY s.provider, s.project_name,
                                      COALESCE(s.source_key, s.session_id, s.file_path)
-                        ORDER BY COALESCE(tt.tot, 0) DESC,
+                        ORDER BY (s.total_input_tokens + s.total_output_tokens
+                                  + s.total_cache_creation_tokens + s.total_cache_read_tokens) DESC,
                                  COALESCE(s.last_timestamp, s.first_timestamp, 0) DESC,
                                  s.id DESC
                     ) = 1 THEN 1 ELSE 0 END AS is_prim
              FROM sessions s
-             LEFT JOIN token_totals tt ON tt.session_id = s.id
              WHERE s.superseded_by IS NULL AND s.provider = 'codex'
          )
          UPDATE sessions
-         SET is_usage_primary = (SELECT is_prim FROM codex_ranked WHERE codex_ranked.id = sessions.id)
-         WHERE superseded_by IS NULL AND provider = 'codex'
-           AND is_usage_primary != (SELECT is_prim FROM codex_ranked WHERE codex_ranked.id = sessions.id);",
+         SET is_usage_primary = codex_ranked.is_prim
+         FROM codex_ranked
+         WHERE sessions.id = codex_ranked.id
+           AND sessions.is_usage_primary != codex_ranked.is_prim;",
     )?;
     Ok(())
 }
@@ -523,29 +542,9 @@ pub(super) fn session_model_label(
     }
 }
 
-/// Rank distinct model families by total spend descending (with count tie-break)
-/// from `GROUP_CONCAT(model || char(30) || cost_usd, char(31))`.
-pub(super) fn model_families_by_cost(raw: Option<&str>) -> Vec<String> {
-    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    let mut scores: HashMap<String, (f64, usize)> = HashMap::new();
-    for entry in raw.split('\x1f') {
-        if let Some((m, c_str)) = entry.split_once('\x1e') {
-            let trimmed = m.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let fam = ModelPricing::name(Some(trimmed)).to_string();
-            if fam.is_empty() {
-                continue;
-            }
-            let cost: f64 = c_str.parse().unwrap_or(0.0);
-            let slot = scores.entry(fam).or_insert((0.0, 0));
-            slot.0 += cost;
-            slot.1 += 1;
-        }
-    }
+/// Sort `(key, (cost_usd, count))` entries by cost descending, count descending,
+/// then key ascending.
+pub(super) fn sort_ranked_by_cost(scores: HashMap<String, (f64, usize)>) -> Vec<String> {
     let mut pairs: Vec<(String, (f64, usize))> = scores.into_iter().collect();
     pairs.sort_by(|a, b| {
         b.1.0
@@ -554,12 +553,10 @@ pub(super) fn model_families_by_cost(raw: Option<&str>) -> Vec<String> {
             .then_with(|| b.1.1.cmp(&a.1.1))
             .then_with(|| a.0.cmp(&b.0))
     });
-    pairs.into_iter().map(|(f, _)| f).collect()
+    pairs.into_iter().map(|(k, _)| k).collect()
 }
 
-/// Rank distinct string items (e.g. providers) by total spend descending
-/// (count tie-break) from `GROUP_CONCAT(item || char(30) || cost_usd, char(31))`.
-pub(super) fn items_by_cost(raw: Option<&str>) -> Vec<String> {
+fn rank_concat_by_cost(raw: Option<&str>, map_key: impl Fn(&str) -> String) -> Vec<String> {
     let Some(raw) = raw.filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
@@ -570,19 +567,27 @@ pub(super) fn items_by_cost(raw: Option<&str>) -> Vec<String> {
             if trimmed.is_empty() {
                 continue;
             }
+            let key = map_key(trimmed);
+            if key.is_empty() {
+                continue;
+            }
             let cost: f64 = c_str.parse().unwrap_or(0.0);
-            let slot = scores.entry(trimmed.to_string()).or_insert((0.0, 0));
+            let slot = scores.entry(key).or_insert((0.0, 0));
             slot.0 += cost;
             slot.1 += 1;
         }
     }
-    let mut pairs: Vec<(String, (f64, usize))> = scores.into_iter().collect();
-    pairs.sort_by(|a, b| {
-        b.1.0
-            .partial_cmp(&a.1.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.1.1.cmp(&a.1.1))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    pairs.into_iter().map(|(item, _)| item).collect()
+    sort_ranked_by_cost(scores)
+}
+
+/// Rank distinct model families by total spend descending (with count tie-break)
+/// from `GROUP_CONCAT(model || char(30) || cost_usd, char(31))`.
+pub(super) fn model_families_by_cost(raw: Option<&str>) -> Vec<String> {
+    rank_concat_by_cost(raw, |m| ModelPricing::name(Some(m)).to_string())
+}
+
+/// Rank distinct string items (e.g. providers) by total spend descending
+/// (count tie-break) from `GROUP_CONCAT(item || char(30) || cost_usd, char(31))`.
+pub(super) fn items_by_cost(raw: Option<&str>) -> Vec<String> {
+    rank_concat_by_cost(raw, str::to_string)
 }

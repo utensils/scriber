@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::params_from_iter;
 
 use super::super::IndexStore;
-use super::super::helpers::{opt_like, read_coverage};
+use super::super::helpers::{opt_like, read_coverage, sort_ranked_by_cost};
 use super::super::types::{ProjectSummaryRow, WorktreeSummaryRow};
 use crate::filter::ResolvedFilter;
 use crate::project::short_project_label;
@@ -21,7 +21,7 @@ impl IndexStore {
         let sql = format!(
             r#"SELECT s.project_name,
                       MAX(s.repo_remote),
-                      COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)) AS cnt
+                      COUNT(DISTINCT s.logical_session_key) AS cnt
                FROM sessions s
                WHERE s.superseded_by IS NULL{pred}
                GROUP BY s.project_name
@@ -54,8 +54,7 @@ impl IndexStore {
                       s.repo_remote,
                       s.provider,
                       s.host,
-                      s.provider || char(31) || s.project_name || char(31)
-                      || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS logical_key,
+                      s.logical_session_key,
                       COALESCE(s.last_timestamp, s.first_timestamp) AS activity_ts,
                       CASE WHEN s.is_usage_primary = 1 THEN s.total_input_tokens ELSE 0 END,
                       CASE WHEN s.is_usage_primary = 1 THEN s.total_output_tokens ELSE 0 END,
@@ -220,16 +219,7 @@ impl IndexStore {
                         .then_with(|| a.0.cmp(&b.0))
                 });
                 let models: Vec<String> = model_pairs.into_iter().map(|(m, _)| m).collect();
-                let mut prov_pairs: Vec<(String, (f64, usize))> =
-                    acc.provider_costs.into_iter().collect();
-                prov_pairs.sort_by(|a, b| {
-                    b.1.0
-                        .partial_cmp(&a.1.0)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| b.1.1.cmp(&a.1.1))
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-                let providers: Vec<String> = prov_pairs.into_iter().map(|(p, _)| p).collect();
+                let providers = sort_ranked_by_cost(acc.provider_costs);
                 ProjectSummaryRow {
                     project,
                     label,

@@ -89,27 +89,30 @@ impl From<RemoteModeArg> for scriber::remote::RemoteSyncMode {
 /// Cross-cutting filter flags shared by every reporting command. Flattened into
 /// each command alongside its own options (`--project`, `--limit`, …).
 #[derive(Args, Clone, Debug, Default)]
+#[command(next_help_heading = "Filters")]
 pub struct FilterArgs {
-    /// Restrict to one or more providers (repeatable or comma-separated).
-    /// Default: all indexed providers.
-    #[arg(long, value_enum, value_delimiter = ',')]
+    /// Restrict to one or more providers (comma-separated; e.g. claude,codex,antigravity)
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        hide_possible_values = true,
+        value_name = "PROVIDER"
+    )]
     pub provider: Vec<ProviderArg>,
-    /// Restrict to one or more hosts (repeatable or comma-separated, e.g. `hal9000`, `local`).
-    /// Default: all indexed hosts.
+    /// Restrict to one or more hosts (repeatable or comma-separated, e.g. `hal9000`, `local`)
     #[arg(long, value_delimiter = ',')]
     pub host: Vec<String>,
-    /// Only sessions whose model matches this substring (e.g. `opus`, `gpt-5`).
+    /// Only sessions whose model matches this substring (e.g. `opus`, `gpt-5`)
     #[arg(long)]
     pub model: Option<String>,
-    /// Only sessions at/after this time — a date (`2026-01-01`), an RFC3339
-    /// timestamp, or a relative span (`7d`, `12h`, `2w`).
+    /// Only sessions at/after this time (`YYYY-MM-DD`, RFC3339, `today`, `yesterday`, `mtd`, `12h`, `7d`, `2w`, `1mo`)
     #[arg(long, value_parser = validate_when_arg)]
     pub since: Option<String>,
-    /// Only sessions at/before this time (same formats as `--since`).
+    /// Only sessions at/before this time (same formats as `--since`)
     #[arg(long, value_parser = validate_when_arg)]
     pub until: Option<String>,
-    /// Exclude sessions whose source file has been archived or deleted from
-    /// disk (retained in the index by default).
+    /// Exclude sessions whose source file was archived or deleted from disk
     #[arg(long)]
     pub on_disk_only: bool,
 }
@@ -217,5 +220,5 @@ pub enum SkillTarget {
 pub fn validate_when_arg(value: &str) -> std::result::Result<String, String> {
     parse_when(value, false)
         .map(|_| value.to_string())
-        .map_err(|e| e.to_string())
+        .map_err(|_| format!("invalid date/time '{value}'"))
 }

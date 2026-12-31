@@ -6,7 +6,7 @@ use chrono::DateTime;
 
 use crate::cli::ResolvedFilter;
 use crate::commands::open_fresh_index;
-use crate::ui;
+use crate::ui::{self, Col, SmartCell, SmartTable};
 use scriber::parser::parse_session;
 use scriber::providers::enabled_default;
 use scriber::stats::canonical_tool_name;
@@ -39,86 +39,103 @@ fn run_indexed(
     let idx = open_fresh_index(&providers)?;
 
     if per_session {
-        let mut rows = idx.query_tools_per_session(project, filter, limit)?;
-        if canonical {
-            for r in &mut rows {
-                let mut grouped: HashMap<String, i64> = HashMap::new();
-                for (name, count) in &r.tools {
-                    *grouped
-                        .entry(canonical_tool_name(name).to_string())
-                        .or_insert(0) += *count;
-                }
-                r.tools = grouped;
+        return run_indexed_per_session(&idx, project, canonical, limit, json, filter);
+    }
+    run_indexed_aggregate(&idx, project, canonical, limit, json, filter)
+}
+
+fn run_indexed_per_session(
+    idx: &scriber::index::IndexStore,
+    project: Option<&str>,
+    canonical: bool,
+    limit: usize,
+    json: bool,
+    filter: &ResolvedFilter,
+) -> Result<()> {
+    let mut rows = idx.query_tools_per_session(project, filter, limit)?;
+    if canonical {
+        for r in &mut rows {
+            let mut grouped: HashMap<String, i64> = HashMap::new();
+            for (name, count) in &r.tools {
+                *grouped
+                    .entry(canonical_tool_name(name).to_string())
+                    .or_insert(0) += *count;
             }
+            r.tools = grouped;
         }
+    }
 
-        if json {
-            let output: Vec<_> = rows
-                .iter()
-                .map(|r| {
-                    let date = r
-                        .first_timestamp_ms
-                        .and_then(DateTime::from_timestamp_millis)
-                        .map(|d| d.to_rfc3339());
-                    serde_json::json!({
-                        "project": r.project,
-                        "session_id": r.session_id,
-                        "date": date,
-                        "tools": r.tools,
-                    })
+    if json {
+        let output: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                let date = r
+                    .first_timestamp_ms
+                    .and_then(DateTime::from_timestamp_millis)
+                    .map(|d| d.to_rfc3339());
+                serde_json::json!({
+                    "project": r.project,
+                    "session_id": r.session_id,
+                    "date": date,
+                    "tools": r.tools,
                 })
-                .collect();
-            println!("{}", serde_json::to_string_pretty(&output)?);
-            return Ok(());
-        }
-
-        let mut table = ui::table();
-        table.set_header(ui::header([
-            "Project",
-            "Session",
-            "Date",
-            "Top Tools",
-            "Total Calls",
-        ]));
-        ui::right_align(&mut table, &[4]);
-
-        for r in &rows {
-            let sid: String = r
-                .session_id
-                .as_deref()
-                .unwrap_or("-")
-                .chars()
-                .take(8)
-                .collect();
-            let total: i64 = r.tools.values().sum();
-            let mut sorted: Vec<_> = r.tools.iter().collect();
-            sorted.sort_by(|a, b| b.1.cmp(a.1));
-            let date = r
-                .first_timestamp_ms
-                .and_then(DateTime::from_timestamp_millis)
-                .map(|d| d.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| "-".to_string());
-            let top: Vec<_> = sorted
-                .iter()
-                .take(3)
-                .map(|(k, v)| format!("{}({})", k, ui::fmt_count(**v as u64)))
-                .collect();
-            table.add_row([
-                ui::cell_project(&ui::display_project(&r.project)),
-                ui::cell_dim(&sid),
-                ui::cell_dim(&date),
-                ui::cell_plain(top.join(", ")),
-                ui::cell_count(total as u64),
-            ]);
-        }
-        println!("{table}");
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
 
-    let rows = if canonical {
-        let all_rows = idx.query_all_tools_aggregate(project, filter)?;
+    if rows.is_empty() {
+        ui::print_empty_filtered("tool usage data", project, None, filter);
+        return Ok(());
+    }
+
+    let mut table = SmartTable::new(vec![
+        Col::flex_project("Project", 14),
+        Col::fixed("Session"),
+        Col::fixed("Date").priority(1),
+        Col::flex_end("Top Tools", 16).priority(1),
+        Col::fixed_right("Calls"),
+    ]);
+
+    for r in &rows {
+        let sid = idx.unique_short_session_id(r.session_id.as_deref());
+        let total: i64 = r.tools.values().sum();
+        let mut sorted: Vec<_> = r.tools.iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let date = r
+            .first_timestamp_ms
+            .map(ui::fmt_date_local)
+            .unwrap_or_else(|| "-".to_string());
+        let top: Vec<_> = sorted
+            .iter()
+            .take(3)
+            .map(|(k, v)| format!("{} ({})", k, ui::fmt_count(**v as u64)))
+            .collect();
+        table.add_row(vec![
+            SmartCell::project(ui::display_project(&r.project)),
+            SmartCell::session_id(sid),
+            SmartCell::dim(date),
+            SmartCell::plain(top.join(", ")),
+            SmartCell::count(total as u64),
+        ]);
+    }
+    println!("{table}");
+    Ok(())
+}
+
+fn run_indexed_aggregate(
+    idx: &scriber::index::IndexStore,
+    project: Option<&str>,
+    canonical: bool,
+    limit: usize,
+    json: bool,
+    filter: &ResolvedFilter,
+) -> Result<()> {
+    let all_rows = if canonical {
+        let raw_rows = idx.query_all_tools_aggregate(project, filter)?;
         let mut grouped: HashMap<&'static str, i64> = HashMap::new();
-        for r in all_rows {
+        for r in raw_rows {
             *grouped
                 .entry(canonical_tool_name(&r.tool_name))
                 .or_insert(0) += r.count;
@@ -135,11 +152,14 @@ fn run_indexed(
                 .cmp(&a.count)
                 .then_with(|| a.tool_name.cmp(&b.tool_name))
         });
-        merged.truncate(limit);
         merged
     } else {
-        idx.query_tools_aggregate(project, filter, limit)?
+        idx.query_all_tools_aggregate(project, filter)?
     };
+    let total_calls: i64 = all_rows.iter().map(|r| r.count).sum();
+    let total_tools = all_rows.len();
+    let mut rows = all_rows;
+    rows.truncate(limit);
 
     if json {
         let output: Vec<_> = rows
@@ -150,13 +170,62 @@ fn run_indexed(
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header(["Tool", "Calls"]));
-    ui::right_align(&mut table, &[1]);
+    if rows.is_empty() {
+        ui::print_empty_filtered("tool usage data", project, None, filter);
+        return Ok(());
+    }
+
+    let max_count = rows.iter().map(|r| r.count).max().unwrap_or(1) as f64;
+    let show_bars = !ui::is_piped();
+    let mut cols = vec![
+        Col::flex_end("Tool", 12).max_width(30),
+        Col::fixed_right("Calls"),
+        Col::fixed_right("Call %").priority(1),
+    ];
+    if show_bars {
+        cols.push(Col::fixed("").priority(2));
+    }
+    let mut table = SmartTable::new(cols);
     for r in &rows {
-        table.add_row([ui::cell_tool(&r.tool_name), ui::cell_count(r.count as u64)]);
+        let share = if total_calls > 0 {
+            r.count as f64 / total_calls as f64 * 100.0
+        } else {
+            0.0
+        };
+        let mut cells = vec![
+            SmartCell::tool(&r.tool_name),
+            SmartCell::count(r.count as u64),
+            SmartCell::dim(format!("{share:.1}%")),
+        ];
+        if show_bars {
+            cells.push(SmartCell::pre_styled(
+                ui::proportion_bar(r.count as f64, max_count, 16),
+                16,
+            ));
+        }
+        table.add_row(cells);
     }
     println!("{table}");
+    if total_tools > rows.len() {
+        ui::print_advisory_note(&format!(
+            "Showing top {} of {} tools · {} total calls · pass -l {} for more.",
+            ui::fmt_count(rows.len() as u64),
+            ui::fmt_count(total_tools as u64),
+            ui::fmt_count(total_calls as u64),
+            rows.len().saturating_mul(2).max(20),
+        ));
+    }
+    if !canonical {
+        let mut seen = std::collections::HashSet::new();
+        if rows
+            .iter()
+            .any(|r| !seen.insert(canonical_tool_name(&r.tool_name)))
+        {
+            ui::print_advisory_note(
+                "Tip: use --canonical to merge equivalent tools & stop reasons across harnesses.",
+            );
+        }
+    }
     Ok(())
 }
 
@@ -207,7 +276,8 @@ fn run_aggregate(
     }
 
     let mut rows: Vec<(String, u64)> = counts.into_iter().collect();
-    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total_calls: u64 = rows.iter().map(|(_, c)| *c).sum();
     rows.truncate(limit);
 
     if json {
@@ -219,11 +289,34 @@ fn run_aggregate(
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header(["Tool", "Calls"]));
-    ui::right_align(&mut table, &[1]);
+    if rows.is_empty() {
+        ui::print_empty(
+            "tool usage data",
+            Some("Try broadening --since or removing --project filters."),
+        );
+        return Ok(());
+    }
+
+    let max_count = rows.iter().map(|(_, c)| *c).max().unwrap_or(1) as f64;
+    let mut table = SmartTable::new(vec![
+        Col::flex_end("Tool", 12).max_width(30),
+        Col::fixed_right("Calls"),
+        Col::fixed_right("Share").priority(1),
+        Col::fixed("Relative").priority(2),
+    ]);
     for (name, count) in &rows {
-        table.add_row([ui::cell_tool(name), ui::cell_count(*count)]);
+        let share = if total_calls > 0 {
+            *count as f64 / total_calls as f64 * 100.0
+        } else {
+            0.0
+        };
+        let bar = ui::proportion_bar(*count as f64, max_count, 16);
+        table.add_row(vec![
+            SmartCell::tool(name),
+            SmartCell::count(*count),
+            SmartCell::dim(format!("{share:.1}%")),
+            SmartCell::pre_styled(bar, 16),
+        ]);
     }
     println!("{table}");
     Ok(())
@@ -287,40 +380,41 @@ fn run_per_session(
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Project",
-        "Session",
-        "Date",
-        "Top Tools",
-        "Total Calls",
-    ]));
-    ui::right_align(&mut table, &[4]);
+    if rows.is_empty() {
+        ui::print_empty(
+            "tool usage data",
+            Some("Try broadening --since or removing --project filters."),
+        );
+        return Ok(());
+    }
+
+    let mut table = SmartTable::new(vec![
+        Col::flex_middle("Project", 14),
+        Col::fixed("Session"),
+        Col::fixed("Date").priority(1),
+        Col::flex_end("Top Tools", 16).priority(1),
+        Col::fixed_right("Calls"),
+    ]);
 
     for (project, session_id, date, counts) in &rows {
-        let sid: String = session_id
-            .as_deref()
-            .unwrap_or("-")
-            .chars()
-            .take(8)
-            .collect();
+        let sid = ui::fmt_short_id(session_id.as_deref());
         let date = date
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| "-".to_string());
         let total: u64 = counts.values().sum();
         let mut sorted: Vec<_> = counts.iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(a.1));
+        sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         let top: Vec<_> = sorted
             .iter()
             .take(3)
-            .map(|(k, v)| format!("{}({})", k, ui::fmt_count(**v)))
+            .map(|(k, v)| format!("{} ({})", k, ui::fmt_count(**v)))
             .collect();
-        table.add_row([
-            ui::cell_project(&ui::display_project(project)),
-            ui::cell_dim(&sid),
-            ui::cell_dim(&date),
-            ui::cell_plain(top.join(", ")),
-            ui::cell_count(total),
+        table.add_row(vec![
+            SmartCell::project(ui::display_project(project)),
+            SmartCell::dim(sid),
+            SmartCell::dim(date),
+            SmartCell::plain(top.join(", ")),
+            SmartCell::count(total),
         ]);
     }
     println!("{table}");

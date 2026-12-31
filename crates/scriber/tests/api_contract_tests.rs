@@ -386,59 +386,7 @@ fn merge_from_deduplicates_updates_richer_and_merges_legacy_v8_db() {
 
     // Also verify merging a legacy v8 SQLite DB (plaintext `messages_fts`, no `messages` table).
     let legacy_db = dir.path().join("legacy-v8.db");
-    {
-        let conn = Connection::open(&legacy_db).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT INTO meta VALUES ('schema_version', '8');
-             CREATE TABLE sessions (
-                 id INTEGER PRIMARY KEY, project_name TEXT NOT NULL, file_path TEXT NOT NULL UNIQUE,
-                 file_size INTEGER NOT NULL, file_mtime INTEGER NOT NULL, session_id TEXT,
-                 parent_session_id TEXT, first_timestamp INTEGER, last_timestamp INTEGER,
-                 duration_ms INTEGER NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0,
-                 model TEXT, indexed_at INTEGER NOT NULL, provider TEXT NOT NULL DEFAULT 'claude',
-                 present_on_disk INTEGER NOT NULL DEFAULT 1, archived_at INTEGER, last_seen INTEGER,
-                 extras TEXT, superseded_by INTEGER, source_key TEXT
-             );
-             CREATE TABLE token_usage (
-                 session_id INTEGER NOT NULL, model TEXT, assistant_message_count INTEGER NOT NULL DEFAULT 0,
-                 input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
-                 cache_creation_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-                 cost_usd REAL NOT NULL DEFAULT 0.0, inference_geo TEXT, speed REAL, service_tier TEXT,
-                 iterations INTEGER NOT NULL DEFAULT 0, cost_source TEXT NOT NULL DEFAULT 'computed', fast_usage TEXT
-             );
-             CREATE TABLE messages (
-                 id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, message_type INTEGER NOT NULL,
-                 timestamp INTEGER, content_zstd BLOB NOT NULL
-             );
-             CREATE VIRTUAL TABLE messages_fts USING fts5(session_id UNINDEXED, message_type UNINDEXED, content, timestamp UNINDEXED);",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, duration_ms, message_count, model, indexed_at, provider)
-             VALUES (1, '/tmp/legacy-proj', '/old/legacy.jsonl', 100, 1700000000, 'sess-legacy-v8', 1700000000000, 1700000010000, 10000, 1, 'claude-sonnet-4-5-20250929', 1700000000, 'claude')",
-            [],
-        )
-        .unwrap();
-        // Real legacy v4-v8 DBs stored integer epoch ms in messages_fts.timestamp.
-        conn.execute(
-            "INSERT INTO messages_fts (session_id, message_type, content, timestamp) VALUES (1, 'user', 'ancient legacy claudex archive', 1700000000000)",
-            params![],
-        )
-        .unwrap();
-        // Also verify Claude subagent transcripts sharing parent sessionId stay distinct during merge.
-        conn.execute(
-            "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, parent_session_id, first_timestamp, last_timestamp, duration_ms, message_count, model, indexed_at, provider)
-             VALUES (2, '/tmp/legacy-proj', '/old/sess-legacy-v8/subagents/agent-1.jsonl', 80, 1700000005, 'sess-legacy-v8', 'sess-legacy-v8', 1700000001000, 1700000005000, 4000, 1, 'claude-sonnet-4-5-20250929', 1700000005, 'claude')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO messages_fts (session_id, message_type, content, timestamp) VALUES (2, 'assistant', 'subagent unique legacy artifact', 1700000002000)",
-            params![],
-        )
-        .unwrap();
-    }
+    seed_legacy_v8_db(&legacy_db);
     let rep_legacy = idx_a.merge_from(&legacy_db).unwrap();
     assert_eq!(
         rep_legacy.inserted, 2,
@@ -473,4 +421,58 @@ fn merge_from_deduplicates_updates_richer_and_merges_legacy_v8_db() {
         })
         .unwrap();
     assert_eq!(sub_hits.len(), 1);
+}
+
+fn seed_legacy_v8_db(legacy_db: &std::path::Path) {
+    let conn = Connection::open(legacy_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO meta VALUES ('schema_version', '8');
+         CREATE TABLE sessions (
+             id INTEGER PRIMARY KEY, project_name TEXT NOT NULL, file_path TEXT NOT NULL UNIQUE,
+             file_size INTEGER NOT NULL, file_mtime INTEGER NOT NULL, session_id TEXT,
+             parent_session_id TEXT, first_timestamp INTEGER, last_timestamp INTEGER,
+             duration_ms INTEGER NOT NULL DEFAULT 0, message_count INTEGER NOT NULL DEFAULT 0,
+             model TEXT, indexed_at INTEGER NOT NULL, provider TEXT NOT NULL DEFAULT 'claude',
+             present_on_disk INTEGER NOT NULL DEFAULT 1, archived_at INTEGER, last_seen INTEGER,
+             extras TEXT, superseded_by INTEGER, source_key TEXT
+         );
+         CREATE TABLE token_usage (
+             session_id INTEGER NOT NULL, model TEXT, assistant_message_count INTEGER NOT NULL DEFAULT 0,
+             input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+             cache_creation_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+             cost_usd REAL NOT NULL DEFAULT 0.0, inference_geo TEXT, speed REAL, service_tier TEXT,
+             iterations INTEGER NOT NULL DEFAULT 0, cost_source TEXT NOT NULL DEFAULT 'computed', fast_usage TEXT
+         );
+         CREATE TABLE messages (
+             id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, message_type INTEGER NOT NULL,
+             timestamp INTEGER, content_zstd BLOB NOT NULL
+         );
+         CREATE VIRTUAL TABLE messages_fts USING fts5(session_id UNINDEXED, message_type UNINDEXED, content, timestamp UNINDEXED);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, duration_ms, message_count, model, indexed_at, provider)
+         VALUES (1, '/tmp/legacy-proj', '/old/legacy.jsonl', 100, 1700000000, 'sess-legacy-v8', 1700000000000, 1700000010000, 10000, 1, 'claude-sonnet-4-5-20250929', 1700000000, 'claude')",
+        [],
+    )
+    .unwrap();
+    // Real legacy v4-v8 DBs stored integer epoch ms in messages_fts.timestamp.
+    conn.execute(
+        "INSERT INTO messages_fts (session_id, message_type, content, timestamp) VALUES (1, 'user', 'ancient legacy claudex archive', 1700000000000)",
+        params![],
+    )
+    .unwrap();
+    // Also verify Claude subagent transcripts sharing parent sessionId stay distinct during merge.
+    conn.execute(
+        "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, parent_session_id, first_timestamp, last_timestamp, duration_ms, message_count, model, indexed_at, provider)
+         VALUES (2, '/tmp/legacy-proj', '/old/sess-legacy-v8/subagents/agent-1.jsonl', 80, 1700000005, 'sess-legacy-v8', 'sess-legacy-v8', 1700000001000, 1700000005000, 4000, 1, 'claude-sonnet-4-5-20250929', 1700000005, 'claude')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages_fts (session_id, message_type, content, timestamp) VALUES (2, 'assistant', 'subagent unique legacy artifact', 1700000002000)",
+        params![],
+    )
+    .unwrap();
 }

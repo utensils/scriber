@@ -75,163 +75,11 @@ impl SessionProvider for DroidProvider {
         let mut pr_links_seen = BTreeSet::new();
 
         stream_records(&file.path, |record| {
-            let ts_str = record["timestamp"]
-                .as_str()
-                .or_else(|| record["createdAt"].as_str());
-            let parsed_ts = ts_str.and_then(|s| {
-                DateTime::parse_from_rfc3339(s)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc))
-            });
-            let ts_ms = parsed_ts.map(|d| d.timestamp_millis());
-            if let Some(dt) = parsed_ts {
-                if entry.first_timestamp.is_none_or(|p| dt < p) {
-                    entry.first_timestamp = Some(dt);
-                }
-                if entry.last_timestamp.is_none_or(|p| dt > p) {
-                    entry.last_timestamp = Some(dt);
-                }
-            }
-
-            if let Some(sid) = record["sessionId"]
-                .as_str()
-                .or_else(|| record["id"].as_str())
-                .filter(|s| !s.is_empty())
-                && record["type"].as_str() == Some("session_start")
-            {
-                entry.session_id = Some(sid.to_string());
-                entry.source_key = Some(sid.to_string());
-            }
-            if entry.project_display.is_empty()
-                && let Some(cwd) = record["cwd"]
-                    .as_str()
-                    .or_else(|| record["workingDirectory"].as_str())
-                    .filter(|s| !s.is_empty())
-            {
-                entry.project_display = cwd.to_string();
-            }
-
-            let msg = if record["message"].is_object() {
-                &record["message"]
-            } else {
-                record
-            };
-            let role = msg["role"]
-                .as_str()
-                .or_else(|| record["type"].as_str())
-                .unwrap_or("");
-
-            if let Some(m) = msg["model"]
-                .as_str()
-                .or_else(|| record["model"].as_str())
-                .filter(|s| !s.is_empty())
-                && entry.model.is_none()
-            {
-                entry.model = Some(m.to_string());
-            }
-
-            let usage = if msg["usage"].is_object() {
-                &msg["usage"]
-            } else {
-                &record["usage"]
-            };
-            if usage.is_object() {
-                let inp = usage["input_tokens"]
-                    .as_u64()
-                    .or_else(|| usage["inputTokens"].as_u64())
-                    .unwrap_or(0);
-                let out = usage["output_tokens"]
-                    .as_u64()
-                    .or_else(|| usage["outputTokens"].as_u64())
-                    .unwrap_or(0);
-                let writes = usage["cache_creation_input_tokens"]
-                    .as_u64()
-                    .or_else(|| usage["cacheWriteTokens"].as_u64());
-                let cw = writes.unwrap_or(0);
-                let cr = usage["cache_read_input_tokens"]
-                    .as_u64()
-                    .or_else(|| usage["cacheReadTokens"].as_u64())
-                    .unwrap_or(0);
-                if inp > 0 || out > 0 || writes.is_some() || cr > 0 {
-                    entry.usage.input_tokens += inp;
-                    entry.usage.output_tokens += out;
-                    entry.usage.cache_creation_tokens += cw;
-                    entry.usage.cache_read_tokens += cr;
-                    let mkey = msg["model"]
-                        .as_str()
-                        .or_else(|| record["model"].as_str())
-                        .or(entry.model.as_deref())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let st = entry.model_usage.entry(mkey).or_default();
-                    st.usage.input_tokens += inp;
-                    st.usage.output_tokens += out;
-                    entry.cache_write_coverage.observe(writes);
-                    st.cache_write_coverage.observe(writes);
-                    st.usage.cache_creation_tokens += cw;
-                    st.usage.cache_read_tokens += cr;
-                    st.assistant_message_count += 1;
-                }
-            }
-
-            if role == "user" || role == "assistant" {
-                entry.message_count += 1;
-                let text = extract_text_and_tools(
-                    &msg["content"],
-                    &mut entry.tool_names,
-                    &mut entry.file_paths_modified,
-                    &mut seen_files,
-                    &mut entry.thinking_block_count,
-                );
-                if !text.is_empty() {
-                    if role == "assistant" && looks_like_final_pr_text(&text) {
-                        append_github_pr_links(&mut entry, &mut pr_links_seen, &text, ts_str);
-                    }
-                    entry.messages.push(MessageForFts {
-                        msg_type: role.to_string(),
-                        content: text,
-                        timestamp_ms: ts_ms,
-                    });
-                }
-            }
+            apply_droid_record(&mut entry, record, &mut seen_files, &mut pr_links_seen);
             true
         })?;
 
-        // Fallback to sibling `<stem>.settings.json` when per-message usage wasn't in the JSONL.
-        if entry.usage.total_tokens() == 0
-            && let Some(stem) = file.path.file_stem().and_then(|s| s.to_str())
-            && let Some(dir) = file.path.parent()
-            && let Ok(raw) = std::fs::read_to_string(dir.join(format!("{stem}.settings.json")))
-            && let Ok(settings) = serde_json::from_str::<Value>(&raw)
-        {
-            if entry.model.is_none()
-                && let Some(m) = settings["model"].as_str().filter(|s| !s.is_empty())
-            {
-                entry.model = Some(m.to_string());
-            }
-            let tu = &settings["tokenUsage"];
-            let inp = tu["inputTokens"].as_u64().unwrap_or(0);
-            let out = tu["outputTokens"].as_u64().unwrap_or(0);
-            let cr = tu["cacheReadTokens"].as_u64().unwrap_or(0);
-            let writes = tu["cacheCreationTokens"].as_u64();
-            let cw = writes.unwrap_or(0);
-            if inp > 0 || out > 0 || cr > 0 || writes.is_some() {
-                // Only the selected settings totals contribute coverage.
-                entry.cache_write_coverage = Default::default();
-                for stats in entry.model_usage.values_mut() {
-                    stats.cache_write_coverage = Default::default();
-                }
-                entry.usage.input_tokens = inp;
-                entry.usage.output_tokens = out;
-                entry.usage.cache_read_tokens = cr;
-                entry.usage.cache_creation_tokens = cw;
-                let mkey = entry.model.clone().unwrap_or_else(|| "unknown".to_string());
-                let st = entry.model_usage.entry(mkey).or_default();
-                entry.cache_write_coverage.observe(writes);
-                st.cache_write_coverage.observe(writes);
-                st.usage.add(&entry.usage);
-            }
-        }
+        apply_droid_settings_fallback(&mut entry, &file.path);
 
         if entry.duration_ms == 0
             && let (Some(first), Some(last)) = (entry.first_timestamp, entry.last_timestamp)
@@ -239,6 +87,179 @@ impl SessionProvider for DroidProvider {
             entry.duration_ms = last.signed_duration_since(first).num_milliseconds().max(0) as u64;
         }
         Ok(entry)
+    }
+}
+
+fn apply_droid_record(
+    entry: &mut ProviderRecord,
+    record: &Value,
+    seen_files: &mut BTreeSet<String>,
+    pr_links_seen: &mut BTreeSet<String>,
+) {
+    let ts_str = record["timestamp"]
+        .as_str()
+        .or_else(|| record["createdAt"].as_str());
+    let parsed_ts = ts_str.and_then(|s| {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    });
+    let ts_ms = parsed_ts.map(|d| d.timestamp_millis());
+    if let Some(dt) = parsed_ts {
+        if entry.first_timestamp.is_none_or(|p| dt < p) {
+            entry.first_timestamp = Some(dt);
+        }
+        if entry.last_timestamp.is_none_or(|p| dt > p) {
+            entry.last_timestamp = Some(dt);
+        }
+    }
+
+    if let Some(sid) = record["sessionId"]
+        .as_str()
+        .or_else(|| record["id"].as_str())
+        .filter(|s| !s.is_empty())
+        && record["type"].as_str() == Some("session_start")
+    {
+        entry.session_id = Some(sid.to_string());
+        entry.source_key = Some(sid.to_string());
+    }
+    if entry.project_display.is_empty()
+        && let Some(cwd) = record["cwd"]
+            .as_str()
+            .or_else(|| record["workingDirectory"].as_str())
+            .filter(|s| !s.is_empty())
+    {
+        entry.project_display = cwd.to_string();
+    }
+
+    let msg = if record["message"].is_object() {
+        &record["message"]
+    } else {
+        record
+    };
+    let role = msg["role"]
+        .as_str()
+        .or_else(|| record["type"].as_str())
+        .unwrap_or("");
+
+    if let Some(m) = msg["model"]
+        .as_str()
+        .or_else(|| record["model"].as_str())
+        .filter(|s| !s.is_empty())
+        && entry.model.is_none()
+    {
+        entry.model = Some(m.to_string());
+    }
+
+    let usage = if msg["usage"].is_object() {
+        &msg["usage"]
+    } else {
+        &record["usage"]
+    };
+    if usage.is_object() {
+        let inp = usage["input_tokens"]
+            .as_u64()
+            .or_else(|| usage["inputTokens"].as_u64())
+            .unwrap_or(0);
+        let out = usage["output_tokens"]
+            .as_u64()
+            .or_else(|| usage["outputTokens"].as_u64())
+            .unwrap_or(0);
+        let writes = usage["cache_creation_input_tokens"]
+            .as_u64()
+            .or_else(|| usage["cacheWriteTokens"].as_u64());
+        let cw = writes.unwrap_or(0);
+        let cr = usage["cache_read_input_tokens"]
+            .as_u64()
+            .or_else(|| usage["cacheReadTokens"].as_u64())
+            .unwrap_or(0);
+        if inp > 0 || out > 0 || writes.is_some() || cr > 0 {
+            entry.usage.input_tokens += inp;
+            entry.usage.output_tokens += out;
+            entry.usage.cache_creation_tokens += cw;
+            entry.usage.cache_read_tokens += cr;
+            let mkey = msg["model"]
+                .as_str()
+                .or_else(|| record["model"].as_str())
+                .or(entry.model.as_deref())
+                .unwrap_or("unknown")
+                .to_string();
+            let st = entry.model_usage.entry(mkey).or_default();
+            st.usage.input_tokens += inp;
+            st.usage.output_tokens += out;
+            entry.cache_write_coverage.observe(writes);
+            st.cache_write_coverage.observe(writes);
+            st.usage.cache_creation_tokens += cw;
+            st.usage.cache_read_tokens += cr;
+            st.assistant_message_count += 1;
+        }
+    }
+
+    if role == "user" || role == "assistant" {
+        entry.message_count += 1;
+        let text = extract_text_and_tools(
+            &msg["content"],
+            &mut entry.tool_names,
+            &mut entry.file_paths_modified,
+            seen_files,
+            &mut entry.thinking_block_count,
+        );
+        if !text.is_empty() {
+            if role == "assistant" && looks_like_final_pr_text(&text) {
+                append_github_pr_links(entry, pr_links_seen, &text, ts_str);
+            }
+            entry.messages.push(MessageForFts {
+                msg_type: role.to_string(),
+                content: text,
+                timestamp_ms: ts_ms,
+            });
+        }
+    }
+}
+
+fn apply_droid_settings_fallback(entry: &mut ProviderRecord, file_path: &Path) {
+    // Fallback to sibling `<stem>.settings.json` when per-message usage wasn't in the JSONL.
+    if entry.usage.total_tokens() != 0 {
+        return;
+    }
+    let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let Some(dir) = file_path.parent() else {
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(dir.join(format!("{stem}.settings.json"))) else {
+        return;
+    };
+    let Ok(settings) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    if entry.model.is_none()
+        && let Some(m) = settings["model"].as_str().filter(|s| !s.is_empty())
+    {
+        entry.model = Some(m.to_string());
+    }
+    let tu = &settings["tokenUsage"];
+    let inp = tu["inputTokens"].as_u64().unwrap_or(0);
+    let out = tu["outputTokens"].as_u64().unwrap_or(0);
+    let cr = tu["cacheReadTokens"].as_u64().unwrap_or(0);
+    let writes = tu["cacheCreationTokens"].as_u64();
+    let cw = writes.unwrap_or(0);
+    if inp > 0 || out > 0 || cr > 0 || writes.is_some() {
+        // Only the selected settings totals contribute coverage.
+        entry.cache_write_coverage = Default::default();
+        for stats in entry.model_usage.values_mut() {
+            stats.cache_write_coverage = Default::default();
+        }
+        entry.usage.input_tokens = inp;
+        entry.usage.output_tokens = out;
+        entry.usage.cache_read_tokens = cr;
+        entry.usage.cache_creation_tokens = cw;
+        let mkey = entry.model.clone().unwrap_or_else(|| "unknown".to_string());
+        let st = entry.model_usage.entry(mkey).or_default();
+        entry.cache_write_coverage.observe(writes);
+        st.cache_write_coverage.observe(writes);
+        st.usage.add(&entry.usage);
     }
 }
 

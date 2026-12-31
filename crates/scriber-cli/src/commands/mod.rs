@@ -28,11 +28,16 @@ use scriber::providers::Provider;
 /// schema upgrade/compression migration is about to run so large databases
 /// never appear hung.
 pub fn open_index_with_progress() -> anyhow::Result<IndexStore> {
-    let db_path = scriber::scriber_dir()?.join("index.db");
-    let spinner = if IndexStore::needs_upgrade_at(&db_path) {
-        Some(ui::Spinner::start(
-            "Upgrading session index (one-time compression & worktree normalization)...",
-        ))
+    use std::io::IsTerminal;
+    let spinner = if std::io::stderr().is_terminal() {
+        let db_path = scriber::scriber_dir()?.join("index.db");
+        if IndexStore::needs_upgrade_at(&db_path) {
+            Some(ui::Spinner::start(
+                "Upgrading session index (one-time compression & worktree normalization)...",
+            ))
+        } else {
+            None
+        }
     } else {
         None
     };

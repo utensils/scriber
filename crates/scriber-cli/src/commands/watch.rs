@@ -54,7 +54,15 @@ impl BudgetAlertEvent {
     }
 }
 
-pub fn run(opts: WatchOptions<'_>) -> Result<()> {
+struct ResolvedAlertConfig {
+    budget_usd: Option<f64>,
+    thresholds: Vec<f64>,
+    alert_cmd: Option<String>,
+    notify: bool,
+    alerts_active: bool,
+}
+
+fn resolve_alert_config(opts: &WatchOptions<'_>) -> Result<ResolvedAlertConfig> {
     let cfg = scriber::config::source_config().unwrap_or_default();
     let cfg_has_watch_alerts = cfg.watch_alerts.is_some();
     let cfg_alerts = cfg.watch_alerts.unwrap_or_default();
@@ -89,28 +97,70 @@ pub fn run(opts: WatchOptions<'_>) -> Result<()> {
         bail!("--budget must be a positive number");
     }
 
-    if opts.check_alerts {
-        let Some(budget) = budget_usd else {
-            bail!("--check-alerts requires --budget <USD> or monthly_budget_usd in config.json");
-        };
-        let providers = enabled_default()?;
-        let mut idx = crate::commands::open_fresh_index(&providers)?;
-        let events =
-            evaluate_budget_alerts(&mut idx, budget, &thresholds, alert_cmd.as_deref(), notify)?;
-        if opts.json {
-            let arr: Vec<Value> = events.iter().map(BudgetAlertEvent::to_json).collect();
-            println!("{}", serde_json::to_string_pretty(&arr)?);
-        } else if events.is_empty() {
-            println!("No monthly budget thresholds crossed.");
-        } else {
-            for ev in &events {
-                let status = if ev.newly_triggered {
-                    "TRIGGERED"
-                } else {
-                    "already fired"
-                };
-                println!(
-                    "[budget alert: {status}] {} crossed {:.0}% ({:.1}% used: {} / {}, projected {})",
+    Ok(ResolvedAlertConfig {
+        budget_usd,
+        thresholds,
+        alert_cmd,
+        notify,
+        alerts_active,
+    })
+}
+
+fn run_check_alerts(opts: &WatchOptions<'_>, alerts: &ResolvedAlertConfig) -> Result<()> {
+    let Some(budget) = alerts.budget_usd else {
+        bail!("--check-alerts requires --budget <USD> or monthly_budget_usd in config.json");
+    };
+    let providers = enabled_default()?;
+    let mut idx = crate::commands::open_fresh_index(&providers)?;
+    let events = evaluate_budget_alerts(
+        &mut idx,
+        budget,
+        &alerts.thresholds,
+        alerts.alert_cmd.as_deref(),
+        alerts.notify,
+    )?;
+    if opts.json {
+        let arr: Vec<Value> = events.iter().map(BudgetAlertEvent::to_json).collect();
+        println!("{}", serde_json::to_string_pretty(&arr)?);
+    } else if events.is_empty() {
+        println!("No monthly budget thresholds crossed.");
+    } else {
+        for ev in &events {
+            let status = if ev.newly_triggered {
+                "TRIGGERED"
+            } else {
+                "already fired"
+            };
+            println!(
+                "[budget alert: {status}] {} crossed {:.0}% ({:.1}% used: {} / {}, projected {})",
+                ev.month,
+                ev.threshold_pct,
+                ev.used_pct,
+                ui::fmt_cost(ev.spent_usd),
+                ui::fmt_cost(ev.budget_usd),
+                ui::fmt_cost(ev.projected_month_end_usd),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn poll_watch_alerts(budget: f64, alerts: &ResolvedAlertConfig) {
+    if let Ok(providers) = enabled_default()
+        && let Ok(mut idx) = IndexStore::open()
+    {
+        let _ = idx.ensure_fresh(&providers);
+        if let Ok(events) = evaluate_budget_alerts(
+            &mut idx,
+            budget,
+            &alerts.thresholds,
+            alerts.alert_cmd.as_deref(),
+            alerts.notify,
+        ) {
+            for ev in events.into_iter().filter(|e| e.newly_triggered) {
+                eprintln!(
+                    "{} {} crossed {:.0}% ({:.1}% used: {} / {}, projected {})",
+                    ui::level_warn("[budget alert]"),
                     ev.month,
                     ev.threshold_pct,
                     ev.used_pct,
@@ -120,7 +170,14 @@ pub fn run(opts: WatchOptions<'_>) -> Result<()> {
                 );
             }
         }
-        return Ok(());
+    }
+}
+
+pub fn run(opts: WatchOptions<'_>) -> Result<()> {
+    let alerts = resolve_alert_config(&opts)?;
+
+    if opts.check_alerts {
+        return run_check_alerts(&opts, &alerts);
     }
 
     let path = match opts.follow {
@@ -132,11 +189,14 @@ pub fn run(opts: WatchOptions<'_>) -> Result<()> {
         "Watching {} (Ctrl-C to exit)",
         ui::timestamp(&ui::shorten_home(&path.display().to_string()))
     );
-    if alerts_active && let Some(budget) = budget_usd {
+    if alerts.alerts_active
+        && let Some(budget) = alerts.budget_usd
+    {
         eprintln!(
             "Budget alerts enabled: {} monthly (thresholds: {}%)",
             ui::fmt_cost(budget),
-            thresholds
+            alerts
+                .thresholds
                 .iter()
                 .map(|t| format!("{t:.0}"))
                 .collect::<Vec<_>>()
@@ -159,37 +219,13 @@ pub fn run(opts: WatchOptions<'_>) -> Result<()> {
     let mut last_alert_check: Option<Instant> = None;
 
     loop {
-        if alerts_active
-            && let Some(budget) = budget_usd
+        if alerts.alerts_active
+            && let Some(budget) = alerts.budget_usd
             && last_alert_check
                 .map(|t| t.elapsed() >= alert_interval)
                 .unwrap_or(true)
         {
-            if let Ok(providers) = enabled_default()
-                && let Ok(mut idx) = IndexStore::open()
-            {
-                let _ = idx.ensure_fresh(&providers);
-                if let Ok(events) = evaluate_budget_alerts(
-                    &mut idx,
-                    budget,
-                    &thresholds,
-                    alert_cmd.as_deref(),
-                    notify,
-                ) {
-                    for ev in events.into_iter().filter(|e| e.newly_triggered) {
-                        eprintln!(
-                            "{} {} crossed {:.0}% ({:.1}% used: {} / {}, projected {})",
-                            ui::level_warn("[budget alert]"),
-                            ev.month,
-                            ev.threshold_pct,
-                            ev.used_pct,
-                            ui::fmt_cost(ev.spent_usd),
-                            ui::fmt_cost(ev.budget_usd),
-                            ui::fmt_cost(ev.projected_month_end_usd),
-                        );
-                    }
-                }
-            }
+            poll_watch_alerts(budget, &alerts);
             last_alert_check = Some(Instant::now());
         }
 

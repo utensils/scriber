@@ -135,155 +135,14 @@ impl SessionProvider for AntigravityProvider {
         entry.project_display = file.project_display.clone();
         entry.parent_session_id = file.parent_session_id.clone();
 
-        // Enrich from sibling `conversation_summaries.db` if available (e.g. when
-        // invoked via `--session-dir` without enumerate's summary map).
-        let mut summary_last_modified = None;
-        if let Some(root) = file.path.ancestors().nth(5)
-            && let Some(ref cid) = conv_id
-        {
-            let db_path = root.join("conversation_summaries.db");
-            if let Some(meta) = load_one_summary(&db_path, cid) {
-                if entry.project_display.is_empty() && !meta.workspace_path.is_empty() {
-                    entry.project_display = meta.workspace_path;
-                }
-                if entry.parent_session_id.is_none() {
-                    entry.parent_session_id = meta.parent_id;
-                }
-                summary_last_modified = meta.last_modified;
-                let mut extras = serde_json::Map::new();
-                if !meta.title.is_empty() {
-                    extras.insert("title".to_string(), json!(meta.title));
-                }
-                if !meta.agent_name.is_empty() {
-                    extras.insert("agent_name".to_string(), json!(meta.agent_name));
-                }
-                if !extras.is_empty() {
-                    entry.extras = Some(Value::Object(extras).to_string());
-                }
-            }
-        }
+        let summary_last_modified =
+            enrich_from_summary_db(&mut entry, &file.path, conv_id.as_deref());
 
         let mut seen_files = BTreeSet::new();
         let mut pr_links_seen = BTreeSet::new();
 
         stream_records(&file.path, |record| {
-            let ts_str = record["created_at"].as_str();
-            let parsed_ts = ts_str.and_then(|s| {
-                DateTime::parse_from_rfc3339(s)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc))
-            });
-            let timestamp_ms = parsed_ts.map(|dt| dt.timestamp_millis());
-            if let Some(dt) = parsed_ts {
-                if entry.first_timestamp.is_none_or(|p| dt < p) {
-                    entry.first_timestamp = Some(dt);
-                }
-                if entry.last_timestamp.is_none_or(|p| dt > p) {
-                    entry.last_timestamp = Some(dt);
-                }
-            }
-
-            let source = record["source"].as_str().unwrap_or("");
-            let step_type = record["type"].as_str().unwrap_or("");
-
-            match (source, step_type) {
-                ("USER_EXPLICIT", _) | (_, "USER_INPUT") => {
-                    entry.message_count += 1;
-                    if let Some(content) = record["content"].as_str()
-                        && !content.trim().is_empty()
-                    {
-                        entry.messages.push(MessageForFts {
-                            msg_type: "user".to_string(),
-                            content: content.to_string(),
-                            timestamp_ms,
-                        });
-                    }
-                }
-                ("MODEL", _) => {
-                    let model = record["model"].as_str().filter(|s| !s.is_empty());
-                    if entry.model.is_none()
-                        && let Some(m) = model
-                    {
-                        entry.model = Some(m.to_string());
-                    }
-
-                    let input = record["input_tokens"].as_u64().unwrap_or(0);
-                    let cache_read = record["cache_read_tokens"].as_u64().unwrap_or(0);
-                    let writes = record["cache_creation_tokens"].as_u64();
-                    let cache_write = writes.unwrap_or(0);
-                    let output = record["output_tokens"].as_u64().unwrap_or(0);
-                    // Antigravity reports total prompt input inclusive of cache_read when
-                    // input >= cache_read; preserve exclusive input when input < cache_read.
-                    let net_input = if input >= cache_read {
-                        input - cache_read
-                    } else {
-                        input
-                    };
-
-                    if input > 0 || output > 0 || cache_read > 0 || writes.is_some() {
-                        entry.usage.input_tokens += net_input;
-                        entry.usage.output_tokens += output;
-                        entry.usage.cache_read_tokens += cache_read;
-                        entry.usage.cache_creation_tokens += cache_write;
-
-                        let model_key = model.unwrap_or("unknown").to_string();
-                        let stats = entry.model_usage.entry(model_key).or_default();
-                        stats.usage.input_tokens += net_input;
-                        stats.usage.output_tokens += output;
-                        stats.usage.cache_read_tokens += cache_read;
-                        entry.cache_write_coverage.observe(writes);
-                        stats.cache_write_coverage.observe(writes);
-                        stats.usage.cache_creation_tokens += cache_write;
-                        stats.assistant_message_count += 1;
-                    }
-
-                    if record["thinking"]
-                        .as_str()
-                        .is_some_and(|t| !t.trim().is_empty())
-                    {
-                        entry.thinking_block_count += 1;
-                    }
-
-                    if let Some(calls) = record["tool_calls"].as_array() {
-                        for call in calls {
-                            if let Some(name) = call["name"].as_str().filter(|n| !n.is_empty()) {
-                                entry.tool_names.push(name.to_string());
-                                if matches!(
-                                    name,
-                                    "write_file"
-                                        | "edit_file"
-                                        | "write_to_file"
-                                        | "replace_file_content"
-                                        | "multi_replace_file_content"
-                                ) && let Some(fp) = call["args"]["Path"]
-                                    .as_str()
-                                    .or_else(|| call["args"]["TargetFile"].as_str())
-                                    .or_else(|| call["args"]["path"].as_str())
-                                    .filter(|p| !p.is_empty())
-                                    && seen_files.insert(fp.to_string())
-                                {
-                                    entry.file_paths_modified.push(fp.to_string());
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(content) = record["content"].as_str()
-                        && !content.trim().is_empty()
-                    {
-                        entry.message_count += 1;
-                        entry.messages.push(MessageForFts {
-                            msg_type: "assistant".to_string(),
-                            content: content.to_string(),
-                            timestamp_ms,
-                        });
-                        if looks_like_final_pr_text(content) {
-                            append_github_pr_links(&mut entry, &mut pr_links_seen, content, ts_str);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            apply_antigravity_record(&mut entry, record, &mut seen_files, &mut pr_links_seen);
             true
         })?;
 
@@ -297,6 +156,180 @@ impl SessionProvider for AntigravityProvider {
         }
 
         Ok(entry)
+    }
+}
+
+fn enrich_from_summary_db(
+    entry: &mut ProviderRecord,
+    file_path: &Path,
+    conv_id: Option<&str>,
+) -> Option<DateTime<Utc>> {
+    // Enrich from sibling `conversation_summaries.db` if available (e.g. when
+    // invoked via `--session-dir` without enumerate's summary map).
+    let root = file_path.ancestors().nth(5)?;
+    let cid = conv_id?;
+    let db_path = root.join("conversation_summaries.db");
+    let meta = load_one_summary(&db_path, cid)?;
+    if entry.project_display.is_empty() && !meta.workspace_path.is_empty() {
+        entry.project_display = meta.workspace_path;
+    }
+    if entry.parent_session_id.is_none() {
+        entry.parent_session_id = meta.parent_id;
+    }
+    let mut extras = serde_json::Map::new();
+    if !meta.title.is_empty() {
+        extras.insert("title".to_string(), json!(meta.title));
+    }
+    if !meta.agent_name.is_empty() {
+        extras.insert("agent_name".to_string(), json!(meta.agent_name));
+    }
+    if !extras.is_empty() {
+        entry.extras = Some(Value::Object(extras).to_string());
+    }
+    meta.last_modified
+}
+
+fn apply_antigravity_record(
+    entry: &mut ProviderRecord,
+    record: &Value,
+    seen_files: &mut BTreeSet<String>,
+    pr_links_seen: &mut BTreeSet<String>,
+) {
+    let ts_str = record["created_at"].as_str();
+    let parsed_ts = ts_str.and_then(|s| {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    });
+    let timestamp_ms = parsed_ts.map(|dt| dt.timestamp_millis());
+    if let Some(dt) = parsed_ts {
+        if entry.first_timestamp.is_none_or(|p| dt < p) {
+            entry.first_timestamp = Some(dt);
+        }
+        if entry.last_timestamp.is_none_or(|p| dt > p) {
+            entry.last_timestamp = Some(dt);
+        }
+    }
+
+    let source = record["source"].as_str().unwrap_or("");
+    let step_type = record["type"].as_str().unwrap_or("");
+
+    match (source, step_type) {
+        ("USER_EXPLICIT", _) | (_, "USER_INPUT") => {
+            entry.message_count += 1;
+            if let Some(content) = record["content"].as_str()
+                && !content.trim().is_empty()
+            {
+                entry.messages.push(MessageForFts {
+                    msg_type: "user".to_string(),
+                    content: content.to_string(),
+                    timestamp_ms,
+                });
+            }
+        }
+        ("MODEL", _) => {
+            apply_antigravity_model_record(
+                entry,
+                record,
+                ts_str,
+                timestamp_ms,
+                seen_files,
+                pr_links_seen,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn apply_antigravity_model_record(
+    entry: &mut ProviderRecord,
+    record: &Value,
+    ts_str: Option<&str>,
+    timestamp_ms: Option<i64>,
+    seen_files: &mut BTreeSet<String>,
+    pr_links_seen: &mut BTreeSet<String>,
+) {
+    let model = record["model"].as_str().filter(|s| !s.is_empty());
+    if entry.model.is_none()
+        && let Some(m) = model
+    {
+        entry.model = Some(m.to_string());
+    }
+
+    let input = record["input_tokens"].as_u64().unwrap_or(0);
+    let cache_read = record["cache_read_tokens"].as_u64().unwrap_or(0);
+    let writes = record["cache_creation_tokens"].as_u64();
+    let cache_write = writes.unwrap_or(0);
+    let output = record["output_tokens"].as_u64().unwrap_or(0);
+    // Antigravity reports total prompt input inclusive of cache_read when
+    // input >= cache_read; preserve exclusive input when input < cache_read.
+    let net_input = if input >= cache_read {
+        input - cache_read
+    } else {
+        input
+    };
+
+    if input > 0 || output > 0 || cache_read > 0 || writes.is_some() {
+        entry.usage.input_tokens += net_input;
+        entry.usage.output_tokens += output;
+        entry.usage.cache_read_tokens += cache_read;
+        entry.usage.cache_creation_tokens += cache_write;
+
+        let model_key = model.unwrap_or("unknown").to_string();
+        let stats = entry.model_usage.entry(model_key).or_default();
+        stats.usage.input_tokens += net_input;
+        stats.usage.output_tokens += output;
+        stats.usage.cache_read_tokens += cache_read;
+        entry.cache_write_coverage.observe(writes);
+        stats.cache_write_coverage.observe(writes);
+        stats.usage.cache_creation_tokens += cache_write;
+        stats.assistant_message_count += 1;
+    }
+
+    if record["thinking"]
+        .as_str()
+        .is_some_and(|t| !t.trim().is_empty())
+    {
+        entry.thinking_block_count += 1;
+    }
+
+    if let Some(calls) = record["tool_calls"].as_array() {
+        for call in calls {
+            if let Some(name) = call["name"].as_str().filter(|n| !n.is_empty()) {
+                entry.tool_names.push(name.to_string());
+                if matches!(
+                    name,
+                    "write_file"
+                        | "edit_file"
+                        | "write_to_file"
+                        | "replace_file_content"
+                        | "multi_replace_file_content"
+                ) && let Some(fp) = call["args"]["Path"]
+                    .as_str()
+                    .or_else(|| call["args"]["TargetFile"].as_str())
+                    .or_else(|| call["args"]["path"].as_str())
+                    .map(|p| p.trim().trim_matches('"').trim_matches('\''))
+                    .filter(|p| !p.is_empty())
+                    && seen_files.insert(fp.to_string())
+                {
+                    entry.file_paths_modified.push(fp.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(content) = record["content"].as_str()
+        && !content.trim().is_empty()
+    {
+        entry.message_count += 1;
+        entry.messages.push(MessageForFts {
+            msg_type: "assistant".to_string(),
+            content: content.to_string(),
+            timestamp_ms,
+        });
+        if looks_like_final_pr_text(content) {
+            append_github_pr_links(entry, pr_links_seen, content, ts_str);
+        }
     }
 }
 

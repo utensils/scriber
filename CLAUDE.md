@@ -244,27 +244,33 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
 - `crates/scriber/src/filter.rs` — shared provider/model/date/on-disk filter
   logic. CLI clap types convert into these library filters instead of
   duplicating business rules.
-- `crates/scriber/src/providers/{mod,claude,codex,copilot,copilot_vscode,openclaw,pi,omp,gemini,opencode,cline,antigravity,cursor,goose,zed,kilo,droid,kiro,vibe,crush,openhands,additional}.rs`
+- `crates/scriber/src/providers/{mod,claude,codex,copilot,copilot_vscode,openclaw/,pi,omp,gemini,opencode,cline,antigravity,cursor,goose,zed,kilo,droid,kiro,vibe,crush,openhands,additional}.rs`
   — provider abstraction covering all 21 harnesses. `SessionProvider` + `Provider` enum discover each agent's
   transcripts and normalize them to `ProviderRecord`. `providers/pr.rs` is the
   crate-internal GitHub PR link extractor that populates
   `ProviderRecord::pr_links` (backs `scriber stats --prs`).
-- `crates/scriber/src/project.rs` — 4-layer pure-Rust git-first project/worktree
+- `crates/scriber/src/project/{mod,git,heuristics,tests}.rs` — 4-layer pure-Rust git-first project/worktree
   normalizer (config overrides → `.git` file/dir walk + `remote.origin.url` →
   transcript remote → multi-provider deleted-worktree path heuristics).
+- `crates/scriber/src/remote/{mod,config,specs,ssh,probe,transport,mirror,sync,tests}.rs` — multi-host
+  SSH/rsync remote transcript synchronization (`remotes.json`), strictly acyclic DAG (`specs` →
+  `config` → `ssh` → `probe`/`transport`/`mirror` → `sync`), single-RTT POSIX probe, SQLite
+  WAL-safe snapshotting, and per-host mirror orchestration.
 - `crates/scriber/src/store.rs` — Claude session file discovery, project path
   decoding, and worktree canonicalization. `SessionStore::at(path)` is a
   test-only constructor.
 - `crates/scriber/src/parser.rs` — Claude JSONL transcript parser and
   `SessionStats` accumulator; `stream_records` reads one record at a time.
-- `crates/scriber/src/types.rs` — token usage and pricing math. `cost_for_model`
-  is the single source of truth for computed costs.
-- `crates/scriber/src/index.rs` — `IndexStore` (SQLite via `rusqlite`,
-  bundled), schema migrations, incremental sync, retention, repricing, and
-  query methods. `IndexStore::open_at(path)` is a test-only constructor.
-- `crates/scriber-cli/src/main.rs` — clap parser and dispatch. Pre-parses
-  `--color` before `Cli::parse()` so clap-generated help/errors honor it too.
-  `lib.rs` re-exports the CLI modules so integration tests can use them as a
+- `crates/scriber/src/types/{mod,pricing,matchers,tests_claude,tests_other}.rs` — token usage and
+  pricing math. `cost_for_model` is the single source of truth for computed costs.
+- `crates/scriber/src/index/` — `IndexStore` (SQLite via `rusqlite`, bundled) decomposed into
+  focused modules: `mod.rs`, `types.rs`, `helpers.rs`, `pr_backfill.rs`, `schema.rs`, `migrate.rs`,
+  `reprice.rs`, `sync_ops.rs`, `sync_provider.rs`, `sync_write.rs`, `merge.rs`, `merge_copy.rs`,
+  `iter.rs`, and `queries/{mod,sessions,costs,projects,search,detail,stats,summary,status}.rs`.
+  `IndexStore::open_at(path)` is a test-only constructor.
+- `crates/scriber-cli/src/{main,cli_args,cli_errors}.rs` — clap parser, friendly error/suggestion
+  rendering, completions, and dispatch. Pre-parses `--color` before `Cli::parse()` so clap-generated
+  help/errors honor it too. `lib.rs` re-exports the CLI modules so integration tests can use them as a
   library.
 - `crates/scriber-cli/src/cli.rs` — clap-only `FilterArgs` / `ProviderArg`,
   skill clap types, and conversion into `scriber::filter::ResolvedFilter`.
@@ -274,21 +280,23 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   generate|install`. The committed `.claude/skills/scriber/SKILL.md` is a
   generated artifact (regenerate: `scriber skills generate --target
   claude-code --dir . --force`; a drift-guard test enforces it).
-- `crates/scriber-cli/src/ui.rs` — single home for every presentation concern:
-  palette, table builder, spinner, number formatters, and color choice.
-- `crates/scriber-cli/src/commands/*.rs` — streamlined CLI modules (8 core + 5 system):
-  bare `scriber` (`dashboard`), `projects`, `sessions`, `show` (`session`),
-  `search`, `cost` (with `--by project|model|provider|session|day|week`,
-  `--budget`, `--plan`), `stats` (`summary`/`tools`/`--canonical`/`files`/`prs`/
-  `turns`/`timeline`/`activity`), `export`, `sync` (with read-only `--status`/
-  `--deep`, `--merge <db>`, `--prune`, `--vacuum`, `--rebuild`), plus System
-  commands `mcp`, `watch` (with `--check-alerts`/`--alert-cmd`/`--notify`),
-  `skills`, `completions`, and `update`.
-- `crates/scriber/tests/*.rs` — library and index/provider integration tests,
-  including API facade coverage and dependency hygiene.
-- `crates/scriber-cli/tests/*.rs` — end-to-end subprocess, completions, and
-  skill-template tests. `CARGO_BIN_EXE_scriber` stays valid because the binary
-  target is still named `scriber`.
+- `crates/scriber-cli/src/ui/{mod,table,table_cell,text,format,widgets,tests}.rs` — single home
+  for every presentation concern: responsive `SmartTable` layout, palette, spinner, compact number
+  formatters, pipe-safe rendering, and color choice.
+- `crates/scriber-cli/src/commands/` — streamlined CLI modules (8 core + 5 system):
+  bare `scriber` (`dashboard`), `projects`, `sessions`, `show` (`session/`),
+  `search/` (`mod`, `render`), `cost/` (with `--by project|model|provider|host|session|day|week`,
+  `--budget`, `--plan`), `stats` (`summary/`/`tools`/`--canonical`/`files`/`prs`/
+  `turns`/`timeline`/`activity`), `export`, `sync/` (with read-only `--status`/
+  `--deep`, `--remote`, `--merge <db>`, `--prune`, `--vacuum`, `--rebuild`), plus System
+  commands `mcp/` (`mod`, `tools`), `watch` (with `--check-alerts`/`--alert-cmd`/`--notify`),
+  `skills`, `completions`, and `update/`.
+- `crates/scriber/tests/` — library, index, provider, retention, multi-host, and
+  `architecture_guardrails_tests/` integration suites (large suites use `tests/<suite>/main.rs`
+  with domain submodules).
+- `crates/scriber-cli/tests/` — end-to-end subprocess (`cli_tests/main.rs` + domain submodules),
+  completions, custom sources, migration, UI layout, and skill-template tests. `CARGO_BIN_EXE_scriber`
+  stays valid because the binary target is still named `scriber`.
 
 ### Key invariants
 
@@ -300,14 +308,24 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   reporting spans every provider whose root exists (`providers::enabled_default()`).
   Filtering happens at query time (`--provider`), never at sync time — the index
   always holds everything available.
-- **Schema v12 + zstd-compressed messages & contentless FTS5.** `messages` stores
-  zstd-compressed blobs (`content_zstd`) paired with a contentless FTS5 table
-  (`content='', contentless_delete=1`) and `AFTER DELETE` trigger; `sessions`
-  stores `raw_cwd`, `worktree_name`, and `repo_remote`. `IndexStore::open_at`
-  takes a fast read-only check path when schema/revisions/pricing overrides are
-  current; ingestion uses bounded parallel waves (256 files/wave) and
-  `BEGIN IMMEDIATE` transactions. `IndexStore::merge_from` supports read-only
-  multi-machine merging from v9+ and legacy v5–v8 databases.
+- **Schema v14 + materialized session rollups, covering indexes, & contentless FTS5.**
+  `messages` stores zstd-compressed blobs (`content_zstd`) paired with a contentless FTS5 table
+  (`content='', contentless_delete=1`) and `AFTER DELETE` trigger; `sessions` stores `raw_cwd`,
+  `worktree_name`, `repo_remote`, `host`, `is_usage_primary`, `logical_session_key`, and
+  trigger-maintained per-session token/cost/coverage/model rollups (`trg_tu_ai`/`au`/`ad`,
+  `trg_sessions_lsk_ai`/`au`) backed by covering indexes (`idx_sessions_active_primary`,
+  `idx_sessions_active_ts`, `idx_sessions_active_sid`, `idx_token_usage_covering`, and
+  per-derived-table covering indexes with superseded prefix indexes removed). `IndexStore::open_at`
+  takes a fast read-only check path when schema/triggers/revisions/pricing overrides are current;
+  `sync --status --deep` runs `check_rollup_drift()` to verify rollup integrity; ingestion uses
+  bounded parallel waves (256 files/wave) and `BEGIN IMMEDIATE` transactions. `IndexStore::merge_from`
+  supports read-only multi-machine merging from v9+ and legacy v5–v8 databases.
+- **Hard architecture & complexity guardrails (zero allowlist).**
+  - Every `.rs` file under `crates/` must stay `<= 800` lines, enforced automatically by
+    `crates/scriber/tests/architecture_guardrails_tests/` alongside production-SQL
+    `EXPLAIN QUERY PLAN` assertions (pre- and post-`ANALYZE`) and trigger/rollup invariants.
+  - `[workspace.lints.clippy]` denies `too_many_lines` (`<= 150` lines) and `cognitive_complexity`
+    (`<= 30`) via `clippy.toml` across every library, binary, and test target in the workspace.
 - **Cache writes** keep numeric `cache_creation_tokens` separate from
   `cache_write_coverage`. Normal sync backfills nullable legacy counters from
   matching sources without rewriting messages or provider costs.
@@ -322,17 +340,17 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   which append `sql_predicates(alias)`. Don't hand-roll provider/date
   predicates in a command.
 - **Worktree aggregation**: always key on `canonical_project_path(&decoded)` when grouping by project, and use `display_project_name` for user-facing labels (renders worktree sessions as `"projectname (worktree)"`).
-- **Pricing math lives in `types.rs`**. Do not inline per-token multipliers in commands — call `TokenUsage::cost_for_model` (Claude, GPT-6, GPT-5.6, legacy GPT, supported Gemini, and Grok 4.x tiers). Providers reporting their own cost set `embedded_cost`, which the insert loop stores with `cost_source='provider'` (everything else is `'computed'`). Copilot is premium-request billed, so its computed USD is an API-equivalent estimate (premium-request counts live in `sessions.extras`); VS Code Copilot Chat stores no token counts and indexes at $0.
+- **Pricing math lives in `types/` (`types/pricing.rs`)**. Do not inline per-token multipliers in commands — call `TokenUsage::cost_for_model` (Claude, GPT-6, GPT-5.6, legacy GPT, supported Gemini, and Grok 4.x tiers). Providers reporting their own cost set `embedded_cost`, which the insert loop stores with `cost_source='provider'` (everything else is `'computed'`). Copilot is premium-request billed, so its computed USD is an API-equivalent estimate (premium-request counts live in `sessions.extras`); VS Code Copilot Chat stores no token counts and indexes at $0.
 - Claude `usage.speed="fast"` is priced per tagged token subset through `TokenUsage::cost_with_fast_usage`; preserve `ModelSessionStats::fast_usage` and the stored `token_usage.fast_usage` JSON when aggregating or repricing. Codex speed is not inferred from current configuration. Codex own rollout UUIDs are billing identities; `parent_session_id` is ancestry only.
-- **Stored costs are repriced automatically.** `cost_usd` is materialized at ingest, so changing `cost_for_model` would leave old rows stale. When you change the rate card, bump `PRICING_REVISION` (`index.rs`): the next open reprices every `cost_source='computed'` row in place via `reprice_computed_costs` (keyed on the `pricing_revision` meta value, runs once per bump). `'provider'` rows are never touched. This is the non-destructive way to refresh retained/archived rows — unlike `index --force`, which drops them.
+- **Stored costs are repriced automatically.** `cost_usd` is materialized at ingest, so changing `cost_for_model` would leave old rows stale. When you change the rate card, bump `PRICING_REVISION` (`index/helpers.rs`): the next open reprices every `cost_source='computed'` row in place via `reprice_computed_costs` (keyed on the `pricing_revision` meta value, runs once per bump). `'provider'` rows are never touched. This is the non-destructive way to refresh retained/archived rows — unlike `sync --rebuild`, which drops them. Use `sync --repair-rollups` to non-destructively recompute materialized rollups from `token_usage`.
 
 ### Adding a new subcommand
 
-1. Add a `Commands::Foo { … }` variant in `crates/scriber-cli/src/main.rs` and a dispatch arm.
-2. Create `crates/scriber-cli/src/commands/foo.rs` with `pub fn run(...) -> anyhow::Result<()>` and register it in `crates/scriber-cli/src/commands/mod.rs`.
-3. If the command reads aggregated data, add a query method to `IndexStore` and an `--no-index` fallback that uses `parser::parse_session` over `SessionStore::all_session_files`.
-4. Support `--json` output for machine-readable results. For human output use `ui::table()`, `ui::header(...)`, `ui::right_align(...)`, and the `cell_*` / palette helpers — **never** call `comfy-table` or `owo-colors` directly from a command module.
-5. Add an end-to-end case to `crates/scriber-cli/tests/cli_tests.rs` covering both the indexed path and (if applicable) the `--no-index` fallback, plus JSON output shape.
+1. Add a `Commands::Foo { … }` variant in `crates/scriber-cli/src/cli_args.rs` and a dispatch arm in `crates/scriber-cli/src/main.rs`.
+2. Create `crates/scriber-cli/src/commands/foo.rs` (or `foo/mod.rs`) with `pub fn run(...) -> anyhow::Result<()>` and register it in `crates/scriber-cli/src/commands/mod.rs`.
+3. If the command reads aggregated data, add a query method to `crates/scriber/src/index/queries/` and an `--no-index` fallback that uses `parser::parse_session` over `SessionStore::all_session_files`.
+4. Support `--json` output for machine-readable results. For human output use `ui::SmartTable`, `ui::Col`, `ui::SmartCell`, and the semantic palette helpers — **never** call `owo-colors` directly from a command module.
+5. Add an end-to-end case to `crates/scriber-cli/tests/cli_tests/` covering both the indexed path and (if applicable) the `--no-index` fallback, plus JSON output shape.
 
 ## Conventions
 

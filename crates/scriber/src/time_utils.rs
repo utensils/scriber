@@ -1,3 +1,5 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use chrono::{Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 
 pub fn local_day_start_ms(date: NaiveDate) -> i64 {
@@ -8,4 +10,11 @@ pub fn local_day_start_ms(date: NaiveDate) -> i64 {
         LocalResult::Ambiguous(a, b) => a.min(b).timestamp_millis(),
         LocalResult::None => local_midnight.and_utc().timestamp_millis(),
     }
+}
+
+pub(crate) fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }

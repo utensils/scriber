@@ -1,0 +1,7 @@
+# Architecture & complexity guardrails for scriber (issue #123).
+# Combined with the hard 800-LOC per-file cap enforced in
+# `crates/scriber/tests/architecture_guardrails_tests/`, these thresholds keep
+# functions, types, and modules focused and reviewable.
+too-many-lines-threshold = 150
+cognitive-complexity-threshold = 30
+type-complexity-threshold = 250

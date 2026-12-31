@@ -46,6 +46,17 @@ pub fn normalize_host_name(raw: &str) -> Result<String> {
     Ok(stripped.to_string())
 }
 
+/// Normalize and validate a remote host label, rejecting reserved aliases
+/// (`"local"` and `"all"`). Lives in the crate root so `index` and `remote`
+/// stay acyclic.
+pub fn normalize_remote_host_label(raw: &str) -> anyhow::Result<String> {
+    let norm = normalize_host_name(raw)?;
+    if matches!(norm.as_str(), "local" | "all") {
+        anyhow::bail!("remote host label cannot be {norm:?}");
+    }
+    Ok(norm)
+}
+
 /// Best-effort local OS hostname, cached for the process lifetime.
 pub fn detect_os_hostname() -> String {
     static DETECTED: OnceLock<String> = OnceLock::new();

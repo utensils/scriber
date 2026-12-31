@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use chrono::{Datelike, Local, NaiveTime, TimeZone, Timelike, Utc};
 
 use crate::cli::ResolvedFilter;
-use crate::ui;
+use crate::ui::{self, Col, SmartCell, SmartTable, Style};
 use scriber::providers::enabled_default;
 use scriber::time_utils::local_day_start_ms;
 
@@ -25,6 +25,7 @@ pub fn run(monthly: f64, project: Option<&str>, json: bool, filter: &ResolvedFil
     let period_end = scoped.until_ms.map(date_from_ms).unwrap_or(today);
     let days_elapsed = (period_end - period_start).num_days().max(0) + 1;
     let days_in_month = days_in_month(period_end.year(), period_end.month()) as i64;
+    let days_left = (days_in_month - days_elapsed).max(0);
 
     let totals = idx.query_spend_totals(project, &scoped)?;
     let spent = totals.total_cost;
@@ -56,21 +57,87 @@ pub fn run(monthly: f64, project: Option<&str>, json: bool, filter: &ResolvedFil
         return Ok(());
     }
 
-    let mut table = ui::table();
-    table.set_header(ui::header([
-        "Budget",
-        "Spent",
-        "Remaining",
-        "Used",
-        "Projected",
-    ]));
-    ui::right_align(&mut table, &[0, 1, 2, 3, 4]);
-    table.add_row([
-        ui::cell_cost(monthly),
-        ui::cell_cost(spent),
-        ui::cell_cost(remaining),
-        ui::cell_plain(format!("{pct:.1}%")),
-        ui::cell_cost(projected),
+    let expected_to_date = if days_in_month > 0 {
+        monthly * (days_elapsed as f64 / days_in_month as f64).min(1.0)
+    } else {
+        monthly
+    };
+    let elapsed_pct = if days_in_month > 0 {
+        (days_elapsed as f64 / days_in_month as f64 * 100.0).min(100.0)
+    } else {
+        100.0
+    };
+
+    let (verdict, bar_style, pct_style) = if pct >= 100.0 {
+        (ui::bad_bold("OVER BUDGET"), Style::Bad, Style::BadBold)
+    } else if pct >= 80.0 || projected > monthly {
+        (ui::warn_bold("WATCH"), Style::Warn, Style::WarnBold)
+    } else {
+        (ui::good_bold("ON TRACK"), Style::Good, Style::GoodBold)
+    };
+
+    let sess_n = totals.total_sessions as u64;
+    let period_label = if period_start.day() == 1
+        && period_start.year() == period_end.year()
+        && period_start.month() == period_end.month()
+    {
+        format!(
+            "{} · day {days_elapsed}/{days_in_month} ({elapsed_pct:.0}% elapsed · {days_left}d left) · {} {}",
+            period_start.format("%B %Y"),
+            ui::fmt_count(sess_n),
+            ui::plural(sess_n, "session", "sessions"),
+        )
+    } else {
+        format!(
+            "{period_start} → {period_end} ({days_elapsed}d) · {} {}",
+            ui::fmt_count(sess_n),
+            ui::plural(sess_n, "session", "sessions"),
+        )
+    };
+
+    println!("{}  {verdict}", ui::section_title("Monthly Budget"));
+    ui::print_note_wrapped(&period_label);
+
+    let pace_label = if pct >= 200.0 {
+        format!("{:.0}× monthly budget", spent / monthly)
+    } else {
+        format!("{} of monthly budget", ui::fmt_percent(pct))
+    };
+    let styled_pace = match pct_style {
+        Style::BadBold => ui::bad_bold(&pace_label),
+        Style::WarnBold => ui::warn_bold(&pace_label),
+        _ => ui::good_bold(&pace_label),
+    };
+    if ui::is_piped() {
+        println!("{styled_pace}");
+    } else {
+        let bar = ui::progress_bar(pct / 100.0, 24, bar_style);
+        println!("{bar}  {styled_pace}");
+    }
+    println!();
+
+    let proj_cell = if projected > monthly {
+        SmartCell::styled(ui::fmt_cost(projected), Style::BadBold)
+    } else if projected > monthly * 0.9 {
+        SmartCell::styled(ui::fmt_cost(projected), Style::WarnBold)
+    } else {
+        SmartCell::cost(projected)
+    };
+
+    let mut table = SmartTable::new(vec![
+        Col::fixed_right("Budget"),
+        Col::fixed_right("Expected").priority(1),
+        Col::fixed_right("Spent"),
+        Col::fixed_right("Remaining"),
+        Col::fixed_right("Projected"),
+    ]);
+    let spent_cell = SmartCell::styled(ui::fmt_cost(spent), pct_style);
+    table.add_row(vec![
+        SmartCell::plain(ui::fmt_cost(monthly)),
+        SmartCell::dim(ui::fmt_cost(expected_to_date)),
+        spent_cell,
+        SmartCell::cost_signed(remaining),
+        proj_cell,
     ]);
     println!("{table}");
     Ok(())

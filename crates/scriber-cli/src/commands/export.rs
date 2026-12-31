@@ -53,7 +53,10 @@ pub fn run(
     let matching = find_matching_sessions(&all_files, selector);
 
     if matching.is_empty() {
-        anyhow::bail!("no sessions found matching {:?}", selector);
+        anyhow::bail!(
+            "no sessions found matching {:?}\n\nTry 'scriber sessions' or 'scriber search <query>' to find a session.",
+            selector
+        );
     }
 
     let mut buf = Vec::new();

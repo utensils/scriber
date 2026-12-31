@@ -207,7 +207,31 @@ impl ResolvedFilter {
         alias: &str,
         local_host: &str,
     ) -> (String, Vec<SqlValue>) {
-        let mut sql = format!(" AND {alias}.superseded_by IS NULL");
+        self.build_sql_predicates(alias, local_host, false)
+    }
+
+    /// Like [`Self::sql_predicates_for_local_host`], but keeps superseded
+    /// physical aliases in scope (used by destructive pruning so removing a
+    /// canonical copy never resurrects an older alias).
+    pub(crate) fn sql_predicates_including_superseded(
+        &self,
+        alias: &str,
+        local_host: &str,
+    ) -> (String, Vec<SqlValue>) {
+        self.build_sql_predicates(alias, local_host, true)
+    }
+
+    fn build_sql_predicates(
+        &self,
+        alias: &str,
+        local_host: &str,
+        include_superseded: bool,
+    ) -> (String, Vec<SqlValue>) {
+        let mut sql = if include_superseded {
+            String::new()
+        } else {
+            format!(" AND {alias}.superseded_by IS NULL")
+        };
         let mut params: Vec<SqlValue> = Vec::new();
 
         if !self.providers.is_empty() {
@@ -230,11 +254,15 @@ impl ResolvedFilter {
             params.extend(match_values.into_iter().map(SqlValue::Text));
         }
         if let Some(since) = self.since_ms {
-            sql.push_str(&format!(" AND {alias}.first_timestamp >= ?"));
+            sql.push_str(&format!(
+                " AND COALESCE({alias}.last_timestamp, {alias}.first_timestamp) >= ?"
+            ));
             params.push(SqlValue::Integer(since));
         }
         if let Some(until) = self.until_ms {
-            sql.push_str(&format!(" AND {alias}.first_timestamp <= ?"));
+            sql.push_str(&format!(
+                " AND COALESCE({alias}.last_timestamp, {alias}.first_timestamp) <= ?"
+            ));
             params.push(SqlValue::Integer(until));
         }
         if let Some(model) = &self.model {
@@ -261,14 +289,17 @@ impl ResolvedFilter {
         if self.on_disk_only && archived {
             return false;
         }
-        let first_ms = stats.first_timestamp.map(|d| d.timestamp_millis());
+        let activity_ms = stats
+            .last_timestamp
+            .or(stats.first_timestamp)
+            .map(|d| d.timestamp_millis());
         if let Some(since) = self.since_ms
-            && first_ms.is_none_or(|ts| ts < since)
+            && activity_ms.is_none_or(|ts| ts < since)
         {
             return false;
         }
         if let Some(until) = self.until_ms
-            && first_ms.is_none_or(|ts| ts > until)
+            && activity_ms.is_none_or(|ts| ts > until)
         {
             return false;
         }
@@ -315,8 +346,8 @@ pub fn parse_when(value: &str, end_of_day: bool) -> Result<i64> {
 }
 
 fn parse_named_when(v: &str, end_of_day: bool) -> Option<i64> {
-    use chrono::Datelike;
-    let today = Utc::now().date_naive();
+    use chrono::{Datelike, Local};
+    let today = Local::now().date_naive();
     let date = match v.to_ascii_lowercase().as_str() {
         "today" => today,
         "yesterday" => today - Duration::days(1),
@@ -329,12 +360,12 @@ fn parse_named_when(v: &str, end_of_day: bool) -> Option<i64> {
         }
         _ => return None,
     };
-    let time = if end_of_day {
-        NaiveTime::from_hms_milli_opt(23, 59, 59, 999).unwrap()
+    if end_of_day {
+        let next_start = crate::time_utils::local_day_start_ms(date + Duration::days(1));
+        Some(next_start - 1)
     } else {
-        NaiveTime::from_hms_opt(0, 0, 0).unwrap()
-    };
-    Some(date.and_time(time).and_utc().timestamp_millis())
+        Some(crate::time_utils::local_day_start_ms(date))
+    }
 }
 
 fn parse_relative(v: &str) -> Option<i64> {
@@ -407,7 +438,7 @@ mod tests {
         };
         let (sql, params) = f.sql_predicates("s");
         assert!(sql.contains("s.provider IN (?, ?)"));
-        assert!(sql.contains("s.first_timestamp >= ?"));
+        assert!(sql.contains("COALESCE(s.last_timestamp, s.first_timestamp) >= ?"));
         assert!(sql.contains("s.present_on_disk = 1"));
         assert_eq!(params.len(), 3);
     }

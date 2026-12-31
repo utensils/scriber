@@ -166,88 +166,20 @@ impl SessionProvider for ZedProvider {
             .and_then(|n| n.to_str())
             .context("missing Zed thread id")?;
         let conn = open_ro(db).context("opening Zed threads.db")?;
-        let cols = table_columns(&conn, "threads");
-        let parent_expr = if cols.contains("parent_id") {
-            "parent_id"
-        } else {
-            "NULL"
-        };
-        let folder_expr = if cols.contains("folder_paths") {
-            "folder_paths"
-        } else {
-            "NULL"
-        };
-        let created_expr = if cols.contains("created_at") {
-            "created_at"
-        } else {
-            "NULL"
-        };
-        struct ZedThreadRow {
-            summary: String,
-            updated_at: String,
-            data_type: String,
-            data: Vec<u8>,
-            parent_id: Option<String>,
-            folder_paths: Option<String>,
-            created_at: Option<String>,
-        }
-        let sql = format!(
-            "SELECT COALESCE(summary, ''), COALESCE(updated_at, ''), COALESCE(data_type, 'json'),
-                    CAST(data AS BLOB), {parent_expr}, {folder_expr}, {created_expr}
-             FROM threads WHERE id = ?1"
-        );
-        let ZedThreadRow {
-            summary,
-            updated_at,
-            data_type,
-            data,
-            parent_id,
-            folder_paths,
-            created_at,
-        } = conn.query_row(&sql, params![id], |r| {
-            Ok(ZedThreadRow {
-                summary: r.get(0).unwrap_or_default(),
-                updated_at: r.get(1).unwrap_or_default(),
-                data_type: r.get(2).unwrap_or_default(),
-                data: r.get(3).unwrap_or_default(),
-                parent_id: r.get(4).unwrap_or(None),
-                folder_paths: r.get(5).unwrap_or(None),
-                created_at: r.get(6).unwrap_or(None),
-            })
-        })?;
-
-        let json_bytes = if data_type.eq_ignore_ascii_case("zstd") {
-            let decoder = zstd::stream::read::Decoder::new(data.as_slice())?;
-            let mut out = Vec::new();
-            decoder
-                .take(MAX_ZED_THREAD_BYTES + 1)
-                .read_to_end(&mut out)?;
-            if out.len() as u64 > MAX_ZED_THREAD_BYTES {
-                bail!(
-                    "Zed thread {id} exceeds maximum decompressed size ({MAX_ZED_THREAD_BYTES} bytes)"
-                );
-            }
-            out
-        } else {
-            if data.len() as u64 > MAX_ZED_THREAD_BYTES {
-                bail!(
-                    "Zed thread {id} exceeds maximum payload size ({MAX_ZED_THREAD_BYTES} bytes)"
-                );
-            }
-            data
-        };
-        let payload: Value = serde_json::from_slice(&json_bytes)?;
+        let row = load_zed_thread_row(&conn, id)?;
+        let payload = decode_zed_payload(id, &row.data_type, row.data)?;
 
         let mut entry = ProviderRecord {
             session_id: Some(id.to_string()),
             source_key: Some(id.to_string()),
-            parent_session_id: parent_id.filter(|p| !p.is_empty()),
-            project_display: first_folder_path(folder_paths.as_deref()),
-            first_timestamp: created_at
+            parent_session_id: row.parent_id.filter(|p| !p.is_empty()),
+            project_display: first_folder_path(row.folder_paths.as_deref()),
+            first_timestamp: row
+                .created_at
                 .as_deref()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.with_timezone(&Utc)),
-            last_timestamp: DateTime::parse_from_rfc3339(&updated_at)
+            last_timestamp: DateTime::parse_from_rfc3339(&row.updated_at)
                 .ok()
                 .map(|d| d.with_timezone(&Utc)),
             ..Default::default()
@@ -281,48 +213,11 @@ impl SessionProvider for ZedProvider {
         }
 
         if let Some(messages) = payload["messages"].as_array() {
-            let fallback_ts = entry.last_timestamp.map(|d| d.timestamp_millis());
-            for msg in messages {
-                let (role, body) = if let Some(u) = msg.get("User") {
-                    ("user", u)
-                } else if let Some(a) = msg.get("Agent") {
-                    ("assistant", a)
-                } else if let Some(r) = msg["role"].as_str() {
-                    (if r == "user" { "user" } else { "assistant" }, msg)
-                } else {
-                    continue;
-                };
-                entry.message_count += 1;
-                let mut texts = Vec::new();
-                if let Some(arr) = body["content"].as_array() {
-                    for item in arr {
-                        if let Some(t) = item["Text"].as_str().or_else(|| item["text"].as_str())
-                            && !t.trim().is_empty()
-                        {
-                            texts.push(t.to_string());
-                        } else if let Some(tu) = item.get("ToolUse") {
-                            if let Some(name) = tu["name"].as_str().filter(|s| !s.is_empty()) {
-                                entry.tool_names.push(name.to_string());
-                            }
-                        } else if item.get("Thinking").is_some() {
-                            entry.thinking_block_count += 1;
-                        }
-                    }
-                } else if let Some(t) = body["content"].as_str().filter(|s| !s.trim().is_empty()) {
-                    texts.push(t.to_string());
-                }
-                if !texts.is_empty() {
-                    entry.messages.push(MessageForFts {
-                        msg_type: role.to_string(),
-                        content: texts.join("\n"),
-                        timestamp_ms: fallback_ts,
-                    });
-                }
-            }
+            apply_zed_messages(&mut entry, messages);
         }
 
-        if !summary.is_empty() {
-            entry.extras = Some(json!({ "title": summary }).to_string());
+        if !row.summary.is_empty() {
+            entry.extras = Some(json!({ "title": row.summary }).to_string());
         }
         if entry.duration_ms == 0
             && let (Some(first), Some(last)) = (entry.first_timestamp, entry.last_timestamp)
@@ -330,6 +225,114 @@ impl SessionProvider for ZedProvider {
             entry.duration_ms = last.signed_duration_since(first).num_milliseconds().max(0) as u64;
         }
         Ok(entry)
+    }
+}
+
+struct ZedThreadRow {
+    summary: String,
+    updated_at: String,
+    data_type: String,
+    data: Vec<u8>,
+    parent_id: Option<String>,
+    folder_paths: Option<String>,
+    created_at: Option<String>,
+}
+
+fn load_zed_thread_row(conn: &Connection, id: &str) -> Result<ZedThreadRow> {
+    let cols = table_columns(conn, "threads");
+    let parent_expr = if cols.contains("parent_id") {
+        "parent_id"
+    } else {
+        "NULL"
+    };
+    let folder_expr = if cols.contains("folder_paths") {
+        "folder_paths"
+    } else {
+        "NULL"
+    };
+    let created_expr = if cols.contains("created_at") {
+        "created_at"
+    } else {
+        "NULL"
+    };
+    let sql = format!(
+        "SELECT COALESCE(summary, ''), COALESCE(updated_at, ''), COALESCE(data_type, 'json'),
+                CAST(data AS BLOB), {parent_expr}, {folder_expr}, {created_expr}
+         FROM threads WHERE id = ?1"
+    );
+    Ok(conn.query_row(&sql, params![id], |r| {
+        Ok(ZedThreadRow {
+            summary: r.get(0).unwrap_or_default(),
+            updated_at: r.get(1).unwrap_or_default(),
+            data_type: r.get(2).unwrap_or_default(),
+            data: r.get(3).unwrap_or_default(),
+            parent_id: r.get(4).unwrap_or(None),
+            folder_paths: r.get(5).unwrap_or(None),
+            created_at: r.get(6).unwrap_or(None),
+        })
+    })?)
+}
+
+fn decode_zed_payload(id: &str, data_type: &str, data: Vec<u8>) -> Result<Value> {
+    let json_bytes = if data_type.eq_ignore_ascii_case("zstd") {
+        let decoder = zstd::stream::read::Decoder::new(data.as_slice())?;
+        let mut out = Vec::new();
+        decoder
+            .take(MAX_ZED_THREAD_BYTES + 1)
+            .read_to_end(&mut out)?;
+        if out.len() as u64 > MAX_ZED_THREAD_BYTES {
+            bail!(
+                "Zed thread {id} exceeds maximum decompressed size ({MAX_ZED_THREAD_BYTES} bytes)"
+            );
+        }
+        out
+    } else {
+        if data.len() as u64 > MAX_ZED_THREAD_BYTES {
+            bail!("Zed thread {id} exceeds maximum payload size ({MAX_ZED_THREAD_BYTES} bytes)");
+        }
+        data
+    };
+    Ok(serde_json::from_slice(&json_bytes)?)
+}
+
+fn apply_zed_messages(entry: &mut ProviderRecord, messages: &[Value]) {
+    let fallback_ts = entry.last_timestamp.map(|d| d.timestamp_millis());
+    for msg in messages {
+        let (role, body) = if let Some(u) = msg.get("User") {
+            ("user", u)
+        } else if let Some(a) = msg.get("Agent") {
+            ("assistant", a)
+        } else if let Some(r) = msg["role"].as_str() {
+            (if r == "user" { "user" } else { "assistant" }, msg)
+        } else {
+            continue;
+        };
+        entry.message_count += 1;
+        let mut texts = Vec::new();
+        if let Some(arr) = body["content"].as_array() {
+            for item in arr {
+                if let Some(t) = item["Text"].as_str().or_else(|| item["text"].as_str())
+                    && !t.trim().is_empty()
+                {
+                    texts.push(t.to_string());
+                } else if let Some(tu) = item.get("ToolUse") {
+                    if let Some(name) = tu["name"].as_str().filter(|s| !s.is_empty()) {
+                        entry.tool_names.push(name.to_string());
+                    }
+                } else if item.get("Thinking").is_some() {
+                    entry.thinking_block_count += 1;
+                }
+            }
+        } else if let Some(t) = body["content"].as_str().filter(|s| !s.trim().is_empty()) {
+            texts.push(t.to_string());
+        }
+        if !texts.is_empty() {
+            entry.messages.push(MessageForFts {
+                msg_type: role.to_string(),
+                content: texts.join("\n"),
+                timestamp_ms: fallback_ts,
+            });
+        }
     }
 }
 

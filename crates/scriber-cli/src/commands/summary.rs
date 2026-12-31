@@ -423,41 +423,13 @@ fn has_tool_aliases(tools: &[(String, u64)]) -> bool {
 fn run_indexed(json: bool, canonical: bool, plan: Plan, filter: &ResolvedFilter) -> Result<()> {
     let providers = enabled_default()?;
     let idx = open_fresh_index(&providers)?;
-    let mut data = idx.query_summary(filter)?;
     // Canonicalize tools and stop reasons for human display by default so
     // `Bash`/`bash`/`exec` and `tool_use`/`toolUse` don't duplicate top-5 slots.
+    // Pass `canonical_tools_and_stops` + `include_raw_top_projects: json` into
+    // `query_summary_with_options` so we scan `tool_calls`, `stop_reasons`, and
+    // `sessions` only ONCE instead of twice.
     let effective_canonical = canonical || !json;
-    if effective_canonical {
-        let all_tools = idx.query_all_tools_aggregate(None, filter)?;
-        let mut grouped: HashMap<&'static str, i64> = HashMap::new();
-        for row in all_tools {
-            *grouped
-                .entry(canonical_tool_name(&row.tool_name))
-                .or_insert(0) += row.count;
-        }
-        let mut top_tools: Vec<(String, i64)> = grouped
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
-        top_tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        top_tools.truncate(5);
-        data.top_tools = top_tools;
-
-        let all_stops = idx.query_stop_reasons_aggregate(filter)?;
-        let mut grouped_stops: HashMap<&'static str, i64> = HashMap::new();
-        for (reason, count) in all_stops {
-            *grouped_stops
-                .entry(canonical_stop_reason(&reason))
-                .or_insert(0) += count;
-        }
-        let mut top_stops: Vec<(String, i64)> = grouped_stops
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
-        top_stops.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        top_stops.truncate(5);
-        data.top_stop_reasons = top_stops;
-    }
+    let data = idx.query_summary_with_options(filter, effective_canonical, json)?;
 
     if json {
         let mut out = serde_json::json!({
@@ -507,26 +479,49 @@ fn run_indexed(json: bool, canonical: bool, plan: Plan, filter: &ResolvedFilter)
         return Ok(());
     }
 
-    // Use the exact same canonical cross-host/worktree project rollup as
-    // `scriber projects` so Top Projects always has 5 full rows and session
-    // counts agree identically across `stats`, `projects`, and `cost`.
-    let mut rolled =
-        crate::commands::projects::rollup_projects(idx.query_projects(None, filter, usize::MAX)?);
-    rolled.sort_by(|a, b| {
-        b.session_count
-            .cmp(&a.session_count)
-            .then_with(|| {
-                b.cost_usd
-                    .partial_cmp(&a.cost_usd)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| a.display_name.cmp(&b.display_name))
-    });
-    let top_projects_rolled: Vec<(String, u64)> = rolled
-        .into_iter()
-        .take(5)
-        .map(|p| (p.display_name, p.session_count as u64))
-        .collect();
+    // Lightweight session-count rollup (no token_usage/worktrees join) so
+    // `stats` Top Projects matches `projects` canonical names in ~15ms.
+    let raw_counts = idx.query_project_session_counts(filter)?;
+    let mut basename_to_canonical: HashMap<String, Option<String>> = HashMap::new();
+    for (proj, remote, _) in &raw_counts {
+        let key = ui::canonical_repo_key(proj, remote.as_deref());
+        if key.starts_with("basename:") {
+            continue;
+        }
+        if let Some((_, repo)) = key.rsplit_once('/') {
+            let repo_key = repo.to_string();
+            match basename_to_canonical.get(&repo_key) {
+                None => {
+                    basename_to_canonical.insert(repo_key, Some(key));
+                }
+                Some(Some(existing)) if existing != &key => {
+                    basename_to_canonical.insert(repo_key, None);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut proj_merged: HashMap<String, (String, u64)> = HashMap::new();
+    for (proj, remote, cnt) in raw_counts {
+        let raw_key = ui::canonical_repo_key(&proj, remote.as_deref());
+        let group_key = if let Some(base) = raw_key.strip_prefix("basename:") {
+            basename_to_canonical
+                .get(base)
+                .and_then(|v| v.clone())
+                .unwrap_or(raw_key)
+        } else {
+            raw_key
+        };
+        let nice = ui::smart_project(&proj, remote.as_deref());
+        let entry = proj_merged.entry(group_key).or_insert((nice.clone(), 0));
+        if entry.0.contains("(wt:") && !nice.contains("(wt:") {
+            entry.0 = nice;
+        }
+        entry.1 += cnt.max(0) as u64;
+    }
+    let mut top_projects_rolled: Vec<(String, u64)> = proj_merged.into_values().collect();
+    top_projects_rolled.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_projects_rolled.truncate(5);
 
     let render = SummaryRenderData {
         total_sessions: data.total_sessions as u64,

@@ -35,7 +35,7 @@ fn looks_like_session_id_prefix(selector: &str) -> bool {
 }
 
 const STALE_SECS: u64 = 300;
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const CLAUDEX_TWIN_DEDUP_REVISION: i64 = 1;
 
 // Count legacy usage rows only, excluding the empty side of LEFT JOINs.
@@ -100,28 +100,6 @@ const CORRUPT_EPOCH_DURATION_THRESHOLD_MS: i64 = 1_000_000_000_000;
 /// so machines *with* Cursor still reparse on-disk composers and recover accurate
 /// durations.
 const CURSOR_CORRUPT_TURN_CLEANUP_REVISION: i64 = 1;
-
-/// Rank copies of the same Codex rollout, never its independently billed forks.
-/// Parent IDs express ancestry, not billing identity.
-const LOGICAL_USAGE_CTE: &str = r#"
-WITH ranked_usage_sessions AS (
-    SELECT s.*,
-           CASE WHEN s.provider = 'codex' THEN
-               ROW_NUMBER() OVER (
-                   PARTITION BY s.provider, s.project_name,
-                                COALESCE(s.source_key, s.session_id, s.file_path)
-                   ORDER BY COALESCE((
-                                SELECT SUM(tu.input_tokens + tu.output_tokens
-                                           + tu.cache_creation_tokens + tu.cache_read_tokens)
-                                FROM token_usage tu WHERE tu.session_id = s.id
-                            ), 0) DESC,
-                            COALESCE(s.last_timestamp, s.first_timestamp, 0) DESC,
-                            s.id DESC
-               )
-           ELSE 1 END AS usage_rank
-    FROM sessions s WHERE s.superseded_by IS NULL
-)
-"#;
 
 const CODEX_INHERIT_WRAPPER_MODEL_SQL: &str = r#"
 UPDATE sessions
@@ -230,6 +208,9 @@ fn delete_session_derived(tx: &rusqlite::Transaction, session_id: i64) -> Result
 
 /// Keep every physical snapshot and its derived history. Only the most complete
 /// copy of each rollout contributes to reports; aliases remain recoverable.
+/// Also refreshes the materialized `sessions.is_usage_primary` flag so hot read
+/// queries filter via `idx_sessions_active_primary` instead of running a full
+/// `ROW_NUMBER() OVER (...)` window sort on every query.
 fn reconcile_codex_copies(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch("WITH copies AS (
         SELECT s.id, FIRST_VALUE(s.id) OVER (
@@ -244,6 +225,45 @@ fn reconcile_codex_copies(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         SELECT CASE WHEN copies.id != copies.canonical_id THEN copies.canonical_id END
         FROM copies WHERE copies.id = sessions.id
     ) WHERE provider = 'codex';")?;
+    refresh_usage_primary(tx)?;
+    Ok(())
+}
+
+/// Materialize `sessions.is_usage_primary` (`1` for every active non-Codex row
+/// and rank-1 copy of each Codex rollout; `0` for superseded or duplicate-rank
+/// Codex copies). Only updates rows whose value actually changes.
+fn refresh_usage_primary(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute_batch(
+        "UPDATE sessions SET is_usage_primary = 0
+         WHERE superseded_by IS NOT NULL AND is_usage_primary != 0;
+
+         UPDATE sessions SET is_usage_primary = 1
+         WHERE superseded_by IS NULL AND provider <> 'codex' AND is_usage_primary != 1;
+
+         WITH token_totals AS (
+             SELECT session_id,
+                    SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens) AS tot
+             FROM token_usage
+             GROUP BY session_id
+         ),
+         codex_ranked AS (
+             SELECT s.id,
+                    CASE WHEN ROW_NUMBER() OVER (
+                        PARTITION BY s.provider, s.project_name,
+                                     COALESCE(s.source_key, s.session_id, s.file_path)
+                        ORDER BY COALESCE(tt.tot, 0) DESC,
+                                 COALESCE(s.last_timestamp, s.first_timestamp, 0) DESC,
+                                 s.id DESC
+                    ) = 1 THEN 1 ELSE 0 END AS is_prim
+             FROM sessions s
+             LEFT JOIN token_totals tt ON tt.session_id = s.id
+             WHERE s.superseded_by IS NULL AND s.provider = 'codex'
+         )
+         UPDATE sessions
+         SET is_usage_primary = (SELECT is_prim FROM codex_ranked WHERE codex_ranked.id = sessions.id)
+         WHERE superseded_by IS NULL AND provider = 'codex'
+           AND is_usage_primary != (SELECT is_prim FROM codex_ranked WHERE codex_ranked.id = sessions.id);",
+    )?;
     Ok(())
 }
 
@@ -652,6 +672,17 @@ pub struct ProjectSummaryRow {
 
 /// Lightweight spend & session count aggregate (used by `budget` instead of
 /// running the 13-query `query_summary` report).
+/// Lightweight KPIs for bare `scriber` dashboard (avoids running the 13-query
+/// `query_summary` twice).
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardKpis {
+    pub total_sessions: i64,
+    pub sessions_today: i64,
+    pub sessions_7d: i64,
+    pub total_cost: f64,
+    pub cost_7d: f64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SpendTotals {
     pub total_sessions: i64,
@@ -1110,7 +1141,7 @@ impl IndexStore {
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              PRAGMA temp_store=MEMORY;
-             PRAGMA cache_size=-32000;
+             PRAGMA cache_size=-65536;
              PRAGMA mmap_size=268435456;
              PRAGMA journal_size_limit=67108864;",
         )?;
@@ -1317,7 +1348,17 @@ impl IndexStore {
                 worktree_name   TEXT,
                 repo_remote     TEXT,
                 cache_write_backfill_fp TEXT,
-                host            TEXT    NOT NULL DEFAULT ''
+                host            TEXT    NOT NULL DEFAULT '',
+                is_usage_primary INTEGER NOT NULL DEFAULT 1,
+                total_cost_usd  REAL    NOT NULL DEFAULT 0.0,
+                total_input_tokens INTEGER NOT NULL DEFAULT 0,
+                total_output_tokens INTEGER NOT NULL DEFAULT 0,
+                total_cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                total_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cw_reported     INTEGER NOT NULL DEFAULT 0,
+                cw_unreported   INTEGER NOT NULL DEFAULT 0,
+                cw_unknown      INTEGER NOT NULL DEFAULT 0,
+                models_summary  TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_project   ON sessions(project_name);
             CREATE INDEX IF NOT EXISTS idx_sessions_timestamp ON sessions(first_timestamp DESC);
@@ -1426,6 +1467,12 @@ impl IndexStore {
                 CREATE INDEX IF NOT EXISTS idx_sessions_source   ON sessions(provider, source_key);
                 CREATE INDEX IF NOT EXISTS idx_sessions_host     ON sessions(host);
                 CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);
+                CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
+                    ON sessions(superseded_by, is_usage_primary, provider, host);
+                CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
+                    ON sessions(superseded_by, first_timestamp DESC);
+                CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
+                    ON sessions(superseded_by, session_id);
                 CREATE INDEX IF NOT EXISTS idx_sessions_active_provider_ts
                     ON sessions(superseded_by, provider, first_timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_sessions_activity_ts
@@ -1435,6 +1482,20 @@ impl IndexStore {
                 CREATE INDEX IF NOT EXISTS idx_token_usage_cost_source ON token_usage(cost_source);
                 CREATE INDEX IF NOT EXISTS idx_token_usage_model_session
                     ON token_usage(model, session_id);
+                CREATE INDEX IF NOT EXISTS idx_token_usage_covering
+                    ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported);
+                CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
+                    ON tool_calls(session_id, tool_name, count);
+                CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
+                    ON stop_reasons(session_rowid, stop_reason, count);
+                CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
+                    ON file_modifications(session_rowid, file_path);
+                CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
+                    ON pr_links(session_rowid, pr_url, timestamp);
+                CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
+                    ON thinking_usage(session_rowid, thinking_blocks);
+                CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
+                    ON turn_durations(session_rowid, duration_ms);
                 CREATE INDEX IF NOT EXISTS idx_turn_durations_duration
                     ON turn_durations(duration_ms, session_rowid);
                 "#,
@@ -1442,10 +1503,65 @@ impl IndexStore {
             false
         };
 
-        // Ensure FTS stays in sync even if `ON DELETE CASCADE` removes `messages`.
+        // Ensure FTS and per-session token rollup columns stay transactionally
+        // in sync even across ON DELETE CASCADE or direct SQL updates.
         self.conn.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS trg_messages_ad AFTER DELETE ON messages BEGIN
                  DELETE FROM messages_fts WHERE rowid = old.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_tu_ai AFTER INSERT ON token_usage BEGIN
+                 UPDATE sessions SET
+                     (total_cost_usd, total_input_tokens, total_output_tokens,
+                      total_cache_creation_tokens, total_cache_read_tokens,
+                      cw_reported, cw_unreported, cw_unknown, models_summary) = (
+                         SELECT COALESCE(SUM(cost_usd), 0.0),
+                                COALESCE(SUM(input_tokens), 0),
+                                COALESCE(SUM(output_tokens), 0),
+                                COALESCE(SUM(cache_creation_tokens), 0),
+                                COALESCE(SUM(cache_read_tokens), 0),
+                                COALESCE(SUM(cache_write_reported), 0),
+                                COALESCE(SUM(cache_write_unreported), 0),
+                                COUNT(*) - COUNT(cache_write_reported),
+                                GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
+                         FROM token_usage WHERE session_id = NEW.session_id
+                     )
+                 WHERE id = NEW.session_id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_tu_au AFTER UPDATE ON token_usage BEGIN
+                 UPDATE sessions SET
+                     (total_cost_usd, total_input_tokens, total_output_tokens,
+                      total_cache_creation_tokens, total_cache_read_tokens,
+                      cw_reported, cw_unreported, cw_unknown, models_summary) = (
+                         SELECT COALESCE(SUM(cost_usd), 0.0),
+                                COALESCE(SUM(input_tokens), 0),
+                                COALESCE(SUM(output_tokens), 0),
+                                COALESCE(SUM(cache_creation_tokens), 0),
+                                COALESCE(SUM(cache_read_tokens), 0),
+                                COALESCE(SUM(cache_write_reported), 0),
+                                COALESCE(SUM(cache_write_unreported), 0),
+                                COUNT(*) - COUNT(cache_write_reported),
+                                GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
+                         FROM token_usage WHERE session_id = NEW.session_id
+                     )
+                 WHERE id = NEW.session_id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_tu_ad AFTER DELETE ON token_usage BEGIN
+                 UPDATE sessions SET
+                     (total_cost_usd, total_input_tokens, total_output_tokens,
+                      total_cache_creation_tokens, total_cache_read_tokens,
+                      cw_reported, cw_unreported, cw_unknown, models_summary) = (
+                         SELECT COALESCE(SUM(cost_usd), 0.0),
+                                COALESCE(SUM(input_tokens), 0),
+                                COALESCE(SUM(output_tokens), 0),
+                                COALESCE(SUM(cache_creation_tokens), 0),
+                                COALESCE(SUM(cache_read_tokens), 0),
+                                COALESCE(SUM(cache_write_reported), 0),
+                                COALESCE(SUM(cache_write_unreported), 0),
+                                COUNT(*) - COUNT(cache_write_reported),
+                                GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31))
+                         FROM token_usage WHERE session_id = OLD.session_id
+                     )
+                 WHERE id = OLD.session_id;
              END;",
         )?;
 
@@ -1849,6 +1965,89 @@ impl IndexStore {
                 "CREATE INDEX IF NOT EXISTS idx_sessions_host ON sessions(host);
                  CREATE INDEX IF NOT EXISTS idx_sessions_host_provider ON sessions(host, provider);",
             )?;
+        }
+        // v13 → v14: materialize `sessions.is_usage_primary` + per-session token/cost
+        // rollups (kept ACID-consistent by `trg_tu_ai/au/ad`) + covering indexes
+        // so hot cost/project/dashboard/timeline/tool/file/PR queries avoid table
+        // joins and `ROW_NUMBER()` window CTEs on every read.
+        if from_ver < 14 {
+            self.add_column_if_missing(
+                "sessions",
+                "is_usage_primary",
+                "INTEGER NOT NULL DEFAULT 1",
+            )?;
+            self.add_column_if_missing("sessions", "total_cost_usd", "REAL NOT NULL DEFAULT 0.0")?;
+            self.add_column_if_missing(
+                "sessions",
+                "total_input_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            self.add_column_if_missing(
+                "sessions",
+                "total_output_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            self.add_column_if_missing(
+                "sessions",
+                "total_cache_creation_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            self.add_column_if_missing(
+                "sessions",
+                "total_cache_read_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            self.add_column_if_missing("sessions", "cw_reported", "INTEGER NOT NULL DEFAULT 0")?;
+            self.add_column_if_missing("sessions", "cw_unreported", "INTEGER NOT NULL DEFAULT 0")?;
+            self.add_column_if_missing("sessions", "cw_unknown", "INTEGER NOT NULL DEFAULT 0")?;
+            self.add_column_if_missing("sessions", "models_summary", "TEXT")?;
+            self.conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_active_primary
+                     ON sessions(superseded_by, is_usage_primary, provider, host);
+                 CREATE INDEX IF NOT EXISTS idx_sessions_active_ts
+                     ON sessions(superseded_by, first_timestamp DESC);
+                 CREATE INDEX IF NOT EXISTS idx_sessions_active_sid
+                     ON sessions(superseded_by, session_id);
+                 CREATE INDEX IF NOT EXISTS idx_token_usage_covering
+                     ON token_usage(session_id, model, cost_usd, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cache_write_reported, cache_write_unreported);
+                 CREATE INDEX IF NOT EXISTS idx_tool_calls_session_covering
+                     ON tool_calls(session_id, tool_name, count);
+                 CREATE INDEX IF NOT EXISTS idx_stop_reasons_session_covering
+                     ON stop_reasons(session_rowid, stop_reason, count);
+                 CREATE INDEX IF NOT EXISTS idx_file_mods_session_covering
+                     ON file_modifications(session_rowid, file_path);
+                 CREATE INDEX IF NOT EXISTS idx_pr_links_session_covering
+                     ON pr_links(session_rowid, pr_url, timestamp);
+                 CREATE INDEX IF NOT EXISTS idx_thinking_session_covering
+                     ON thinking_usage(session_rowid, thinking_blocks);
+                 CREATE INDEX IF NOT EXISTS idx_turn_durations_session_covering
+                     ON turn_durations(session_rowid, duration_ms);
+                 WITH agg AS (
+                     SELECT session_id,
+                            COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                            COALESCE(SUM(input_tokens), 0) AS inp,
+                            COALESCE(SUM(output_tokens), 0) AS outp,
+                            COALESCE(SUM(cache_creation_tokens), 0) AS cc,
+                            COALESCE(SUM(cache_read_tokens), 0) AS cr,
+                            COALESCE(SUM(cache_write_reported), 0) AS rep,
+                            COALESCE(SUM(cache_write_unreported), 0) AS unrep,
+                            COUNT(*) - COUNT(cache_write_reported) AS unk,
+                            GROUP_CONCAT(CASE WHEN model IS NOT NULL THEN model || char(30) || COALESCE(cost_usd, 0) END, char(31)) AS models
+                     FROM token_usage
+                     GROUP BY session_id
+                 )
+                 UPDATE sessions
+                 SET (total_cost_usd, total_input_tokens, total_output_tokens,
+                      total_cache_creation_tokens, total_cache_read_tokens,
+                      cw_reported, cw_unreported, cw_unknown, models_summary) = (
+                     SELECT agg.cost_usd, agg.inp, agg.outp, agg.cc, agg.cr,
+                            agg.rep, agg.unrep, agg.unk, agg.models
+                     FROM agg WHERE agg.session_id = sessions.id
+                 )
+                 WHERE EXISTS (SELECT 1 FROM agg WHERE agg.session_id = sessions.id);",
+            )?;
+            refresh_usage_primary(&self.conn)?;
+            let _ = self.conn.execute_batch("ANALYZE;");
         }
         Ok(migrated_fts)
     }
@@ -3583,7 +3782,7 @@ impl IndexStore {
             r#"SELECT s.id, s.host, s.provider, s.project_name, s.session_id, s.file_path,
                       s.first_timestamp, s.last_timestamp, s.message_count, s.duration_ms,
                       s.model, s.extras, s.present_on_disk, s.archived_at,
-                      COALESCE((SELECT SUM(tu.cost_usd) FROM token_usage tu WHERE tu.session_id = s.id), 0.0)
+                      s.total_cost_usd
                FROM sessions s
                WHERE (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?)
                  AND (? IS NULL OR EXISTS (
@@ -3735,68 +3934,108 @@ impl IndexStore {
         selector: &str,
         project_filter: Option<&str>,
     ) -> Result<Vec<IndexedSession>> {
-        let mut stmt = self.conn.prepare(
+        let selector_lower = selector.to_lowercase();
+        let project_lower = project_filter.map(str::to_lowercase);
+        let proj_pat = opt_like(project_filter);
+        let id_prefix_pat = format!("{selector}%");
+        let path_stem_pat = format!("%{selector}%");
+
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<IndexedSession> {
+            let raw_host: String = row.get(1)?;
+            Ok(IndexedSession {
+                rowid: row.get(0)?,
+                host: self.resolve_display_host(raw_host),
+                provider: row.get(2)?,
+                project_name: row.get(3)?,
+                session_id: row.get(4)?,
+                file_path: row.get(5)?,
+                first_timestamp_ms: row.get(6)?,
+                last_timestamp_ms: row.get(7)?,
+                message_count: row.get(8)?,
+                duration_ms: row.get(9)?,
+                model: row.get(10)?,
+                extras: row.get(11)?,
+                present_on_disk: row.get::<_, i64>(12)? != 0,
+                archived_at: row.get(13)?,
+                cost_usd: 0.0,
+            })
+        };
+
+        // Pass 1: push session_id prefix and file_path stem filtering into SQL
+        // instead of loading all 46k+ sessions into Rust memory.
+        let mut id_stmt = self.conn.prepare(
             r#"SELECT id, host, provider, project_name, session_id, file_path, first_timestamp,
                       last_timestamp, message_count, duration_ms, model, extras,
                       present_on_disk, archived_at
-               FROM sessions WHERE superseded_by IS NULL
+               FROM sessions
+               WHERE superseded_by IS NULL
+                 AND (?1 IS NULL OR project_name LIKE ?1)
+                 AND (session_id LIKE ?2 OR file_path LIKE ?3)
                ORDER BY first_timestamp DESC, file_path ASC"#,
         )?;
-        let rows = stmt
-            .query_map([], |row| {
-                let raw_host: String = row.get(1)?;
-                Ok(IndexedSession {
-                    rowid: row.get(0)?,
-                    host: self.resolve_display_host(raw_host),
-                    provider: row.get(2)?,
-                    project_name: row.get(3)?,
-                    session_id: row.get(4)?,
-                    file_path: row.get(5)?,
-                    first_timestamp_ms: row.get(6)?,
-                    last_timestamp_ms: row.get(7)?,
-                    message_count: row.get(8)?,
-                    duration_ms: row.get(9)?,
-                    model: row.get(10)?,
-                    extras: row.get(11)?,
-                    present_on_disk: row.get::<_, i64>(12)? != 0,
-                    archived_at: row.get(13)?,
-                    cost_usd: 0.0,
-                })
-            })?
+        let candidates = id_stmt
+            .query_map(
+                params_from_iter([
+                    proj_pat.clone(),
+                    SqlValue::Text(id_prefix_pat),
+                    SqlValue::Text(path_stem_pat),
+                ]),
+                map_row,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let selector = selector.to_lowercase();
-        let project_filter = project_filter.map(str::to_lowercase);
-        let rows: Vec<_> = rows
+        let id_matches: Vec<_> = candidates
             .into_iter()
             .filter(|row| {
-                project_filter
+                project_lower
                     .as_deref()
                     .is_none_or(|p| row.project_name.to_lowercase().contains(p))
             })
-            .collect();
-
-        let id_matches: Vec<_> = rows
-            .iter()
             .filter(|row| {
                 row.session_id
                     .as_deref()
-                    .is_some_and(|id| id.to_lowercase().starts_with(&selector))
+                    .is_some_and(|id| id.to_lowercase().starts_with(&selector_lower))
                     || Path::new(&row.file_path)
                         .file_stem()
-                        .map(|stem| stem.to_string_lossy().to_lowercase().starts_with(&selector))
+                        .map(|stem| {
+                            stem.to_string_lossy()
+                                .to_lowercase()
+                                .starts_with(&selector_lower)
+                        })
                         .unwrap_or(false)
             })
-            .cloned()
             .collect();
 
-        if !id_matches.is_empty() || looks_like_session_id_prefix(&selector) {
+        if !id_matches.is_empty() || looks_like_session_id_prefix(&selector_lower) {
             return Ok(id_matches);
         }
 
-        Ok(rows
+        // Pass 2: fallback to project-name substring match in SQL.
+        let sel_pat = format!("%{selector}%");
+        let mut proj_stmt = self.conn.prepare(
+            r#"SELECT id, host, provider, project_name, session_id, file_path, first_timestamp,
+                      last_timestamp, message_count, duration_ms, model, extras,
+                      present_on_disk, archived_at
+               FROM sessions
+               WHERE superseded_by IS NULL
+                 AND (?1 IS NULL OR project_name LIKE ?1)
+                 AND project_name LIKE ?2
+               ORDER BY first_timestamp DESC, file_path ASC"#,
+        )?;
+        let proj_rows = proj_stmt
+            .query_map(
+                params_from_iter([proj_pat, SqlValue::Text(sel_pat)]),
+                map_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(proj_rows
             .into_iter()
-            .filter(|row| row.project_name.to_lowercase().contains(&selector))
+            .filter(|row| {
+                project_lower
+                    .as_deref()
+                    .is_none_or(|p| row.project_name.to_lowercase().contains(p))
+                    && row.project_name.to_lowercase().contains(&selector_lower)
+            })
             .collect())
     }
 
@@ -3809,22 +4048,23 @@ impl IndexStore {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
-            r#"{LOGICAL_USAGE_CTE}
-               SELECT s.project_name,
+            r#"SELECT s.project_name,
                       COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)),
-                      COALESCE(SUM(t.input_tokens), 0),
-                      COALESCE(SUM(t.output_tokens), 0),
-                      COALESCE(SUM(t.cache_creation_tokens), 0),
-                      COALESCE(SUM(t.cache_read_tokens), 0),
-                      COALESCE(SUM(t.cost_usd), 0),
-                      GROUP_CONCAT(DISTINCT t.model),
-                      {COVERAGE_SQL}
-               FROM ranked_usage_sessions s
-               LEFT JOIN token_usage t ON t.session_id = s.id
-               WHERE s.usage_rank = 1
+                      COALESCE(SUM(s.total_input_tokens), 0),
+                      COALESCE(SUM(s.total_output_tokens), 0),
+                      COALESCE(SUM(s.total_cache_creation_tokens), 0),
+                      COALESCE(SUM(s.total_cache_read_tokens), 0),
+                      COALESCE(SUM(s.total_cost_usd), 0.0),
+                      GROUP_CONCAT(s.models_summary, char(31)),
+                      COALESCE(SUM(s.cw_reported), 0),
+                      COALESCE(SUM(s.cw_unreported), 0),
+                      COALESCE(SUM(s.cw_unknown), 0)
+               FROM sessions s
+               WHERE s.superseded_by IS NULL
+                 AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                GROUP BY s.project_name
-               ORDER BY COALESCE(SUM(t.cost_usd), 0) DESC
+               ORDER BY COALESCE(SUM(s.total_cost_usd), 0.0) DESC
                LIMIT ?"#
         );
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
@@ -3859,7 +4099,7 @@ impl IndexStore {
                 models_raw,
                 cache_write_coverage,
             ) = row?;
-            let models = model_families_from_concat(models_raw.as_deref());
+            let models = model_families_by_cost(models_raw.as_deref());
             result.push(ProjectCostRow {
                 project,
                 session_count,
@@ -3883,22 +4123,23 @@ impl IndexStore {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
-            r#"{LOGICAL_USAGE_CTE}
-               SELECT s.provider,
+            r#"SELECT s.provider,
                       COUNT(DISTINCT COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)) AS session_count,
-                      COALESCE(SUM(t.input_tokens), 0),
-                      COALESCE(SUM(t.output_tokens), 0),
-                      COALESCE(SUM(t.cache_creation_tokens), 0),
-                      COALESCE(SUM(t.cache_read_tokens), 0),
-                      COALESCE(SUM(t.cost_usd), 0),
-                      GROUP_CONCAT(CASE WHEN t.model IS NOT NULL THEN t.model || char(30) || COALESCE(t.cost_usd, 0) END, char(31)),
-                      {COVERAGE_SQL}
-               FROM ranked_usage_sessions s
-               LEFT JOIN token_usage t ON t.session_id = s.id
-               WHERE s.usage_rank = 1
+                      COALESCE(SUM(s.total_input_tokens), 0),
+                      COALESCE(SUM(s.total_output_tokens), 0),
+                      COALESCE(SUM(s.total_cache_creation_tokens), 0),
+                      COALESCE(SUM(s.total_cache_read_tokens), 0),
+                      COALESCE(SUM(s.total_cost_usd), 0.0),
+                      GROUP_CONCAT(s.models_summary, char(31)),
+                      COALESCE(SUM(s.cw_reported), 0),
+                      COALESCE(SUM(s.cw_unreported), 0),
+                      COALESCE(SUM(s.cw_unknown), 0)
+               FROM sessions s
+               WHERE s.superseded_by IS NULL
+                 AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                GROUP BY s.provider
-               ORDER BY COALESCE(SUM(t.cost_usd), 0) DESC, session_count DESC, s.provider ASC"#
+               ORDER BY COALESCE(SUM(s.total_cost_usd), 0.0) DESC, session_count DESC, s.provider ASC"#
         );
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
@@ -3955,23 +4196,24 @@ impl IndexStore {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
-            r#"{LOGICAL_USAGE_CTE}
-               SELECT s.host,
+            r#"SELECT s.host,
                       COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)) AS session_count,
-                      GROUP_CONCAT(s.provider || char(30) || COALESCE(t.cost_usd, 0), char(31)),
-                      COALESCE(SUM(t.input_tokens), 0),
-                      COALESCE(SUM(t.output_tokens), 0),
-                      COALESCE(SUM(t.cache_creation_tokens), 0),
-                      COALESCE(SUM(t.cache_read_tokens), 0),
-                      COALESCE(SUM(t.cost_usd), 0),
-                      GROUP_CONCAT(CASE WHEN t.model IS NOT NULL THEN t.model || char(30) || COALESCE(t.cost_usd, 0) END, char(31)),
-                      {COVERAGE_SQL}
-               FROM ranked_usage_sessions s
-               LEFT JOIN token_usage t ON t.session_id = s.id
-               WHERE s.usage_rank = 1
+                      GROUP_CONCAT(s.provider || char(30) || s.total_cost_usd, char(31)),
+                      COALESCE(SUM(s.total_input_tokens), 0),
+                      COALESCE(SUM(s.total_output_tokens), 0),
+                      COALESCE(SUM(s.total_cache_creation_tokens), 0),
+                      COALESCE(SUM(s.total_cache_read_tokens), 0),
+                      COALESCE(SUM(s.total_cost_usd), 0.0),
+                      GROUP_CONCAT(s.models_summary, char(31)),
+                      COALESCE(SUM(s.cw_reported), 0),
+                      COALESCE(SUM(s.cw_unreported), 0),
+                      COALESCE(SUM(s.cw_unknown), 0)
+               FROM sessions s
+               WHERE s.superseded_by IS NULL
+                 AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                GROUP BY s.host
-               ORDER BY COALESCE(SUM(t.cost_usd), 0) DESC, session_count DESC, s.host ASC"#
+               ORDER BY COALESCE(SUM(s.total_cost_usd), 0.0) DESC, session_count DESC, s.host ASC"#
         );
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
@@ -4032,24 +4274,25 @@ impl IndexStore {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
-            r#"{LOGICAL_USAGE_CTE}
-               SELECT s.host, s.provider, s.project_name,
+            r#"SELECT s.host, s.provider, s.project_name,
                       COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS display_session_id,
                       MIN(s.first_timestamp),
-                      GROUP_CONCAT(DISTINCT t.model),
-                      COALESCE(SUM(t.input_tokens), 0),
-                      COALESCE(SUM(t.output_tokens), 0),
-                      COALESCE(SUM(t.cache_creation_tokens), 0),
-                      COALESCE(SUM(t.cache_read_tokens), 0),
-                      COALESCE(SUM(t.cost_usd), 0),
-                      {COVERAGE_SQL}
-               FROM ranked_usage_sessions s
-               JOIN token_usage t ON t.session_id = s.id
-               WHERE (t.input_tokens + t.output_tokens + t.cache_creation_tokens + t.cache_read_tokens) > 0
-                 AND s.usage_rank = 1
+                      GROUP_CONCAT(s.models_summary, char(31)),
+                      COALESCE(SUM(s.total_input_tokens), 0),
+                      COALESCE(SUM(s.total_output_tokens), 0),
+                      COALESCE(SUM(s.total_cache_creation_tokens), 0),
+                      COALESCE(SUM(s.total_cache_read_tokens), 0),
+                      COALESCE(SUM(s.total_cost_usd), 0.0),
+                      COALESCE(SUM(s.cw_reported), 0),
+                      COALESCE(SUM(s.cw_unreported), 0),
+                      COALESCE(SUM(s.cw_unknown), 0)
+               FROM sessions s
+               WHERE (s.total_input_tokens + s.total_output_tokens + s.total_cache_creation_tokens + s.total_cache_read_tokens) > 0
+                 AND s.superseded_by IS NULL
+                 AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
                GROUP BY s.host, s.project_name, s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)
-               ORDER BY SUM(t.cost_usd) DESC
+               ORDER BY SUM(s.total_cost_usd) DESC
                LIMIT ?"#
         );
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
@@ -4064,7 +4307,7 @@ impl IndexStore {
                 project: row.get(2)?,
                 session_id: row.get(3)?,
                 first_timestamp_ms: row.get(4)?,
-                models: split_joined_values(row.get::<_, Option<String>>(5)?.as_deref()),
+                models: items_by_cost(row.get::<_, Option<String>>(5)?.as_deref()),
                 input_tokens: row.get(6)?,
                 output_tokens: row.get(7)?,
                 cache_creation_tokens: row.get(8)?,
@@ -4093,19 +4336,20 @@ impl IndexStore {
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let session_key = "s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)";
         let sql = format!(
-            r#"{LOGICAL_USAGE_CTE}
-               SELECT COUNT(DISTINCT {session_key}),
-                      COUNT(DISTINCT CASE WHEN (COALESCE(t.input_tokens, 0) + COALESCE(t.output_tokens, 0) + COALESCE(t.cache_creation_tokens, 0) + COALESCE(t.cache_read_tokens, 0)) > 0 THEN {session_key} END),
+            r#"SELECT COUNT(DISTINCT {session_key}),
+                      COUNT(DISTINCT CASE WHEN (s.total_input_tokens + s.total_output_tokens + s.total_cache_creation_tokens + s.total_cache_read_tokens) > 0 THEN {session_key} END),
                       COUNT(DISTINCT s.project_name),
-                      COALESCE(SUM(t.input_tokens), 0),
-                      COALESCE(SUM(t.output_tokens), 0),
-                      COALESCE(SUM(t.cache_creation_tokens), 0),
-                      COALESCE(SUM(t.cache_read_tokens), 0),
-                      COALESCE(SUM(t.cost_usd), 0),
-                      {COVERAGE_SQL}
-               FROM ranked_usage_sessions s
-               LEFT JOIN token_usage t ON t.session_id = s.id
-               WHERE s.usage_rank = 1
+                      COALESCE(SUM(s.total_input_tokens), 0),
+                      COALESCE(SUM(s.total_output_tokens), 0),
+                      COALESCE(SUM(s.total_cache_creation_tokens), 0),
+                      COALESCE(SUM(s.total_cache_read_tokens), 0),
+                      COALESCE(SUM(s.total_cost_usd), 0.0),
+                      COALESCE(SUM(s.cw_reported), 0),
+                      COALESCE(SUM(s.cw_unreported), 0),
+                      COALESCE(SUM(s.cw_unknown), 0)
+               FROM sessions s
+               WHERE s.superseded_by IS NULL
+                 AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}"#
         );
         let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
@@ -4480,10 +4724,40 @@ impl IndexStore {
             .map_err(Into::into)
     }
 
-    /// Fast 1-query spend & session-count aggregate (avoids running the 13-query
-    /// `query_summary` when only totals are needed, e.g. `budget`). Pushes date
-    /// and provider predicates BEFORE the deduplication window so SQLite uses
-    /// `idx_sessions_timestamp` instead of ranking the entire sessions table.
+    /// Single-pass KPI query for bare `scriber` dashboard (zero `token_usage`
+    /// join — reads directly from trigger-maintained `sessions` rollup columns).
+    pub fn query_dashboard_kpis(&self, week_since_ms: i64) -> Result<DashboardKpis> {
+        let today = Local::now().date_naive();
+        let today_start_ms = local_day_start_ms(today);
+        let session_key = "s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)";
+        self.conn
+            .query_row(
+                &format!(
+                    r#"SELECT
+                           COUNT(DISTINCT {session_key}),
+                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?1 THEN {session_key} END),
+                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN {session_key} END),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
+                           COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 AND COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.total_cost_usd ELSE 0.0 END), 0.0)
+                       FROM sessions s
+                       WHERE s.superseded_by IS NULL"#
+                ),
+                params![today_start_ms, week_since_ms],
+                |r| {
+                    Ok(DashboardKpis {
+                        total_sessions: r.get(0)?,
+                        sessions_today: r.get(1)?,
+                        sessions_7d: r.get(2)?,
+                        total_cost: r.get(3)?,
+                        cost_7d: r.get(4)?,
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
+    /// Fast single-table spend & session-count aggregate (zero `token_usage`
+    /// join — reads trigger-maintained `sessions.total_cost_usd`).
     pub fn query_spend_totals(
         &self,
         project_filter: Option<&str>,
@@ -4492,36 +4766,11 @@ impl IndexStore {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
-            r#"WITH scoped AS (
-                   SELECT s.id,
-                          s.provider,
-                          s.project_name,
-                          s.parent_session_id,
-                          s.session_id,
-                          s.file_path,
-                          s.present_on_disk,
-                          s.last_timestamp,
-                          s.provider || char(31)
-                          || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS logical_key,
-                          CASE
-                              WHEN s.provider = 'claude'
-                               OR (s.provider = 'codex' AND s.parent_session_id IS NULL)
-                               OR s.session_id IS NULL
-                               OR s.session_id = ''
-                              THEN 1
-                              ELSE ROW_NUMBER() OVER (
-                                  PARTITION BY s.provider, s.session_id
-                                  ORDER BY s.present_on_disk DESC, COALESCE(s.last_timestamp, 0) DESC, s.id ASC
-                              )
-                          END AS usage_rank
-                   FROM sessions s
-                   WHERE s.superseded_by IS NULL
-                     AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}
-               )
-               SELECT COUNT(DISTINCT f.logical_key),
-                      COALESCE(SUM(CASE WHEN f.usage_rank = 1 THEN t.cost_usd ELSE 0 END), 0.0)
-               FROM scoped f
-               LEFT JOIN token_usage t ON t.session_id = f.id"#
+            r#"SELECT COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)),
+                      COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0)
+               FROM sessions s
+               WHERE s.superseded_by IS NULL
+                 AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}"#
         );
         let mut binds = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
@@ -4535,6 +4784,30 @@ impl IndexStore {
             .map_err(Into::into)
     }
 
+    /// Fast per-project session counts without joining `token_usage` or
+    /// loading worktree detail (used by `stats` Top Projects rollup).
+    pub fn query_project_session_counts(
+        &self,
+        filter: &ResolvedFilter,
+    ) -> Result<Vec<(String, Option<String>, i64)>> {
+        let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        let sql = format!(
+            r#"SELECT s.project_name,
+                      MAX(s.repo_remote),
+                      COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)) AS cnt
+               FROM sessions s
+               WHERE s.superseded_by IS NULL{pred}
+               GROUP BY s.project_name
+               ORDER BY cnt DESC"#
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(pred_params), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     /// Canonical projects overview rolling up all worktrees, subdirectories,
     /// and providers belonging to each base repository.
     pub fn query_projects(
@@ -4545,53 +4818,30 @@ impl IndexStore {
     ) -> Result<Vec<ProjectSummaryRow>> {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+        // Single-table scan over `sessions` (zero `token_usage` join or CTE)
+        // using trigger-maintained per-session token/cost rollup columns.
         let sql = format!(
-            r#"{LOGICAL_USAGE_CTE},
-               filtered AS (
-                   SELECT s.id,
-                          s.host,
-                          s.provider,
-                          s.project_name,
-                          COALESCE(NULLIF(s.raw_cwd, ''), s.project_name) AS raw_cwd,
-                          s.worktree_name,
-                          s.repo_remote,
-                          COALESCE(s.last_timestamp, s.first_timestamp) AS activity_ts,
-                          s.usage_rank,
-                          s.provider || char(31) || s.project_name || char(31)
-                          || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS logical_key
-                   FROM ranked_usage_sessions s
-                   WHERE (? IS NULL OR s.project_name LIKE ? OR COALESCE(s.raw_cwd, '') LIKE ? OR COALESCE(s.repo_remote, '') LIKE ?){pred}
-               ),
-               usage_by_session AS (
-                   SELECT session_id,
-                          SUM(input_tokens) AS input_tokens,
-                          SUM(output_tokens) AS output_tokens,
-                          SUM(cache_creation_tokens) AS cache_creation_tokens,
-                          SUM(cache_read_tokens) AS cache_read_tokens,
-                          SUM(cost_usd) AS cost_usd,
-                          GROUP_CONCAT(model || char(30) || cost_usd, char(31)) AS models,
-                          SUM(cache_write_reported) AS reported, SUM(cache_write_unreported) AS unreported,
-                          COUNT(*) - COUNT(cache_write_reported) AS unknown_rows
-                   FROM token_usage
-                   WHERE session_id IN (SELECT id FROM filtered WHERE usage_rank = 1)
-                   GROUP BY session_id
-               )
-               SELECT f.project_name,
-                      f.raw_cwd,
-                      f.worktree_name,
-                      f.repo_remote,
-                      f.provider,
-                      f.host,
-                      f.logical_key,
-                      f.activity_ts,
-                      COALESCE(u.input_tokens, 0),
-                      COALESCE(u.output_tokens, 0),
-                      COALESCE(u.cache_creation_tokens, 0),
-                      COALESCE(u.cache_read_tokens, 0),
-                      COALESCE(u.cost_usd, 0.0),
-                      u.models, u.reported, u.unreported, u.unknown_rows
-               FROM filtered f
-               LEFT JOIN usage_by_session u ON u.session_id = f.id AND f.usage_rank = 1"#
+            r#"SELECT s.project_name,
+                      COALESCE(NULLIF(s.raw_cwd, ''), s.project_name) AS raw_cwd,
+                      s.worktree_name,
+                      s.repo_remote,
+                      s.provider,
+                      s.host,
+                      s.provider || char(31) || s.project_name || char(31)
+                      || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS logical_key,
+                      COALESCE(s.last_timestamp, s.first_timestamp) AS activity_ts,
+                      CASE WHEN s.is_usage_primary = 1 THEN s.total_input_tokens ELSE 0 END,
+                      CASE WHEN s.is_usage_primary = 1 THEN s.total_output_tokens ELSE 0 END,
+                      CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_creation_tokens ELSE 0 END,
+                      CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_read_tokens ELSE 0 END,
+                      CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END,
+                      CASE WHEN s.is_usage_primary = 1 THEN s.models_summary ELSE NULL END,
+                      CASE WHEN s.is_usage_primary = 1 THEN s.cw_reported ELSE 0 END,
+                      CASE WHEN s.is_usage_primary = 1 THEN s.cw_unreported ELSE 0 END,
+                      CASE WHEN s.is_usage_primary = 1 THEN s.cw_unknown ELSE 0 END
+               FROM sessions s
+               WHERE s.superseded_by IS NULL
+                 AND (? IS NULL OR s.project_name LIKE ? OR COALESCE(s.raw_cwd, '') LIKE ? OR COALESCE(s.repo_remote, '') LIKE ?){pred}"#
         );
         let mut binds = vec![fp.clone(), fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
@@ -5037,43 +5287,8 @@ impl IndexStore {
     ) -> Result<Vec<ModelUsageRow>> {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
-        // Only push the partition-key `provider` predicate inside the Codex
-        // dedup CTE so ranking stays 100% identical to `LOGICAL_USAGE_CTE`
-        // while letting non-Codex filtered queries skip scanning Codex rows.
-        let (cte_prov_sql, cte_prov_binds): (String, Vec<SqlValue>) = if filter.providers.is_empty()
-        {
-            (String::new(), Vec::new())
-        } else {
-            let placeholders = vec!["?"; filter.providers.len()].join(", ");
-            (
-                format!(" AND s.provider IN ({placeholders})"),
-                filter
-                    .providers
-                    .iter()
-                    .map(|p| SqlValue::Text(p.clone()))
-                    .collect(),
-            )
-        };
         let sql = format!(
-            r#"WITH ranked_usage_sessions AS (
-                   SELECT s.*,
-                          CASE WHEN s.provider = 'codex' THEN
-                              ROW_NUMBER() OVER (
-                                  PARTITION BY s.provider, s.project_name,
-                                               COALESCE(s.source_key, s.session_id, s.file_path)
-                                  ORDER BY COALESCE((
-                                               SELECT SUM(tu.input_tokens + tu.output_tokens
-                                                          + tu.cache_creation_tokens + tu.cache_read_tokens)
-                                               FROM token_usage tu WHERE tu.session_id = s.id
-                                           ), 0) DESC,
-                                           COALESCE(s.last_timestamp, s.first_timestamp, 0) DESC,
-                                           s.id DESC
-                              )
-                          ELSE 1 END AS usage_rank
-                   FROM sessions s
-                   WHERE s.superseded_by IS NULL{cte_prov_sql}
-               )
-               SELECT t.model,
+            r#"SELECT t.model,
                       s.provider || char(31) || s.project_name || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path),
                       COALESCE(t.input_tokens, 0),
                       COALESCE(t.output_tokens, 0),
@@ -5086,12 +5301,12 @@ impl IndexStore {
                       COALESCE(t.iterations, 0),
                       t.cache_write_reported, t.cache_write_unreported, t.cache_write_reported IS NULL
                FROM token_usage t
-               JOIN ranked_usage_sessions s ON s.id = t.session_id
-               WHERE s.usage_rank = 1
+               JOIN sessions s ON s.id = t.session_id
+               WHERE s.superseded_by IS NULL
+                 AND s.is_usage_primary = 1
                  AND (? IS NULL OR s.project_name LIKE ? OR s.file_path LIKE ?){pred}"#
         );
-        let mut binds: Vec<SqlValue> = cte_prov_binds;
-        binds.extend([fp.clone(), fp.clone(), fp]);
+        let mut binds: Vec<SqlValue> = vec![fp.clone(), fp.clone(), fp];
         binds.extend(pred_params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
@@ -5529,6 +5744,18 @@ impl IndexStore {
     }
 
     pub fn query_summary(&self, filter: &ResolvedFilter) -> Result<SummaryData> {
+        self.query_summary_with_options(filter, false, true)
+    }
+
+    /// Summary query with optional canonical tool/stop-reason folding and
+    /// skippable raw `top_projects` (avoids scanning `tool_calls`, `stop_reasons`,
+    /// and `sessions` twice in `scriber stats`).
+    pub fn query_summary_with_options(
+        &self,
+        filter: &ResolvedFilter,
+        canonical_tools_and_stops: bool,
+        include_raw_top_projects: bool,
+    ) -> Result<SummaryData> {
         let today = Local::now().date_naive();
         let days_since_monday = today.weekday().num_days_from_monday() as i64;
         let week_start = today - Duration::days(days_since_monday);
@@ -5537,30 +5764,27 @@ impl IndexStore {
         let week_start_ms = local_day_start_ms(week_start);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
 
-        // Pass 1: single scan over `sessions` for total, today, and this-week counts.
+        // Single-table scan over `sessions` for counts, spend, and tokens (zero `token_usage` join).
         let mut sess_binds = vec![
             SqlValue::Integer(today_start_ms),
             SqlValue::Integer(week_start_ms),
         ];
         sess_binds.extend(pred_params.clone());
-        let (total_sessions, sessions_today, sessions_this_week): (i64, i64, i64) =
-            self.conn.query_row(
-                &format!(
-                    r#"SELECT
-                           COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)),
-                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ? THEN s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) END),
-                           COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ? THEN s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) END)
-                       FROM sessions s
-                       WHERE s.superseded_by IS NULL {pred}"#
-                ),
-                params_from_iter(sess_binds),
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-
-        // Pass 2: single scan over `token_usage` for all-time & this-week cost + tokens.
-        let mut usage_binds = vec![SqlValue::Integer(week_start_ms)];
-        usage_binds.extend(pred_params.clone());
-        let (total_cost, week_cost, total_in, total_out, total_cc, total_cr, cache_write_coverage): (
+        let (
+            total_sessions,
+            sessions_today,
+            sessions_this_week,
+            total_cost,
+            week_cost,
+            total_in,
+            total_out,
+            total_cc,
+            total_cr,
+            cache_write_coverage,
+        ): (
+            i64,
+            i64,
+            i64,
             f64,
             f64,
             i64,
@@ -5570,18 +5794,23 @@ impl IndexStore {
             CacheWriteCoverage,
         ) = self.conn.query_row(
             &format!(
-                r#"SELECT COALESCE(SUM(t.cost_usd), 0),
-                      COALESCE(SUM(CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ? THEN t.cost_usd ELSE 0 END), 0),
-                      COALESCE(SUM(t.input_tokens), 0),
-                      COALESCE(SUM(t.output_tokens), 0),
-                      COALESCE(SUM(t.cache_creation_tokens), 0),
-                      COALESCE(SUM(t.cache_read_tokens), 0),
-                      {COVERAGE_SQL}
-               FROM token_usage t
-               JOIN sessions s ON s.id = t.session_id
-               WHERE 1 = 1 {pred}"#
+                r#"SELECT
+                       COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)),
+                       COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?1 THEN s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) END),
+                       COUNT(DISTINCT CASE WHEN COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) END),
+                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
+                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 AND COALESCE(s.last_timestamp, s.first_timestamp) >= ?2 THEN s.total_cost_usd ELSE 0.0 END), 0.0),
+                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_input_tokens ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_output_tokens ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_creation_tokens ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.total_cache_read_tokens ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_reported ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unreported ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN s.is_usage_primary = 1 THEN s.cw_unknown ELSE 0 END), 0)
+                   FROM sessions s
+                   WHERE s.superseded_by IS NULL {pred}"#
             ),
-            params_from_iter(usage_binds),
+            params_from_iter(sess_binds),
             |row| {
                 Ok((
                     row.get(0)?,
@@ -5590,54 +5819,113 @@ impl IndexStore {
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
-                    read_coverage(row, 6)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    read_coverage(row, 9)?,
                 ))
             },
         )?;
 
-        let mut top_stmt = self.conn.prepare(
-            &format!(r#"SELECT s.project_name, COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)) AS cnt
-               FROM sessions s
-               WHERE 1 = 1 {pred}
-               GROUP BY s.project_name
-               ORDER BY cnt DESC
-               LIMIT 5"#),
-        )?;
-        let top_projects: Vec<(String, i64)> = top_stmt
-            .query_map(params_from_iter(pred_params.clone()), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let top_projects: Vec<(String, i64)> = if include_raw_top_projects {
+            let mut top_stmt = self.conn.prepare(
+                &format!(r#"SELECT s.project_name, COUNT(DISTINCT s.provider || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path)) AS cnt
+                   FROM sessions s
+                   WHERE 1 = 1 {pred}
+                   GROUP BY s.project_name
+                   ORDER BY cnt DESC
+                   LIMIT 5"#),
+            )?;
+            top_stmt
+                .query_map(params_from_iter(pred_params.clone()), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
 
-        let mut tools_stmt = self.conn.prepare(&format!(
-            r#"SELECT tc.tool_name, SUM(tc.count) AS total
-               FROM tool_calls tc
-               JOIN sessions s ON s.id = tc.session_id
-               WHERE 1 = 1 {pred}
-               GROUP BY tc.tool_name
-               ORDER BY total DESC
-               LIMIT 5"#
-        ))?;
-        let top_tools: Vec<(String, i64)> = tools_stmt
-            .query_map(params_from_iter(pred_params.clone()), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let top_tools: Vec<(String, i64)> = if canonical_tools_and_stops {
+            let mut tools_stmt = self.conn.prepare(&format!(
+                r#"SELECT tc.tool_name, SUM(tc.count) AS total
+                   FROM tool_calls tc
+                   JOIN sessions s ON s.id = tc.session_id
+                   WHERE 1 = 1 {pred}
+                   GROUP BY tc.tool_name"#
+            ))?;
+            let mut grouped: HashMap<&'static str, i64> = HashMap::new();
+            for row in tools_stmt.query_map(params_from_iter(pred_params.clone()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })? {
+                let (name, count) = row?;
+                *grouped
+                    .entry(crate::stats::canonical_tool_name(&name))
+                    .or_insert(0) += count;
+            }
+            let mut out: Vec<(String, i64)> = grouped
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out.truncate(5);
+            out
+        } else {
+            let mut tools_stmt = self.conn.prepare(&format!(
+                r#"SELECT tc.tool_name, SUM(tc.count) AS total
+                   FROM tool_calls tc
+                   JOIN sessions s ON s.id = tc.session_id
+                   WHERE 1 = 1 {pred}
+                   GROUP BY tc.tool_name
+                   ORDER BY total DESC
+                   LIMIT 5"#
+            ))?;
+            tools_stmt
+                .query_map(params_from_iter(pred_params.clone()), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
 
-        let mut stop_stmt = self.conn.prepare(&format!(
-            r#"SELECT sr.stop_reason, SUM(sr.count) AS total
-               FROM stop_reasons sr
-               JOIN sessions s ON s.id = sr.session_rowid
-               WHERE 1 = 1 {pred}
-               GROUP BY sr.stop_reason
-               ORDER BY total DESC
-               LIMIT 5"#
-        ))?;
-        let top_stop_reasons: Vec<(String, i64)> = stop_stmt
-            .query_map(params_from_iter(pred_params.clone()), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let top_stop_reasons: Vec<(String, i64)> = if canonical_tools_and_stops {
+            let mut stop_stmt = self.conn.prepare(&format!(
+                r#"SELECT sr.stop_reason, SUM(sr.count) AS total
+                   FROM stop_reasons sr
+                   JOIN sessions s ON s.id = sr.session_rowid
+                   WHERE 1 = 1 {pred}
+                   GROUP BY sr.stop_reason"#
+            ))?;
+            let mut grouped: HashMap<&'static str, i64> = HashMap::new();
+            for row in stop_stmt.query_map(params_from_iter(pred_params.clone()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })? {
+                let (reason, count) = row?;
+                *grouped
+                    .entry(crate::stats::canonical_stop_reason(&reason))
+                    .or_insert(0) += count;
+            }
+            let mut out: Vec<(String, i64)> = grouped
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out.truncate(5);
+            out
+        } else {
+            let mut stop_stmt = self.conn.prepare(&format!(
+                r#"SELECT sr.stop_reason, SUM(sr.count) AS total
+                   FROM stop_reasons sr
+                   JOIN sessions s ON s.id = sr.session_rowid
+                   WHERE 1 = 1 {pred}
+                   GROUP BY sr.stop_reason
+                   ORDER BY total DESC
+                   LIMIT 5"#
+            ))?;
+            stop_stmt
+                .query_map(params_from_iter(pred_params.clone()), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
 
         let most_recent: Option<MostRecentSession> = self
             .conn
@@ -5859,25 +6147,27 @@ impl IndexStore {
     }
 
     /// Per-host session & sync health summary (`scriber sync --status`).
+    /// Uses `GROUP BY s.host, s.provider` instead of `GROUP_CONCAT` across every
+    /// row so multi-host status queries finish in milliseconds.
     pub fn host_status(&self, filter: &ResolvedFilter) -> Result<Vec<HostStatusRow>> {
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
             r#"SELECT s.host,
-                      GROUP_CONCAT(s.provider, char(31)),
+                      s.provider,
                       COUNT(*),
                       SUM(CASE WHEN s.present_on_disk = 1 AND s.archived_at IS NULL THEN 1 ELSE 0 END),
                       SUM(CASE WHEN s.present_on_disk = 0 THEN 1 ELSE 0 END),
                       SUM(CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END)
                FROM sessions s
                WHERE 1 = 1{pred}
-               GROUP BY s.host
-               ORDER BY CASE WHEN s.host = '' THEN 0 ELSE 1 END, s.host ASC"#
+               GROUP BY s.host, s.provider
+               ORDER BY CASE WHEN s.host = '' THEN 0 ELSE 1 END, s.host ASC, COUNT(*) DESC, s.provider ASC"#
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(pred_params), |row| {
             Ok((
                 row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 row.get::<_, Option<i64>>(4)?.unwrap_or(0),
@@ -5885,11 +6175,43 @@ impl IndexStore {
             ))
         })?;
 
-        let mut out = Vec::new();
+        struct HostAcc {
+            providers: Vec<(String, i64)>,
+            indexed: i64,
+            live: i64,
+            retained: i64,
+            archived: i64,
+        }
+        let mut order: Vec<String> = Vec::new();
+        let mut by_host: HashMap<String, HostAcc> = HashMap::new();
         for row in rows {
-            let (raw_host, provs_raw, indexed, live, retained, archived) = row?;
+            let (raw_host, provider, indexed, live, retained, archived) = row?;
+            if !by_host.contains_key(&raw_host) {
+                order.push(raw_host.clone());
+            }
+            let acc = by_host.entry(raw_host).or_insert_with(|| HostAcc {
+                providers: Vec::new(),
+                indexed: 0,
+                live: 0,
+                retained: 0,
+                archived: 0,
+            });
+            acc.providers.push((provider, indexed));
+            acc.indexed += indexed;
+            acc.live += live;
+            acc.retained += retained;
+            acc.archived += archived;
+        }
+
+        let mut out = Vec::with_capacity(order.len());
+        for raw_host in order {
+            let Some(mut acc) = by_host.remove(&raw_host) else {
+                continue;
+            };
+            acc.providers
+                .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let providers = acc.providers.into_iter().map(|(p, _)| p).collect();
             let is_local = raw_host.is_empty();
-            let providers = items_by_frequency(provs_raw.as_deref());
             let ssh_target = if is_local {
                 None
             } else {
@@ -5913,10 +6235,10 @@ impl IndexStore {
                 is_local,
                 ssh_target,
                 providers,
-                indexed_sessions: indexed,
-                live_sessions: live,
-                retained_sessions: retained,
-                archived_sessions: archived,
+                indexed_sessions: acc.indexed,
+                live_sessions: acc.live,
+                retained_sessions: acc.retained,
+                archived_sessions: acc.archived,
                 last_sync,
             });
         }
@@ -5996,32 +6318,76 @@ impl IndexStore {
         weekly: bool,
         limit: usize,
     ) -> Result<Vec<TimelineRow>> {
+        Ok(self.query_timeline_with_total(filter, weekly, limit)?.0)
+    }
+
+    /// Bucket-first timeline query returning `(rows, total_bucket_count)`.
+    /// Resolves the target `limit` buckets and their minimum timestamp first so
+    /// `tool_calls`, `pr_links`, and `turn_durations` are only scanned for the
+    /// displayed days/weeks instead of the entire multi-year index.
+    pub fn query_timeline_with_total(
+        &self,
+        filter: &ResolvedFilter,
+        weekly: bool,
+        limit: usize,
+    ) -> Result<(Vec<TimelineRow>, usize)> {
         let bucket_expr = if weekly {
             "strftime('%Y-W%W', datetime(COALESCE(s.last_timestamp, s.first_timestamp) / 1000, 'unixepoch', 'localtime'))"
         } else {
             "date(COALESCE(s.last_timestamp, s.first_timestamp) / 1000, 'unixepoch', 'localtime')"
         };
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
+
+        let bucket_sql = format!(
+            r#"SELECT {bucket_expr} AS bucket,
+                      MIN(COALESCE(s.last_timestamp, s.first_timestamp)) AS min_ts
+               FROM sessions s
+               WHERE COALESCE(s.last_timestamp, s.first_timestamp) IS NOT NULL{pred}
+               GROUP BY bucket
+               ORDER BY bucket DESC"#
+        );
+        let mut bstmt = self.conn.prepare(&bucket_sql)?;
+        let all_buckets: Vec<(String, i64)> = bstmt
+            .query_map(params_from_iter(pred_params.clone()), |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?
+                        .unwrap_or_else(|| "-".to_string()),
+                    r.get::<_, i64>(1)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let total_buckets = all_buckets.len();
+        if total_buckets == 0 || limit == 0 {
+            return Ok((Vec::new(), total_buckets));
+        }
+
+        let take = limit.min(total_buckets);
+        let min_ts_bound = if take < total_buckets {
+            all_buckets[..take].iter().map(|(_, ts)| *ts).min()
+        } else {
+            None
+        };
+        let ts_clause = if min_ts_bound.is_some() {
+            " AND COALESCE(s.last_timestamp, s.first_timestamp) >= ?"
+        } else {
+            ""
+        };
+
         let sql = format!(
             r#"WITH filtered_sessions AS (
                    SELECT s.id,
                           {bucket_expr} AS bucket,
-                          s.provider || char(31) || s.project_name || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS logical_key
+                          s.provider || char(31) || s.project_name || char(31) || COALESCE(CASE WHEN s.provider <> 'codex' THEN s.parent_session_id END, s.session_id, s.file_path) AS logical_key,
+                          s.total_cost_usd,
+                          s.total_input_tokens,
+                          s.total_output_tokens,
+                          s.total_cache_creation_tokens,
+                          s.total_cache_read_tokens,
+                          s.cw_reported,
+                          s.cw_unreported,
+                          s.cw_unknown
                    FROM sessions s
-                   WHERE COALESCE(s.last_timestamp, s.first_timestamp) IS NOT NULL{pred}
-               ),
-               token_by_session AS (
-                   SELECT session_id,
-                          SUM(cost_usd) AS cost_usd,
-                          SUM(input_tokens) AS input_tokens,
-                          SUM(output_tokens) AS output_tokens,
-                          SUM(cache_creation_tokens) AS cache_creation_tokens,
-                          SUM(cache_read_tokens) AS cache_read_tokens,
-                          SUM(cache_write_reported) AS reported, SUM(cache_write_unreported) AS unreported,
-                          COUNT(*) - COUNT(cache_write_reported) AS unknown_rows
-                   FROM token_usage
-                   WHERE session_id IN (SELECT id FROM filtered_sessions)
-                   GROUP BY session_id
+                   WHERE COALESCE(s.last_timestamp, s.first_timestamp) IS NOT NULL{pred}{ts_clause}
                ),
                tools_by_session AS (
                    SELECT session_id, SUM(count) AS tool_calls
@@ -6045,20 +6411,21 @@ impl IndexStore {
                )
                SELECT s.bucket,
                       COUNT(DISTINCT s.logical_key) AS sessions,
-                      COALESCE(SUM(t.cost_usd), 0),
-                      COALESCE(SUM(t.input_tokens), 0),
-                      COALESCE(SUM(t.output_tokens), 0),
-                      COALESCE(SUM(t.cache_creation_tokens), 0),
-                      COALESCE(SUM(t.cache_read_tokens), 0),
+                      COALESCE(SUM(s.total_cost_usd), 0.0),
+                      COALESCE(SUM(s.total_input_tokens), 0),
+                      COALESCE(SUM(s.total_output_tokens), 0),
+                      COALESCE(SUM(s.total_cache_creation_tokens), 0),
+                      COALESCE(SUM(s.total_cache_read_tokens), 0),
                       COALESCE(SUM(tb.tool_calls), 0),
                       COALESCE(SUM(pb.pr_count), 0),
                       CASE WHEN COALESCE(SUM(ts.turn_count), 0) > 0
                            THEN SUM(ts.total_turn_duration_ms) / SUM(ts.turn_count)
                            ELSE NULL
                       END,
-                      SUM(t.reported), SUM(t.unreported), SUM(t.unknown_rows)
+                      COALESCE(SUM(s.cw_reported), 0),
+                      COALESCE(SUM(s.cw_unreported), 0),
+                      COALESCE(SUM(s.cw_unknown), 0)
                FROM filtered_sessions s
-               LEFT JOIN token_by_session t ON t.session_id = s.id
                LEFT JOIN tools_by_session tb ON tb.session_id = s.id
                LEFT JOIN prs_by_session pb ON pb.session_rowid = s.id
                LEFT JOIN turns_by_session ts ON ts.session_rowid = s.id
@@ -6067,27 +6434,31 @@ impl IndexStore {
                LIMIT ?"#
         );
         let mut binds = pred_params;
-        binds.push(SqlValue::Integer(limit as i64));
+        if let Some(ts) = min_ts_bound {
+            binds.push(SqlValue::Integer(ts));
+        }
+        binds.push(SqlValue::Integer(take as i64));
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(binds), |row| {
-            Ok(TimelineRow {
-                bucket: row
-                    .get::<_, Option<String>>(0)?
-                    .unwrap_or_else(|| "-".to_string()),
-                session_count: row.get(1)?,
-                cost_usd: row.get(2)?,
-                input_tokens: row.get(3)?,
-                output_tokens: row.get(4)?,
-                cache_creation_tokens: row.get(5)?,
-                cache_read_tokens: row.get(6)?,
-                tool_calls: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                pr_count: row.get(8)?,
-                avg_turn_duration_ms: row.get(9)?,
-                cache_write_coverage: read_coverage(row, 10)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let rows = stmt
+            .query_map(params_from_iter(binds), |row| {
+                Ok(TimelineRow {
+                    bucket: row
+                        .get::<_, Option<String>>(0)?
+                        .unwrap_or_else(|| "-".to_string()),
+                    session_count: row.get(1)?,
+                    cost_usd: row.get(2)?,
+                    input_tokens: row.get(3)?,
+                    output_tokens: row.get(4)?,
+                    cache_creation_tokens: row.get(5)?,
+                    cache_read_tokens: row.get(6)?,
+                    tool_calls: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                    pr_count: row.get(8)?,
+                    avg_turn_duration_ms: row.get(9)?,
+                    cache_write_coverage: read_coverage(row, 10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((rows, total_buckets))
     }
 
     pub fn query_activity(&self, filter: &ResolvedFilter, limit: usize) -> Result<ActivityData> {
@@ -7572,19 +7943,6 @@ fn session_model_label(
     }
 }
 
-fn model_families_from_concat(raw: Option<&str>) -> Vec<String> {
-    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
-        return Vec::new();
-    };
-    let mut seen = std::collections::HashSet::new();
-    raw.split(',')
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(|m| ModelPricing::name(Some(m)).to_string())
-        .filter(|f| !f.is_empty() && seen.insert(f.clone()))
-        .collect()
-}
-
 /// Rank distinct model families by total spend descending (with count tie-break)
 /// from `GROUP_CONCAT(model || char(30) || cost_usd, char(31))`.
 fn model_families_by_cost(raw: Option<&str>) -> Vec<String> {
@@ -7646,22 +8004,5 @@ fn items_by_cost(raw: Option<&str>) -> Vec<String> {
             .then_with(|| b.1.1.cmp(&a.1.1))
             .then_with(|| a.0.cmp(&b.0))
     });
-    pairs.into_iter().map(|(item, _)| item).collect()
-}
-
-/// Rank distinct items by frequency descending from `GROUP_CONCAT(item, char(31))`.
-fn items_by_frequency(raw: Option<&str>) -> Vec<String> {
-    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for item in raw.split('\x1f') {
-        let trimmed = item.trim();
-        if !trimmed.is_empty() {
-            *counts.entry(trimmed.to_string()).or_insert(0) += 1;
-        }
-    }
-    let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
-    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     pairs.into_iter().map(|(item, _)| item).collect()
 }

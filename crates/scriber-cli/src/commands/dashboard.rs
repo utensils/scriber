@@ -13,9 +13,10 @@ pub fn run() -> Result<()> {
     let idx = open_fresh_index(&providers)?;
 
     let all_filter = ResolvedFilter::default();
-    let all_summary = idx.query_summary(&all_filter)?;
+    let week_since_ms = parse_when("7d", false)?;
+    let kpis = idx.query_dashboard_kpis(week_since_ms)?;
 
-    if all_summary.total_sessions == 0 {
+    if kpis.total_sessions == 0 {
         println!("{}  No sessions indexed yet.", ui::section_title("scriber"));
         ui::print_note_wrapped(
             "Checked default transcript directories (~/.claude, ~/.codex, ~/.copilot, ~/.gemini, ...). Run 'scriber sync --status --deep' to inspect all 21 providers, or pass '--session-dir <provider>=<path>'.",
@@ -24,35 +25,34 @@ pub fn run() -> Result<()> {
     }
 
     let week_filter = ResolvedFilter {
-        since_ms: parse_when("7d", false).ok(),
+        since_ms: Some(week_since_ms),
         ..Default::default()
     };
-    let week_summary = idx.query_summary(&week_filter)?;
     let raw_top_projects = idx.query_projects(None, &week_filter, usize::MAX)?;
     let mut top_projects = rollup_projects(raw_top_projects);
     top_projects.truncate(5);
     let recent_sessions = idx.query_sessions(None, None, &all_filter, 5)?;
 
     let width = ui::term_width();
-    let total_n = all_summary.total_sessions as u64;
+    let total_n = kpis.total_sessions as u64;
     let left_kpi = format!(
         "{} {} ({} today · {} last 7d)",
         ui::emphasis(&ui::fmt_count(total_n)),
         ui::plural(total_n, "session", "sessions"),
-        ui::fmt_count(all_summary.sessions_today as u64),
-        ui::fmt_count(week_summary.total_sessions as u64),
+        ui::fmt_count(kpis.sessions_today as u64),
+        ui::fmt_count(kpis.sessions_7d as u64),
     );
     let right_kpi = format!(
         "{} total ({} last 7d)",
-        ui::cost_bold(all_summary.total_cost),
-        ui::cost(week_summary.total_cost),
+        ui::cost_bold(kpis.total_cost),
+        ui::cost(kpis.cost_7d),
     );
     let single_line_len = 9
-        + ui::fmt_count(all_summary.total_sessions as u64).len()
-        + ui::fmt_count(all_summary.sessions_today as u64).len()
-        + ui::fmt_count(week_summary.total_sessions as u64).len()
-        + ui::fmt_cost(all_summary.total_cost).len()
-        + ui::fmt_cost(week_summary.total_cost).len()
+        + ui::fmt_count(kpis.total_sessions as u64).len()
+        + ui::fmt_count(kpis.sessions_today as u64).len()
+        + ui::fmt_count(kpis.sessions_7d as u64).len()
+        + ui::fmt_cost(kpis.total_cost).len()
+        + ui::fmt_cost(kpis.cost_7d).len()
         + 42;
     if single_line_len <= width {
         println!(

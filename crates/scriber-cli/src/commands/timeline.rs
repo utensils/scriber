@@ -8,9 +8,7 @@ pub fn run(weekly: bool, limit: usize, json: bool, filter: &ResolvedFilter) -> R
     let providers = enabled_default()?;
     let mut idx = crate::commands::open_fresh_index(&providers)?;
     idx.ensure_pr_links_fresh(&providers)?;
-    let mut rows = idx.query_timeline(filter, weekly, usize::MAX)?;
-    let total_buckets = rows.len();
-    rows.truncate(limit);
+    let (rows, total_buckets) = idx.query_timeline_with_total(filter, weekly, limit)?;
 
     if json {
         let output: Vec<_> = rows

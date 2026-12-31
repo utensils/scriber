@@ -1476,7 +1476,11 @@ fn cache_write_backfill_repairs_matching_usage_once_and_retains_unknowns() {
     fs::remove_file(projects.join("-tmp-demo/offdisk.jsonl")).unwrap();
     let conn = Connection::open(&db).unwrap();
     // Recreate v10, including a lost write counter and a richer retained copy.
-    conn.execute_batch("ALTER TABLE token_usage DROP COLUMN cache_write_reported;
+    conn.execute_batch("DROP TRIGGER IF EXISTS trg_tu_ai;
+        DROP TRIGGER IF EXISTS trg_tu_au;
+        DROP TRIGGER IF EXISTS trg_tu_ad;
+        DROP INDEX IF EXISTS idx_token_usage_covering;
+        ALTER TABLE token_usage DROP COLUMN cache_write_reported;
         ALTER TABLE token_usage DROP COLUMN cache_write_unreported;
         UPDATE meta SET value='10' WHERE key='schema_version';
         UPDATE token_usage SET cost_source='provider',cost_usd=42 WHERE session_id IN (SELECT id FROM sessions WHERE session_id='provider');
@@ -1588,7 +1592,7 @@ fn v11_database_migrates_in_place_to_v12_without_rebuild() {
     // The protect_messages trigger aborts if migration rewrites any message.
     drop(IndexStore::open_at(&db).unwrap());
 
-    assert_eq!(meta_value(&conn, "schema_version").as_deref(), Some("13"));
+    assert_eq!(meta_value(&conn, "schema_version").as_deref(), Some("14"));
     let (fp, reported, _) = backfill_state(&conn);
     assert_eq!(fp, None, "migrated rows start with no backfill attempt");
     assert_eq!(reported, None, "unknown coverage must stay NULL");

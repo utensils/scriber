@@ -9,9 +9,9 @@ pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
     let providers = enabled_default()?;
     let mut idx = crate::commands::open_fresh_index(&providers)?;
     idx.ensure_pr_links_fresh(&providers)?;
-    let data = idx.query_activity(filter, limit)?;
 
     if json {
+        let data = idx.query_activity(filter, limit)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -57,16 +57,23 @@ pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
         return Ok(());
     }
 
-    let total_tokens = (data.summary.total_input_tokens
-        + data.summary.total_output_tokens
-        + data.summary.total_cache_creation
-        + data.summary.total_cache_read) as u64;
+    // Human view only needs total sessions/cost/tokens + the four focused lists
+    // — avoids running the 13-query `query_summary` and duplicate `query_turn_stats`.
+    let totals = idx.query_cost_summary(None, filter)?;
+    let recent_sessions = idx.query_sessions(None, None, filter, limit)?;
+    let recent_prs = idx.query_pr_links(None, filter, limit)?;
+    let hot_files = idx.query_file_mods(None, None, filter, limit)?;
+
+    let total_tokens = (totals.input_tokens
+        + totals.output_tokens
+        + totals.cache_creation_tokens
+        + totals.cache_read_tokens) as u64;
     let width = ui::term_width();
 
-    if data.summary.total_sessions == 0
-        && data.recent_sessions.is_empty()
-        && data.recent_prs.is_empty()
-        && data.hot_files.is_empty()
+    if totals.session_count == 0
+        && recent_sessions.is_empty()
+        && recent_prs.is_empty()
+        && hot_files.is_empty()
     {
         ui::print_empty_filtered("activity", None, None, filter);
         return Ok(());
@@ -78,16 +85,16 @@ pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
     println!(
         "{}  Sessions: {}  {}  Cost: {}  {}  Tokens: {}",
         ui::section_title("Activity"),
-        ui::emphasis(&ui::fmt_count(data.summary.total_sessions as u64)),
+        ui::emphasis(&ui::fmt_count(totals.session_count as u64)),
         ui::note("·"),
-        ui::cost_bold(data.summary.total_cost),
+        ui::cost_bold(totals.cost_usd),
         ui::note("·"),
         ui::emphasis(&ui::fmt_tokens(total_tokens)),
     );
 
-    print_sessions(&idx, &data.recent_sessions, width);
-    print_prs(&data.recent_prs, width);
-    print_files(&data.hot_files);
+    print_sessions(&idx, &recent_sessions, width);
+    print_prs(&recent_prs, width);
+    print_files(&hot_files);
     print_slow(&slow_projects);
     Ok(())
 }

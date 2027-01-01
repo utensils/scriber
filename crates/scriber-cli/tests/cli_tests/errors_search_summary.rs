@@ -61,7 +61,7 @@ fn nested_parse_error_scopes_usage_to_subsubcommand() {
         "scopes to nested command:\n{err}"
     );
     assert!(
-        err.contains("scriber skills generate --target agents --dir ."),
+        err.contains("scriber skills --dir ./scriber-skills"),
         "shows nested command examples:\n{err}"
     );
     assert!(err.contains("try 'scriber skills generate --help'"));
@@ -70,12 +70,12 @@ fn nested_parse_error_scopes_usage_to_subsubcommand() {
 #[test]
 fn invalid_skills_target_shows_target_examples() {
     let home = fixture_home();
-    let out = run(home.path(), &["skills", "generate", "--target", "nope"]);
+    let out = run(home.path(), &["skills", "--target", "nope"]);
     assert_eq!(out.status.code(), Some(2));
     let err = stderr_of(&out);
     assert!(err.contains("invalid value 'nope'"));
     assert!(err.contains("Accepted targets:"));
-    assert!(err.contains("claude-code, agents (alias: codex), antigravity"));
+    assert!(err.contains("claude-code, agents, codex, antigravity (alias: gemini)"));
 }
 
 #[test]
@@ -85,8 +85,8 @@ fn skills_parent_parse_error_shows_examples() {
     assert_eq!(out.status.code(), Some(2));
     let err = stderr_of(&out);
     assert!(err.contains("Usage: scriber skills"));
-    assert!(err.contains("scriber skills generate"));
-    assert!(err.contains("scriber skills install --global --target agents"));
+    assert!(err.contains("scriber skills --global"));
+    assert!(err.contains("scriber skills --dry-run"));
 }
 
 #[test]
@@ -177,12 +177,9 @@ fn representative_help_outputs_include_examples() {
         ),
         (
             &["skills", "generate", "--help"][..],
-            "scriber skills generate --target agents --dir .",
+            "scriber skills --dir ./scriber-skills",
         ),
-        (
-            &["skills", "--help"][..],
-            "scriber skills install --global --target agents",
-        ),
+        (&["skills", "--help"][..], "scriber skills --global"),
     ] {
         let out = run(home.path(), args);
         assert!(out.status.success(), "stderr: {}", stderr_of(&out));

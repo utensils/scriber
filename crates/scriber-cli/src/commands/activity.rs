@@ -11,19 +11,24 @@ pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
     idx.ensure_pr_links_fresh(&providers)?;
 
     if json {
-        let data = idx.query_activity(filter, limit)?;
+        let summary = idx.query_summary(filter)?;
+        let recent_sessions = idx.query_sessions(None, None, filter, limit)?;
+        let recent_prs = idx.query_pr_links(None, filter, limit)?;
+        let hot_files = idx.query_file_mods(None, None, filter, limit)?;
+        let mut slow_projects = crate::commands::turns::canonical_turn_stats(&idx, None, filter)?;
+        slow_projects.truncate(limit);
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "summary": {
-                    "sessions": data.summary.total_sessions,
-                    "cost_usd": data.summary.total_cost,
-                    "tokens": data.summary.total_input_tokens + data.summary.total_output_tokens + data.summary.total_cache_creation + data.summary.total_cache_read,
-                    "pr_count": data.summary.pr_count,
-                    "files_modified_count": data.summary.files_modified_count,
-                    "avg_turn_duration_ms": data.summary.avg_turn_duration_ms,
+                    "sessions": summary.total_sessions,
+                    "cost_usd": summary.total_cost,
+                    "tokens": summary.total_input_tokens + summary.total_output_tokens + summary.total_cache_creation + summary.total_cache_read,
+                    "pr_count": summary.pr_count,
+                    "files_modified_count": summary.files_modified_count,
+                    "avg_turn_duration_ms": summary.avg_turn_duration_ms,
                 },
-                "recent_sessions": data.recent_sessions.iter().map(|s| serde_json::json!({
+                "recent_sessions": recent_sessions.iter().map(|s| serde_json::json!({
                     "provider": s.provider,
                     "project": s.project_name,
                     "session_id": s.session_id,
@@ -31,7 +36,7 @@ pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
                     "model": s.model,
                     "cost_known": true,
                 })).collect::<Vec<_>>(),
-                "recent_prs": data.recent_prs.iter().map(|p| serde_json::json!({
+                "recent_prs": recent_prs.iter().map(|p| serde_json::json!({
                     "provider": p.provider,
                     "project": p.project,
                     "session_id": p.session_id,
@@ -40,13 +45,13 @@ pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
                     "pr_repository": p.pr_repository,
                     "pr_url": p.pr_url,
                 })).collect::<Vec<_>>(),
-                "hot_files": data.hot_files.iter().map(|f| serde_json::json!({
+                "hot_files": hot_files.iter().map(|f| serde_json::json!({
                     "file_path": f.file_path,
                     "modification_count": f.modification_count,
                     "distinct_session_count": f.distinct_session_count,
                     "top_project": f.top_project,
                 })).collect::<Vec<_>>(),
-                "slow_projects": data.slow_projects.iter().map(|t| serde_json::json!({
+                "slow_projects": slow_projects.iter().map(|t| serde_json::json!({
                     "project": t.project,
                     "turn_count": t.turn_count,
                     "avg_duration_ms": t.avg_duration_ms,
@@ -198,24 +203,15 @@ fn print_files(rows: &[scriber::index::FileModRow]) {
     );
 
     let mut table = SmartTable::new(cols);
-    for f in rows {
-        let display_file = crate::commands::files::shorten_file_for_project(
-            &f.file_path,
-            f.top_project.as_deref(),
-        );
-        let top_proj = f
-            .top_project
-            .as_deref()
-            .map(ui::display_project)
-            .unwrap_or_else(|| "-".to_string());
+    for row in crate::commands::files::prepare_display_rows(rows) {
         let mut cells = vec![
-            SmartCell::project(display_file),
-            SmartCell::count(f.modification_count as u64),
+            SmartCell::project(row.display_file),
+            SmartCell::count(row.mod_count as u64),
         ];
         if show_sessions {
-            cells.push(SmartCell::count(f.distinct_session_count as u64));
+            cells.push(SmartCell::count(row.sess_count as u64));
         }
-        cells.push(SmartCell::dim(top_proj));
+        cells.push(SmartCell::dim(row.top_proj));
         table.add_row(cells);
     }
     println!("{table}");

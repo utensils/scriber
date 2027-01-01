@@ -12,6 +12,7 @@ use super::helpers::{
     parse_usage_modifiers_json,
 };
 use super::pr_backfill::{backfill_codex_pr_links, backfill_pi_pr_links};
+use super::sync_write::repair_opencode_zero_costs_for_overrides;
 use crate::providers::Provider;
 
 impl IndexStore {
@@ -282,6 +283,11 @@ impl IndexStore {
         let stored_fp = self.meta_get("pricing_overrides_fp").unwrap_or_default();
         if stored >= PRICING_REVISION && stored_fp == active_fp {
             return Ok(());
+        }
+        if stored_fp != active_fp {
+            let tx = self.conn.unchecked_transaction()?;
+            let _ = repair_opencode_zero_costs_for_overrides(&tx)?;
+            tx.commit()?;
         }
         self.reprice_computed_costs()?;
         self.conn.execute(

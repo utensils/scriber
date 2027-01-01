@@ -1,34 +1,36 @@
 # Agent Skill
 
 scriber ships an [agent skill](https://docs.anthropic.com/en/docs/claude-code/skills) that lets
-Claude Code, OpenAI Codex, Pi, and OpenClaw run scriber commands on your behalf without
-extra setup. Generate and install it with [`scriber skills`](/commands/skills).
+Claude Code, OpenAI Codex, Antigravity, Cursor, Goose, Pi, OMP, OpenCode, Copilot, OpenClaw,
+Qwen Code, Droid, Cline, Roo, Kilo, Continue, Vibe, and Kiro run scriber commands on your behalf
+without extra setup. Install or update it with [`scriber skills`](/commands/skills).
 
 ## What is a skill?
 
-A Claude Code skill is a `SKILL.md` file that teaches Claude how to use a tool. When the skill is
-loaded, Claude knows every subcommand, flag, and JSON output shape for scriber. It can answer
+A skill is a `SKILL.md` file that teaches coding agents how to use a tool. When the skill is
+loaded, the agent knows every subcommand, flag, and JSON output shape for scriber. It can answer
 questions like "which project cost the most this week?" or "find sessions where I worked on the auth
 middleware" by running the right `scriber` command and interpreting the result.
 
-## Installing the skill
+## Installing and updating the skill
 
 The easiest way is the built-in [`skills`](/commands/skills) command, which
-generates the skill from the live CLI (so it never drifts) and writes it into
-the right place for your harness — Claude Code, OpenAI Codex, Pi, or OpenClaw.
+generates the skill from the live CLI (so it never drifts) and installs or
+updates it in place for your installed harnesses:
 
 ```bash
-scriber skills install --global --target claude-code
-scriber skills install --global --target agents       # Codex, Antigravity, OpenCode shared standard
-scriber skills install --global --target antigravity  # ~/.gemini/skills/scriber
-scriber skills install --target claude-code,agents,antigravity,cursor,pi,openclaw
+scriber skills --global                                  # auto-detect every installed harness under ~/
+scriber skills --global --dry-run                        # preview without writing
+scriber skills --global --target claude-code,codex,goose # explicit harnesses
+scriber skills                                           # install in the current project (auto --global in $HOME)
 ```
 
-Run `scriber skills generate` first if you want to review the files before they
-go live — it writes a copy to `./scriber-skills/`. See the
-[`skills` command](/commands/skills) for every target and flag.
+Unmodified scriber-managed skill files embed a SHA-256 fingerprint, so re-running
+`scriber skills --global` after an upgrade updates them automatically **without
+needing `--force`**. Any file with local customizations is protected unless you
+explicitly pass `--force`.
 
-Upgrading from `claudex`? `scriber skills install` automatically removes legacy
+Upgrading from `claudex`? `scriber skills` automatically removes legacy
 `claudex` skill directories (and replaces any `<!-- claudex:start -->` block in
 `AGENTS.md`) for the target harnesses you install so agents never load both
 skills side by side.
@@ -55,7 +57,7 @@ Once installed, you can invoke it directly:
 /scriber cost --by model --project myrepo
 ```
 
-Or just ask Claude naturally — it will invoke the skill automatically when your question is about
+Or just ask naturally — your agent will invoke the skill automatically when your question is about
 session history, costs, or tool usage:
 
 > "How much have I spent on the utensils project this week?"
@@ -81,14 +83,11 @@ scriber cost --json | jq 'max_by(.cost_usd) | {project, cost_usd}'
 
 ## Keeping the skill up to date
 
-Pull the latest version any time scriber ships new subcommands or flag changes:
+After upgrading `scriber`, refresh all your detected harnesses in one command (no `--force` needed):
 
 ```bash
-curl -sL https://raw.githubusercontent.com/utensils/scriber/main/.claude/skills/scriber/SKILL.md \
-  -o ~/.claude/skills/scriber/SKILL.md
+scriber skills --global
 ```
-
-The skill file itself contains a self-update reminder at the bottom with this same command.
 
 ## Skill source
 

@@ -488,6 +488,92 @@ fn accumulate(
     }
 }
 
+fn is_known_cloud_provider_id(provider: &str) -> bool {
+    matches!(
+        provider,
+        "anthropic"
+            | "openai"
+            | "google"
+            | "google-vertex"
+            | "google-vertex-anthropic"
+            | "amazon-bedrock"
+            | "bedrock"
+            | "azure"
+            | "azure-cognitive-services"
+            | "openrouter"
+            | "xai"
+            | "deepseek"
+            | "mistral"
+            | "mistralai"
+            | "moonshot"
+            | "moonshotai"
+            | "moonshotai-cn"
+            | "zhipu"
+            | "zhipuai"
+            | "bigmodel"
+            | "zai"
+            | "zai-coding-plan"
+            | "z-ai"
+            | "minimax"
+            | "qwen"
+            | "dashscope"
+            | "alibaba"
+            | "together"
+            | "togetherai"
+            | "fireworks"
+            | "fireworks-ai"
+            | "novita"
+            | "groq"
+            | "cerebras"
+            | "perplexity"
+            | "cohere"
+            | "vercel"
+            | "cloudflare"
+            | "cloudflare-ai-gateway"
+            | "github-models"
+            | "traycer-anthropic"
+            | "traycer-openai"
+            | "traycer-google"
+    )
+}
+
+/// Return `true` when `model` is prefixed with a known paid commercial cloud
+/// provider namespace (and is not explicitly `:free` / local).
+fn opencode_is_known_cloud_namespace(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() || crate::types::ModelPricing::is_explicitly_free(&lower) {
+        return false;
+    }
+    lower
+        .split_once('/')
+        .is_some_and(|(provider, _)| is_known_cloud_provider_id(provider))
+}
+
+/// Return `true` when `model` belongs to a namespace that must NEVER fall back
+/// to scriber's built-in rate card unless the user explicitly configures a
+/// positive `pricing_overrides` entry (GitHub Copilot / Copilot Enterprise,
+/// arbitrary self-hosted prefixes like `homelab/*`, and local runtimes).
+pub(crate) fn opencode_is_ineligible_namespace(model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(overridden) = crate::types::lookup_pricing_override(&lower) {
+        return !(overridden.input_per_mtok > 0.0
+            || overridden.output_per_mtok > 0.0
+            || overridden.cache_write_per_mtok > 0.0
+            || overridden.cache_read_per_mtok > 0.0);
+    }
+    if lower.starts_with("github-copilot/") || lower.starts_with("github-copilot-enterprise/") {
+        return true;
+    }
+    if let Some((provider, _)) = lower.split_once('/') {
+        return !is_known_cloud_provider_id(provider);
+    }
+    false
+}
+
 /// Return `true` when an OpenCode/Kilo `cost: 0` model key should fall back to
 /// scriber's built-in rate card. Only bare recognized cloud model IDs or keys
 /// prefixed with a known paid cloud provider namespace qualify — arbitrary
@@ -499,53 +585,16 @@ pub(crate) fn opencode_should_fallback_zero_cost(model: &str, ts_ms: Option<i64>
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("github-copilot/") || lower.starts_with("github-copilot-enterprise/") {
-        return false;
+    // Explicit user `pricing_overrides` in config.json take precedence even for
+    // custom self-hosted prefixes (e.g. `homelab/*`) or `$0` overrides.
+    if let Some(overridden) = crate::types::lookup_pricing_override(&lower) {
+        return overridden.input_per_mtok > 0.0
+            || overridden.output_per_mtok > 0.0
+            || overridden.cache_write_per_mtok > 0.0
+            || overridden.cache_read_per_mtok > 0.0;
     }
-    if let Some((provider, _)) = lower.split_once('/') {
-        let known_cloud_provider = matches!(
-            provider,
-            "anthropic"
-                | "openai"
-                | "google"
-                | "google-vertex"
-                | "google-vertex-anthropic"
-                | "amazon-bedrock"
-                | "bedrock"
-                | "azure"
-                | "azure-cognitive-services"
-                | "openrouter"
-                | "xai"
-                | "deepseek"
-                | "mistral"
-                | "moonshot"
-                | "moonshotai"
-                | "zhipu"
-                | "zhipuai"
-                | "zai"
-                | "z-ai"
-                | "minimax"
-                | "qwen"
-                | "dashscope"
-                | "alibaba"
-                | "together"
-                | "togetherai"
-                | "fireworks"
-                | "fireworks-ai"
-                | "groq"
-                | "perplexity"
-                | "cohere"
-                | "vercel"
-                | "cloudflare"
-                | "cloudflare-ai-gateway"
-                | "github-models"
-                | "traycer-anthropic"
-                | "traycer-openai"
-                | "traycer-google"
-        );
-        if !known_cloud_provider {
-            return false;
-        }
+    if opencode_is_ineligible_namespace(trimmed) {
+        return false;
     }
     let p = crate::types::ModelPricing::for_model_at(Some(trimmed), ts_ms);
     p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
@@ -583,7 +632,15 @@ fn finish(
             }
         } else if let Some(pos) = acc.positive_cost {
             stats.embedded_cost = Some(pos);
-        } else if acc.saw_zero_cost_field {
+        } else if opencode_is_known_cloud_namespace(key) && stats.usage.total_tokens() > 0 {
+            // Known commercial cloud provider model not yet in the built-in
+            // rate card: leave `embedded_cost = None` (`cost_source = 'computed'`,
+            // `$0` today) whether `"cost": 0` was logged or omitted, so future
+            // `PRICING_REVISION` bumps price it automatically.
+        } else if acc.saw_zero_cost_field || opencode_is_ineligible_namespace(key) {
+            // Logged-zero-cost free/local/zero-token rows or ineligible
+            // namespaces (GitHub Copilot, self-hosted prefixes) store `$0` as
+            // `'provider'`.
             stats.embedded_cost = Some(0.0);
         }
     }

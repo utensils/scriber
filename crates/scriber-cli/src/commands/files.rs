@@ -65,6 +65,35 @@ pub fn run(
             .max_width(30)
             .priority(1),
     ]);
+    let prepared = prepare_display_rows(&rows);
+
+    for row in prepared {
+        table.add_row(vec![
+            SmartCell::project(row.display_file),
+            SmartCell::count(row.mod_count as u64),
+            SmartCell::count(row.sess_count as u64),
+            SmartCell::dim(row.last_touched),
+            SmartCell::dim(row.top_proj),
+        ]);
+    }
+    println!("{table}");
+    table.print_hidden_hint();
+    ui::print_top_count_footer(rows.len(), total_files, "files");
+    Ok(())
+}
+
+pub(crate) struct PreparedFileRow<'a> {
+    pub(crate) display_file: String,
+    pub(crate) top_proj: String,
+    pub(crate) raw_proj: Option<&'a str>,
+    pub(crate) mod_count: i64,
+    pub(crate) sess_count: i64,
+    pub(crate) last_touched: String,
+}
+
+pub(crate) fn prepare_display_rows(
+    rows: &[scriber::index::FileModRow],
+) -> Vec<PreparedFileRow<'_>> {
     let mut prepared: Vec<PreparedFileRow<'_>> = rows
         .iter()
         .map(|r| {
@@ -89,29 +118,7 @@ pub fn run(
         })
         .collect();
     disambiguate_colliding_files(&mut prepared);
-
-    for row in prepared {
-        table.add_row(vec![
-            SmartCell::project(row.display_file),
-            SmartCell::count(row.mod_count as u64),
-            SmartCell::count(row.sess_count as u64),
-            SmartCell::dim(row.last_touched),
-            SmartCell::dim(row.top_proj),
-        ]);
-    }
-    println!("{table}");
-    table.print_hidden_hint();
-    ui::print_top_count_footer(rows.len(), total_files, "files");
-    Ok(())
-}
-
-struct PreparedFileRow<'a> {
-    display_file: String,
-    top_proj: String,
-    raw_proj: Option<&'a str>,
-    mod_count: i64,
-    sess_count: i64,
-    last_touched: String,
+    prepared
 }
 
 /// Trim a redundant leading project root from absolute file paths so sibling

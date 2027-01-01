@@ -202,9 +202,159 @@ fn repair_retained_opencode_zero_costs(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let _ = apply_retained_opencode_zero_cost_repairs(tx, rows)?;
+    Ok(())
+}
+
+/// Global one-time repair of OpenCode and OpenCode-format Kilo DB rows across
+/// ALL hosts and disk states (invoked on index open via
+/// `RETAINED_PROVIDER_COST_REVISION`). Covering `present_on_disk = 1` as well
+/// as `0` ensures machines where `~/.local/share/opencode` was removed (so the
+/// provider is no longer enabled and never syncs) still get both eligible
+/// `$0 provider` cloud rows promoted and legacy ineligible `computed` rows
+/// (such as costless `github-copilot/*` entries) reverted.
+pub(super) fn repair_retained_opencode_zero_costs_all_hosts(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<usize> {
+    let rows = select_zero_cost_opencode_rows(tx, None)?;
+    let mut changed = apply_retained_opencode_zero_cost_repairs(tx, rows)?;
+    changed += revert_ineligible_opencode_computed_rows(tx, None)?;
+    Ok(changed)
+}
+
+/// Reconcile OpenCode and OpenCode-format Kilo DB `token_usage` rows for a
+/// specific set of merged session rowids (regardless of `host` or
+/// `present_on_disk`):
+/// 1. Revert `cost_source = 'computed'` rows whose model is NOT eligible for
+///    zero-cost fallback under the destination machine's active overrides back
+///    to `cost_usd = 0.0, cost_source = 'provider'` (preventing override-promoted
+///    Copilot/self-hosted rows from picking up built-in rates on merge).
+/// 2. Promote `cost_source = 'provider', cost_usd = 0.0` rows whose model IS
+///    eligible under the destination machine's active rate card / overrides.
+pub(super) fn reconcile_opencode_costs_for_sessions(
+    tx: &rusqlite::Transaction<'_>,
+    session_ids: &[i64],
+) -> Result<usize> {
+    if session_ids.is_empty() {
+        return Ok(0);
+    }
+    let filter = super::helpers::id_filter(session_ids, "s.id");
+    let mut changed = revert_ineligible_opencode_computed_rows(tx, Some(&filter))?;
+    let rows = select_zero_cost_opencode_rows(tx, Some(&filter))?;
+    changed += apply_retained_opencode_zero_cost_repairs(tx, rows)?;
+    Ok(changed)
+}
+
+/// Re-evaluate ALL OpenCode and OpenCode-format Kilo DB `token_usage` rows
+/// when `pricing_overrides` changes:
+/// 1. Promote `cost_source = 'provider', cost_usd = 0.0` rows (including live
+///    local rows) to `'computed'` when an active override now prices them.
+/// 2. Revert `cost_source = 'computed'` rows back to `cost_usd = 0.0,
+///    cost_source = 'provider'` when an override was removed and
+///    `opencode_should_fallback_zero_cost` is now `false` (e.g. `github-copilot/*`
+///    or `homelab/*`), so removing an override never leaves permanent built-in
+///    charges behind.
+pub(super) fn repair_opencode_zero_costs_for_overrides(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<usize> {
+    let rows = select_zero_cost_opencode_rows(tx, None)?;
+    let mut changed = apply_retained_opencode_zero_cost_repairs(tx, rows)?;
+    changed += revert_ineligible_opencode_computed_rows(tx, None)?;
+    Ok(changed)
+}
+
+fn select_zero_cost_opencode_rows(
+    tx: &rusqlite::Transaction<'_>,
+    extra_filter: Option<&str>,
+) -> Result<Vec<RetainedZeroCostRow>> {
+    let extra = extra_filter
+        .map(|f| format!(" AND {f}"))
+        .unwrap_or_default();
+    let sql = format!(
+        "SELECT tu.rowid, tu.model, tu.input_tokens, tu.output_tokens,
+                tu.cache_creation_tokens, tu.cache_read_tokens, s.first_timestamp
+         FROM token_usage tu
+         JOIN sessions s ON s.id = tu.session_id
+         WHERE s.provider IN ('opencode', 'kilo')
+           AND (s.provider = 'opencode' OR s.file_path LIKE '%.db/%')
+           AND tu.model IS NOT NULL
+           AND tu.model <> ''
+           AND tu.cost_source = 'provider'
+           AND tu.cost_usd = 0.0
+           AND (tu.input_tokens + tu.output_tokens + tu.cache_creation_tokens + tu.cache_read_tokens) > 0{extra}"
+    );
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(RetainedZeroCostRow {
+                rowid: r.get(0)?,
+                model: r.get(1)?,
+                inp: r.get(2)?,
+                out: r.get(3)?,
+                cw: r.get(4)?,
+                cr: r.get(5)?,
+                first_ts: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn revert_ineligible_opencode_computed_rows(
+    tx: &rusqlite::Transaction<'_>,
+    extra_filter: Option<&str>,
+) -> Result<usize> {
+    let extra = extra_filter
+        .map(|f| format!(" AND {f}"))
+        .unwrap_or_default();
+    let sql = format!(
+        "SELECT tu.rowid, tu.model, s.first_timestamp
+         FROM token_usage tu
+         JOIN sessions s ON s.id = tu.session_id
+         WHERE s.provider IN ('opencode', 'kilo')
+           AND (s.provider = 'opencode' OR s.file_path LIKE '%.db/%')
+           AND tu.model IS NOT NULL
+           AND tu.model <> ''
+           AND tu.cost_source = 'computed'{extra}"
+    );
+    let computed_rows: Vec<(i64, String, Option<i64>)> = {
+        let mut stmt = tx.prepare(&sql)?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if computed_rows.is_empty() {
+        return Ok(0);
+    }
+    let mut changed = 0usize;
+    let mut revert = tx.prepare_cached(
+        "UPDATE token_usage SET cost_usd = 0.0, cost_source = 'provider' WHERE rowid = ?1",
+    )?;
+    for (rowid, model, _first_ts) in computed_rows {
+        if crate::providers::opencode::opencode_is_ineligible_namespace(&model) {
+            revert.execute(params![rowid])?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+fn apply_retained_opencode_zero_cost_repairs(
+    tx: &rusqlite::Transaction<'_>,
+    rows: Vec<RetainedZeroCostRow>,
+) -> Result<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
     let mut upd = tx.prepare_cached(
         "UPDATE token_usage SET cost_usd = ?1, cost_source = 'computed' WHERE rowid = ?2",
     )?;
+    let mut repaired = 0usize;
     for row in rows {
         let Some(model) = row.model.as_deref().filter(|m| !m.trim().is_empty()) else {
             continue;
@@ -221,9 +371,10 @@ fn repair_retained_opencode_zero_costs(
         let cost = usage.cost_for_model_at(Some(model), row.first_ts);
         if cost > 0.0 {
             upd.execute(params![cost, row.rowid])?;
+            repaired += 1;
         }
     }
-    Ok(())
+    Ok(repaired)
 }
 
 /// Write all derived child rows (`token_usage`, `tool_calls`, `stop_reasons`,

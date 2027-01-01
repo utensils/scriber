@@ -193,7 +193,7 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
     true
 }
 
-pub(super) fn lookup_pricing_override(raw_lower: &str) -> Option<ModelPricing> {
+pub(crate) fn lookup_pricing_override(raw_lower: &str) -> Option<ModelPricing> {
     let guard = PRICING_OVERRIDES.read().ok()?;
     for (pattern, pricing) in &guard.0 {
         if glob_matches(pattern, raw_lower) {

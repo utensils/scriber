@@ -12,6 +12,7 @@ use super::merge_copy::{
     CopySessionCtx, SrcSession, copy_legacy_fts_messages, copy_session_derived,
     inspect_merge_source, load_source_sessions, reprice_merged_sessions, table_exists,
 };
+use super::sync_write::reconcile_opencode_costs_for_sessions;
 use super::types::MergeReport;
 use crate::project::ProjectResolver;
 
@@ -164,6 +165,7 @@ impl IndexStore {
         }
         if report.inserted > 0 || report.updated > 0 {
             reconcile_codex_copies(&tx)?;
+            let _ = reconcile_opencode_costs_for_sessions(&tx, &merged_dst_rowids)?;
             reprice_merged_sessions(&tx, &merged_dst_rowids)?;
         }
         tx.commit()?;

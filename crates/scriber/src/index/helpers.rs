@@ -218,7 +218,7 @@ pub(super) fn read_coverage(
 /// Review promotional rates after 2026-12-31 (Gemini 3.6–3.8 Flash, GPT-6
 /// Rosalind, GPT-6 / 6.2 Astra for Law, GPT-6.2 / 6.3 Astra Healthcare); any
 /// changed published rate needs another bump.
-pub const PRICING_REVISION: i64 = 15;
+pub const PRICING_REVISION: i64 = 16;
 
 /// Revision for canonical project/worktree normalization. Bump when the
 /// 4-layer resolver rules in `crate::project` improve so retained rows are
@@ -261,7 +261,7 @@ pub(super) const PROVIDER_TELEMETRY_REVISION: i64 = 2;
 /// falls back to scriber's rate card, mixed positive/zero-cost messages price
 /// zero-cost tokens separately, and Continue session `totalCost` / free-model
 /// edge cases are handled accurately).
-pub(super) const PROVIDER_COST_REVISION: i64 = 2;
+pub(super) const PROVIDER_COST_REVISION: i64 = 3;
 
 /// Revision for Cursor turn-duration derivation. Earlier builds subtracted
 /// `performance.now()` (`clientStartTime`) from epoch milliseconds
@@ -281,6 +281,15 @@ pub(super) const CORRUPT_EPOCH_DURATION_THRESHOLD_MS: i64 = 1_000_000_000_000;
 /// so machines *with* Cursor still reparse on-disk composers and recover accurate
 /// durations.
 pub(super) const CURSOR_CORRUPT_TURN_CLEANUP_REVISION: i64 = 1;
+
+/// One-time open-time repair revision for retained (off-disk) OpenCode and
+/// OpenCode-format Kilo DB rows stored with `cost_source = 'provider'` and
+/// `cost_usd = 0.0` on known priced cloud models (or legacy ineligible
+/// `computed` rows like `github-copilot/*`). Running globally on open ensures
+/// machines where `~/.local/share/opencode` was removed still receive accurate
+/// historical costs; merged sessions are reconciled separately via
+/// `reconcile_opencode_costs_for_sessions` during `merge_from`.
+pub(super) const RETAINED_PROVIDER_COST_REVISION: i64 = 2;
 
 pub(super) const CODEX_INHERIT_WRAPPER_MODEL_SQL: &str = r#"
 UPDATE sessions

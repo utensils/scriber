@@ -304,3 +304,354 @@ fn test_short_name_truncation() {
     // Should cut at a '/' boundary
     assert!(result[3..].starts_with('/') || result.len() == long.len());
 }
+
+#[test]
+fn open_and_merge_repair_retained_opencode_zero_costs_without_provider_dir() {
+    use rusqlite::{Connection, params};
+    use scriber::index::IndexStore;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("index.db");
+    let _init = IndexStore::open_at(&db_path).unwrap();
+    drop(_init);
+
+    // Seed:
+    // 1. Retained off-disk OpenCode `zai-coding-plan/glm-5` ($0 provider -> promoted)
+    // 2. Local `present_on_disk = 1` OpenCode `anthropic/claude-sonnet-4-6` ($0 provider ->
+    //    promoted even when `~/.local/share/opencode` was removed so provider never syncs)
+    // 3. Retained `github-copilot/claude-sonnet-4-6` ($3.00 computed -> reverted to $0 provider)
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "DELETE FROM meta WHERE key = 'retained_provider_cost_revision'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, indexed_at, provider, host, present_on_disk)
+         VALUES (1, '/tmp/proj', '/gone/opencode.db/s1', 10, 1000, 's1', 1760000000000, 1760000001000, 1000, 'opencode', '', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO token_usage (session_id, model, input_tokens, output_tokens, cost_usd, cost_source)
+         VALUES (1, 'zai-coding-plan/glm-5', 1000000, 0, 0.0, 'provider')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, indexed_at, provider, host, present_on_disk)
+         VALUES (2, '/tmp/proj', '/gone/opencode.db/s2', 10, 1000, 's2', 1760000000000, 1760000001000, 1000, 'opencode', '', 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO token_usage (session_id, model, input_tokens, output_tokens, cost_usd, cost_source)
+         VALUES (2, 'github-copilot/claude-sonnet-4-6', 1000000, 0, 3.0, 'computed')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, indexed_at, provider, host, present_on_disk)
+         VALUES (4, '/tmp/proj', '/gone/opencode.db/s4', 10, 1000, 's4', 1760000000000, 1760000001000, 1000, 'opencode', '', 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO token_usage (session_id, model, input_tokens, output_tokens, cost_usd, cost_source)
+         VALUES (4, 'anthropic/claude-sonnet-4-6', 1000000, 0, 0.0, 'provider')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Opening the DB repairs ALL three rows without running opencode sync.
+    let mut dst = IndexStore::open_at(&db_path).unwrap();
+    let check = Connection::open(&db_path).unwrap();
+    let (cost1, src1): (f64, String) = check
+        .query_row(
+            "SELECT cost_usd, cost_source FROM token_usage WHERE session_id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        cost1 > 0.0,
+        "retained zai-coding-plan/glm-5 must be priced on open"
+    );
+    assert_eq!(src1, "computed");
+    let (cost2, src2): (f64, String) = check
+        .query_row(
+            "SELECT cost_usd, cost_source FROM token_usage WHERE session_id = 2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        cost2, 0.0,
+        "legacy computed github-copilot row must revert to $0"
+    );
+    assert_eq!(src2, "provider");
+    let (cost4, src4): (f64, String) = check
+        .query_row(
+            "SELECT cost_usd, cost_source FROM token_usage WHERE session_id = 4",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        cost4 > 0.0,
+        "present_on_disk=1 local opencode cloud row must also repair on open when provider dir is gone"
+    );
+    assert_eq!(src4, "computed");
+
+    // Also verify `merge_from` repairs legacy $0 OpenCode rows imported from another DB.
+    let src_db = tmp.path().join("remote.db");
+    let _src_init = IndexStore::open_at(&src_db).unwrap();
+    drop(_src_init);
+    let sconn = Connection::open(&src_db).unwrap();
+    sconn
+        .execute(
+            "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, indexed_at, provider, host, present_on_disk)
+             VALUES (1, '/tmp/proj', '/remote/opencode.db/s3', 10, 1000, 's3', 1760000000000, 1760000001000, 1000, 'opencode', '', 1)",
+            [],
+        )
+        .unwrap();
+    sconn
+        .execute(
+            "INSERT INTO token_usage (session_id, model, input_tokens, output_tokens, cost_usd, cost_source)
+             VALUES (1, 'moonshotai-cn/kimi-k2.5', 1000000, 0, 0.0, 'provider')",
+            [],
+        )
+        .unwrap();
+    drop(sconn);
+
+    let report = dst.merge_from_host(&src_db, Some("hal9000")).unwrap();
+    assert_eq!(report.inserted, 1);
+    let (cost3, src3): (f64, String) = check
+        .query_row(
+            "SELECT tu.cost_usd, tu.cost_source
+             FROM token_usage tu JOIN sessions s ON s.id = tu.session_id
+             WHERE s.session_id = ?1",
+            params!["s3"],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        cost3 > 0.0,
+        "merged remote moonshotai-cn/kimi-k2.5 must be priced"
+    );
+    assert_eq!(src3, "computed");
+}
+
+#[test]
+fn revision_bumps_reprice_existing_live_opencode_and_retained_computed_zai_rows() {
+    use rusqlite::Connection;
+    use scriber::index::IndexStore;
+    use scriber::providers::{Provider, opencode::OpenCodeProvider};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("index.db");
+    let oc_dir = tmp.path().join("opencode");
+    let sess_dir = oc_dir.join("storage/session/p1");
+    let msg_dir = oc_dir.join("storage/message/ses_zai");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    std::fs::create_dir_all(&msg_dir).unwrap();
+    let sess_file = sess_dir.join("ses_zai.json");
+    std::fs::write(
+        &sess_file,
+        r#"{"id":"ses_zai","directory":"/tmp/zai-app","time":{"created":1760000000000,"updated":1760000005000}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        msg_dir.join("msg_1.json"),
+        r#"{"id":"msg_1","sessionID":"ses_zai","role":"assistant","providerID":"zai","modelID":"glm-5","cost":0,"tokens":{"input":1000000,"output":0,"cache":{"read":0,"write":0}},"time":{"created":1760000001000,"completed":1760000003000}}"#,
+    )
+    .unwrap();
+
+    let providers = vec![Provider::OpenCode(OpenCodeProvider::at(oc_dir.clone()))];
+    let mut store = IndexStore::open_at(&db_path).unwrap();
+    store.sync_now(&providers).unwrap();
+    drop(store);
+
+    // Simulate a v0.23.0 DB where both `pricing_revision` (15) and
+    // `provider_cost_revision:opencode` (2) were already stamped and `zai/glm-5`
+    // was stored as `$0.00` (live provider row + retained computed row).
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE meta SET value = '15' WHERE key = 'pricing_revision'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE meta SET value = '2' WHERE key = 'provider_cost_revision:opencode'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE token_usage SET cost_usd = 0.0, cost_source = 'provider'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, indexed_at, provider, host, present_on_disk)
+         VALUES (99, '/tmp/zai-app', '/gone/computed.jsonl', 10, 1000, 's99', 1760000000000, 1760000001000, 1000, 'claude', '', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO token_usage (session_id, model, input_tokens, output_tokens, cost_usd, cost_source)
+         VALUES (99, 'zai/glm-5', 1000000, 0, 0.0, 'computed')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Re-opening + incremental `ensure_fresh` must upgrade BOTH rows to > $0.
+    let mut upgraded = IndexStore::open_at(&db_path).unwrap();
+    upgraded.ensure_fresh(&providers).unwrap();
+    let check = Connection::open(&db_path).unwrap();
+    let live_cost: f64 = check
+        .query_row(
+            "SELECT tu.cost_usd FROM token_usage tu JOIN sessions s ON s.id = tu.session_id WHERE s.session_id = 'ses_zai'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let computed_cost: f64 = check
+        .query_row(
+            "SELECT cost_usd FROM token_usage WHERE session_id = 99",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(live_cost > 0.0, "live zai/glm-5 row must reprice on sync");
+    assert!(
+        (live_cost - computed_cost).abs() < 1e-9,
+        "live ({live_cost}) and retained computed ({computed_cost}) zai/glm-5 costs must match"
+    );
+}
+
+#[test]
+fn merge_reverts_override_promoted_opencode_rows_on_no_override_destination() {
+    use rusqlite::Connection;
+    use scriber::index::IndexStore;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_db = tmp.path().join("src_with_overrides.db");
+    let dst_db = tmp.path().join("dst_no_overrides.db");
+    let _init_src = IndexStore::open_at(&src_db).unwrap();
+    drop(_init_src);
+
+    // Source DB has OpenCode rows that were promoted to `computed` because
+    // the source machine had custom `pricing_overrides` for `github-copilot/*`
+    // and `homelab/*`.
+    let sconn = Connection::open(&src_db).unwrap();
+    for (id, sid, model, cost) in [
+        (1, "s_copilot", "github-copilot/claude-sonnet-4-6", 0.50),
+        (2, "s_homelab", "homelab/claude-sonnet-4-6", 0.25),
+    ] {
+        sconn
+            .execute(
+                "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, indexed_at, provider, host, present_on_disk)
+                 VALUES (?1, '/tmp/proj', ?2, 10, 1000, ?3, 1760000000000, 1760000001000, 1000, 'opencode', '', 1)",
+                rusqlite::params![id, format!("/remote/opencode.db/{sid}"), sid],
+            )
+            .unwrap();
+        sconn
+            .execute(
+                "INSERT INTO token_usage (session_id, model, input_tokens, output_tokens, cost_usd, cost_source)
+                 VALUES (?1, ?2, 1000000, 0, ?3, 'computed')",
+                rusqlite::params![id, model, cost],
+            )
+            .unwrap();
+    }
+    drop(sconn);
+
+    // Destination DB has NO overrides; merging must revert both rows back to
+    // `$0.00 provider` instead of charging built-in Sonnet `$3.00`!
+    let mut dst = IndexStore::open_at(&dst_db).unwrap();
+    let report = dst.merge_from_host(&src_db, Some("machine-a")).unwrap();
+    assert_eq!(report.inserted, 2);
+    drop(dst);
+
+    let dconn = Connection::open(&dst_db).unwrap();
+    for sid in ["s_copilot", "s_homelab"] {
+        let (cost, src): (f64, String) = dconn
+            .query_row(
+                "SELECT tu.cost_usd, tu.cost_source
+                 FROM token_usage tu JOIN sessions s ON s.id = tu.session_id
+                 WHERE s.session_id = ?1",
+                rusqlite::params![sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            cost.abs() < 1e-9,
+            "merged {sid} must revert to $0.00 on no-override destination, got {cost}"
+        );
+        assert_eq!(src, "provider", "{sid} must restore cost_source='provider'");
+    }
+}
+
+#[test]
+fn opencode_unpriced_known_cloud_model_stores_computed_while_free_stores_provider() {
+    use rusqlite::Connection;
+    use scriber::index::IndexStore;
+    use scriber::providers::{Provider, opencode::OpenCodeProvider};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("index.db");
+    let oc_dir = tmp.path().join("opencode");
+    let sess_dir = oc_dir.join("storage/session/p1");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    for (sid, provider, model) in [
+        ("ses_future", "openai", "brand-new-unpriced-model-x"),
+        ("ses_free", "openrouter", "qwen/qwen3-32b:free"),
+    ] {
+        let msg_dir = oc_dir.join("storage/message").join(sid);
+        std::fs::create_dir_all(&msg_dir).unwrap();
+        std::fs::write(
+            sess_dir.join(format!("{sid}.json")),
+            format!(
+                r#"{{"id":"{sid}","directory":"/tmp/app","time":{{"created":1760000000000,"updated":1760000005000}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            msg_dir.join("m1.json"),
+            format!(
+                r#"{{"id":"m1","sessionID":"{sid}","role":"assistant","providerID":"{provider}","modelID":"{model}","cost":0,"tokens":{{"input":1000000,"output":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":1760000001000,"completed":1760000002000}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let providers = vec![Provider::OpenCode(OpenCodeProvider::at(oc_dir))];
+    let mut store = IndexStore::open_at(&db_path).unwrap();
+    store.sync_now(&providers).unwrap();
+    drop(store);
+
+    let conn = Connection::open(&db_path).unwrap();
+    let (future_cost, future_src): (f64, String) = conn
+        .query_row(
+            "SELECT tu.cost_usd, tu.cost_source FROM token_usage tu JOIN sessions s ON s.id = tu.session_id WHERE s.session_id = 'ses_future'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(future_cost, 0.0);
+    assert_eq!(
+        future_src, "computed",
+        "unpriced known cloud model must stay 'computed' so future PRICING_REVISION bumps price it"
+    );
+
+    let (free_cost, free_src): (f64, String) = conn
+        .query_row(
+            "SELECT tu.cost_usd, tu.cost_source FROM token_usage tu JOIN sessions s ON s.id = tu.session_id WHERE s.session_id = 'ses_free'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(free_cost, 0.0);
+    assert_eq!(free_src, "provider", ":free model must remain 'provider'");
+}

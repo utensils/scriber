@@ -4,7 +4,7 @@ use clap::builder::ValueHint;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use scriber::plan::Plan;
-use scriber_cli::cli::{FilterArgs, ProviderArg, RemoteModeArg, SkillCommand};
+use scriber_cli::cli::{FilterArgs, ProviderArg, RemoteModeArg, SkillArgs, SkillCommand};
 use scriber_cli::cli_help;
 use scriber_cli::commands::cost::CostGroupBy;
 use scriber_cli::ui::ColorChoice;
@@ -362,11 +362,13 @@ pub(crate) enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Generate or install the scriber agent skill for coding harnesses
+    /// Install or update the scriber agent skill across coding harnesses
     #[command(after_long_help = cli_help::SKILLS_EXAMPLES)]
     Skills {
+        #[command(flatten)]
+        args: SkillArgs,
         #[command(subcommand)]
-        command: SkillCommand,
+        command: Option<SkillCommand>,
     },
     /// Generate shell completions
     #[command(after_long_help = cli_help::COMPLETIONS_HELP)]

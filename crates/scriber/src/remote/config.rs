@@ -98,6 +98,7 @@ fn default_auto_sync() -> bool {
 }
 
 static CLI_REMOTES_CONFIG: OnceLock<RemotesConfig> = OnceLock::new();
+static CLI_REMOTES_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 impl RemotesConfig {
     pub fn load(path: &Path) -> Result<Self> {
@@ -200,11 +201,28 @@ impl RemotesConfig {
 
 /// Initialize immutable CLI remotes configuration before running a command.
 pub fn configure_cli_remotes(path: Option<&Path>) -> Result<()> {
+    if let Some(p) = path {
+        let _ = CLI_REMOTES_PATH.set(p.to_path_buf());
+    }
     let cfg = load_selected_remotes(path)?;
     crate::set_cli_local_host_override(cfg.local_host.clone());
     CLI_REMOTES_CONFIG
         .set(cfg)
         .map_err(|_| anyhow::anyhow!("CLI remotes configuration already initialized"))
+}
+
+/// Resolve the active `remotes.json` path (honoring `--remotes-config`,
+/// `SCRIBER_REMOTES_CONFIG`, or `<scriber_dir>/remotes.json`).
+pub fn remotes_config_path() -> Result<PathBuf> {
+    if let Some(path) = CLI_REMOTES_PATH.get() {
+        return Ok(path.clone());
+    }
+    if let Some(path) = std::env::var_os("SCRIBER_REMOTES_CONFIG")
+        && !path.is_empty()
+    {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(crate::scriber_dir()?.join("remotes.json"))
 }
 
 /// Load the active remotes configuration (`SCRIBER_REMOTES_CONFIG` or

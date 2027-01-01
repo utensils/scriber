@@ -276,10 +276,13 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   skill clap types, and conversion into `scriber::filter::ResolvedFilter`.
 - `crates/scriber-cli/src/cli_help.rs` — single home for CLI usage examples and
   parse-error hints wired into clap.
-- `crates/scriber-cli/src/skill/{mod,templates}.rs` — `scriber skills
-  generate|install`. The committed `.claude/skills/scriber/SKILL.md` is a
-  generated artifact (regenerate: `scriber skills generate --target
-  claude-code --dir . --force`; a drift-guard test enforces it).
+- `crates/scriber-cli/src/skill/{mod,targets,templates}.rs` — unified `scriber
+  skills` installer/updater with `--target auto` detection across 20 harnesses,
+  SHA-256 managed auto-updates (no `--force` needed unless locally customized),
+  `--dry-run`, `$HOME` auto-global, and hidden `install`/`generate` aliases. The
+  committed `.claude/skills/scriber/SKILL.md` is a generated artifact
+  (regenerate: `scriber skills --target claude-code --dir .`; a drift-guard test
+  enforces it).
 - `crates/scriber-cli/src/ui/{mod,table,table_cell,text,format,widgets,tests}.rs` — single home
   for every presentation concern: responsive `SmartTable` layout, palette, spinner, compact number
   formatters, pipe-safe rendering, and color choice.

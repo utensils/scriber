@@ -125,8 +125,12 @@ pub(super) fn is_cloud_api_namespace(m: &str) -> bool {
         "openrouter-",
         "moonshot/",
         "moonshotai/",
+        "moonshotai-cn/",
         "z-ai/",
+        "zai/",
+        "zai-coding-plan/",
         "zhipu/",
+        "zhipuai/",
         "bigmodel/",
         "minimax/",
         "deepseek/",
@@ -136,7 +140,9 @@ pub(super) fn is_cloud_api_namespace(m: &str) -> bool {
         "alibaba/",
         "qwen/",
         "together/",
+        "togetherai/",
         "fireworks/",
+        "fireworks-ai/",
         "novita/",
         "groq/",
         "cerebras/",
@@ -156,7 +162,9 @@ pub(super) fn is_cloud_qwen_namespace(m: &str) -> bool {
         "qwen/",
         "openrouter/qwen/",
         "together/qwen/",
+        "togetherai/qwen/",
         "fireworks/qwen/",
+        "fireworks-ai/qwen/",
     ]
     .iter()
     .any(|p| m.starts_with(p) || m.contains(&format!("/{p}")))

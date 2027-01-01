@@ -116,7 +116,8 @@ fn managed_skill_checksum_detects_edits_and_allows_unmodified_upgrades() {
         custom.as_bytes()
     ));
 
-    // Plugin manifest checksum detects edits and rejects pre-marker manifests.
+    // Plugin manifest checksum detects edits, upgrades exact released v0.23.0
+    // manifests, and rejects modified/unknown pre-marker manifests.
     let plugin_path = Path::new("plugin.json");
     let manifest = templates::plugin_json();
     assert!(scriber_cli::skill::is_unmodified_managed_file(
@@ -128,11 +129,22 @@ fn managed_skill_checksum_detects_edits_and_allows_unmodified_upgrades() {
         plugin_path,
         edited_manifest.as_bytes()
     ));
-    let legacy_manifest =
+    let mut legacy_v023: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    legacy_v023
+        .as_object_mut()
+        .unwrap()
+        .remove("_scriber_managed");
+    legacy_v023["version"] = serde_json::Value::String("0.23.0".to_string());
+    let legacy_v023_str = serde_json::to_string_pretty(&legacy_v023).unwrap();
+    assert!(
+        scriber_cli::skill::is_unmodified_managed_file(plugin_path, legacy_v023_str.as_bytes()),
+        "exact released v0.23.0 plugin.json must auto-upgrade without --force"
+    );
+    let custom_manifest =
         r#"{"name":"scriber","repository":"https://github.com/utensils/scriber"}"#;
     assert!(!scriber_cli::skill::is_unmodified_managed_file(
         plugin_path,
-        legacy_manifest.as_bytes()
+        custom_manifest.as_bytes()
     ));
 }
 

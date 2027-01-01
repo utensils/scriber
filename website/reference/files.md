@@ -116,7 +116,7 @@ so a two-terminal workflow works without configuration.
 Scriber is strictly a read-only consumer of all 24 provider transcript
 directories. It never writes there, never modifies transcripts, and never
 interferes with any agent's state.
-(`scriber skills install` does
+(`scriber skills` does
 write `SKILL.md` files into harness config dirs, but only when you ask it to.)
 
 Uninstalling is `rm -rf ~/.scriber` plus `cargo uninstall scriber-cli` (or deleting

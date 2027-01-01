@@ -502,7 +502,10 @@ pub(crate) fn opencode_should_fallback_zero_cost(model: &str, ts_ms: Option<i64>
     // Explicit user `pricing_overrides` in config.json take precedence even for
     // custom self-hosted prefixes (e.g. `homelab/*`) or `$0` overrides.
     if let Some(overridden) = crate::types::lookup_pricing_override(&lower) {
-        return overridden.input_per_mtok > 0.0 || overridden.output_per_mtok > 0.0;
+        return overridden.input_per_mtok > 0.0
+            || overridden.output_per_mtok > 0.0
+            || overridden.cache_write_per_mtok > 0.0
+            || overridden.cache_read_per_mtok > 0.0;
     }
     if lower.starts_with("github-copilot/") || lower.starts_with("github-copilot-enterprise/") {
         return false;

@@ -21,31 +21,31 @@ scriber skills [OPTIONS]
 
 ## Targets (`--target`)
 
-| Target                         | Project Path                         | Global Path (`--global`)                                     |
-| ------------------------------ | ------------------------------------ | ------------------------------------------------------------ |
-| `auto` (default)               | Portable core + detected repo dirs   | Every installed harness under `~/`                           |
-| `all`                          | All 20 concrete targets below        | All 20 concrete targets below                                |
-| `claude-code`                  | `.claude/skills/scriber/SKILL.md`    | `~/.claude/skills/scriber/SKILL.md`                          |
-| `agents`                       | `.agents/skills/scriber/SKILL.md`    | `~/.agents/skills/scriber/SKILL.md`                          |
-| `codex`                        | `.codex/skills/scriber/SKILL.md`     | `~/.codex/skills/scriber/SKILL.md`                           |
-| `antigravity` (alias `gemini`) | `.gemini/skills/scriber/SKILL.md`    | `~/.gemini/skills/scriber/SKILL.md`                          |
-| `opencode`                     | `.opencode/skills/scriber/SKILL.md`  | `~/.config/opencode/skills/scriber/SKILL.md`                 |
-| `copilot`                      | `.github/skills/scriber/SKILL.md`    | `~/.copilot/skills/scriber/SKILL.md`                         |
-| `cursor`                       | `.cursor/skills/scriber/SKILL.md`    | `~/.cursor/skills/scriber/SKILL.md`                          |
-| `omp`                          | `.omp/agent/skills/scriber/SKILL.md` | `~/.omp/agent/skills/scriber/SKILL.md`                       |
-| `pi`                           | `.pi/skills/scriber/SKILL.md`        | `~/.pi/agent/skills/scriber/SKILL.md`                        |
-| `openclaw`                     | `skills/scriber/SKILL.md`            | `${OPENCLAW_STATE_DIR:-~/.openclaw}/skills/scriber/SKILL.md` |
-| `goose`                        | `.goose/skills/scriber/SKILL.md`     | `~/.config/goose/skills/scriber/SKILL.md`                    |
-| `qwen`                         | `.qwen/skills/scriber/SKILL.md`      | `~/.qwen/skills/scriber/SKILL.md`                            |
-| `droid`                        | `.factory/skills/scriber/SKILL.md`   | `~/.factory/skills/scriber/SKILL.md`                         |
-| `cline`                        | `.cline/skills/scriber/SKILL.md`     | `~/.cline/skills/scriber/SKILL.md`                           |
-| `roo`                          | `.roo/skills/scriber/SKILL.md`       | `~/.roo/skills/scriber/SKILL.md`                             |
-| `kilo`                         | `.kilocode/skills/scriber/SKILL.md`  | `~/.kilocode/skills/scriber/SKILL.md`                        |
-| `continue`                     | `.continue/skills/scriber/SKILL.md`  | `~/.continue/skills/scriber/SKILL.md`                        |
-| `vibe`                         | `.vibe/skills/scriber/SKILL.md`      | `~/.vibe/skills/scriber/SKILL.md`                            |
-| `kiro`                         | `.kiro/skills/scriber/SKILL.md`      | `~/.kiro/skills/scriber/SKILL.md`                            |
-| `agents-md`                    | `AGENTS.md` (idempotent block)       | `~/.codex/AGENTS.md`                                         |
-| `plugin`                       | `scriber/.claude-plugin/plugin.json` | —                                                            |
+| Target                         | Project Path                         | Global Path (`--global`)                                                |
+| ------------------------------ | ------------------------------------ | ----------------------------------------------------------------------- |
+| `auto` (default)               | Portable core + detected repo dirs   | Every installed harness under `~/`                                      |
+| `all`                          | All 20 concrete targets below        | All 20 concrete targets below                                           |
+| `claude-code`                  | `.claude/skills/scriber/SKILL.md`    | `~/.claude/skills/scriber/SKILL.md`                                     |
+| `agents`                       | `.agents/skills/scriber/SKILL.md`    | `~/.agents/skills/scriber/SKILL.md`                                     |
+| `codex`                        | `.codex/skills/scriber/SKILL.md`     | `~/.codex/skills/scriber/SKILL.md` (distinct from `agents` since v0.24) |
+| `antigravity` (alias `gemini`) | `.gemini/skills/scriber/SKILL.md`    | `~/.gemini/skills/scriber/SKILL.md`                                     |
+| `opencode`                     | `.opencode/skills/scriber/SKILL.md`  | `~/.config/opencode/skills/scriber/SKILL.md`                            |
+| `copilot`                      | `.github/skills/scriber/SKILL.md`    | `~/.copilot/skills/scriber/SKILL.md`                                    |
+| `cursor`                       | `.cursor/skills/scriber/SKILL.md`    | `~/.cursor/skills/scriber/SKILL.md`                                     |
+| `omp`                          | `.omp/agent/skills/scriber/SKILL.md` | `~/.omp/agent/skills/scriber/SKILL.md`                                  |
+| `pi`                           | `.pi/skills/scriber/SKILL.md`        | `~/.pi/agent/skills/scriber/SKILL.md`                                   |
+| `openclaw`                     | `skills/scriber/SKILL.md`            | `${OPENCLAW_STATE_DIR:-~/.openclaw}/skills/scriber/SKILL.md`            |
+| `goose`                        | `.goose/skills/scriber/SKILL.md`     | `~/.config/goose/skills/scriber/SKILL.md`                               |
+| `qwen`                         | `.qwen/skills/scriber/SKILL.md`      | `~/.qwen/skills/scriber/SKILL.md`                                       |
+| `droid`                        | `.factory/skills/scriber/SKILL.md`   | `~/.factory/skills/scriber/SKILL.md`                                    |
+| `cline`                        | `.cline/skills/scriber/SKILL.md`     | `~/.cline/skills/scriber/SKILL.md`                                      |
+| `roo`                          | `.roo/skills/scriber/SKILL.md`       | `~/.roo/skills/scriber/SKILL.md`                                        |
+| `kilo`                         | `.kilocode/skills/scriber/SKILL.md`  | `~/.kilocode/skills/scriber/SKILL.md`                                   |
+| `continue`                     | `.continue/skills/scriber/SKILL.md`  | `~/.continue/skills/scriber/SKILL.md`                                   |
+| `vibe`                         | `.vibe/skills/scriber/SKILL.md`      | `~/.vibe/skills/scriber/SKILL.md`                                       |
+| `kiro`                         | `.kiro/skills/scriber/SKILL.md`      | `~/.kiro/skills/scriber/SKILL.md`                                       |
+| `agents-md`                    | `AGENTS.md` (idempotent block)       | `~/.codex/AGENTS.md`                                                    |
+| `plugin`                       | `scriber/.claude-plugin/plugin.json` | —                                                                       |
 
 ## Options
 
@@ -54,7 +54,7 @@ scriber skills [OPTIONS]
 - `--global` — install to user-level config (`~/...`) instead of the current project
 - `--dry-run` — preview what would be created, updated, or removed without writing to disk
 - `--force` — overwrite files even if they contain local user customizations
-- `--json` — emit structured summary (`mode`, `global`, `dry_run`, `created`, `updated`, `unchanged`, `written`, `conflicts`, `removed`)
+- `--json` — emit structured summary (`mode`, `global`, `dry_run`, `created`, `updated`, `unchanged`, `written`, `conflicts`, `errors`, `removed`)
 
 ## Examples
 

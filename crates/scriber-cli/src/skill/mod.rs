@@ -30,21 +30,32 @@ const LEGACY_SKILL_SHA256S: &[&str] = &[
     "86c03d6f51002375", // v0.23.0 (claude)
     "52abea6c64976a60", // v0.23.0 (agents)
     "408e932fbc022884", // v0.23.0 (pi)
-    "f539b791d1c29f2a", // v0.22.0 (claude)
-    "645c7d1e7fd3ffce", // v0.22.0 (agents)
-    "a5f0ea3dfd842b6c", // v0.22.0 (pi)
-    "0295bf0fa7c8734b", // v0.21.0 (claude)
-    "3db1f2c0689ca1cc", // v0.21.0 (agents)
-    "509ac8993b06db2a", // v0.21.0 (pi)
-    "af27b2ad36e8ad9e", // v0.20.0 (claude)
-    "58c1c8a1ac043c8f", // v0.20.0 (agents)
-    "c16063028ee43c90", // v0.20.0 (pi)
-    "95452f2290099e81", // v0.18.0 (claude)
-    "2a46e926eb854495", // v0.18.0 (agents)
-    "f514957485c4e85f", // v0.18.0 (pi)
-    "6019f7cf326bfcdb", // v0.17.0 (claude)
-    "f94d955bca32de13", // v0.17.0 (agents)
-    "18ec290824bd32ba", // v0.17.0 (pi)
+    "f539b791d1c29f2a", // v0.22.0–v0.22.1 (claude)
+    "645c7d1e7fd3ffce", // v0.22.0–v0.22.1 (agents)
+    "a5f0ea3dfd842b6c", // v0.22.0–v0.22.1 (pi)
+    "0295bf0fa7c8734b", // v0.20.0–v0.21.0 (claude)
+    "3db1f2c0689ca1cc", // v0.20.0–v0.21.0 (agents)
+    "509ac8993b06db2a", // v0.20.0–v0.21.0 (pi)
+    "af27b2ad36e8ad9e", // v0.17.0–v0.19.0 (claude)
+    "58c1c8a1ac043c8f", // v0.17.0–v0.19.0 (agents)
+    "c16063028ee43c90", // v0.17.0–v0.19.0 (pi)
+];
+
+/// Exact 16-hex SHA-256 fingerprints of unmodified pre-marker `plugin.json`
+/// manifests shipped in `v0.17.0`–`v0.23.0`.
+const LEGACY_PLUGIN_SHA256S: &[&str] = &[
+    "faaa742480c8608a", // v0.23.0
+    "cde3a85efe208f9b", // v0.22.1
+    "1d51449ea8cf8fc6", // v0.22.0
+    "838b1921b29ac719", // v0.21.0
+    "fc653e81ea756ede", // v0.20.0
+    "71727b4b93f9bc93", // v0.19.0
+    "73da63e73d8514e1", // v0.18.3
+    "590dcfb65e8a56a9", // v0.18.2
+    "658c489678dc02a7", // v0.18.1
+    "b096b5138636d684", // v0.18.0
+    "2a60eeec01cf629b", // v0.17.1
+    "b24ac381c4ac40e5", // v0.17.0
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +101,7 @@ struct SummaryLists<'a> {
     updated: &'a [String],
     unchanged: &'a [String],
     conflicts: &'a [String],
+    errors: &'a [String],
     removed: &'a [String],
 }
 
@@ -177,40 +189,46 @@ fn run_with_mode(mode: Mode, mut args: SkillArgs, root: &clap::Command) -> Resul
     // Deduplicate physical targets when two harness skill dirs are symlinked
     // to each other (e.g. `.claude/skills -> ../.agents/skills` or
     // `~/.codex/skills/scriber -> ~/.agents/skills/scriber`), even on a fresh
-    // install before subdirectories exist.
+    // install before subdirectories exist. Per-target errors (dangling symlinks,
+    // read-only files, non-UTF-8 AGENTS.md) are collected so remaining targets
+    // still finish and the full summary is always printed.
     let mut seen_physical: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut unique_artifacts: Vec<&Artifact> = Vec::with_capacity(artifacts.len());
-    for artifact in &artifacts {
-        check_dangling_symlinks(&artifact.path)?;
-        let phys = canonical_or_lexical(&artifact.path);
-        if seen_physical.insert(phys) {
-            unique_artifacts.push(artifact);
-        }
-    }
-
     let mut created = Vec::new();
     let mut updated = Vec::new();
     let mut unchanged = Vec::new();
     let mut conflicts = Vec::new();
+    let mut errors = Vec::new();
 
-    for artifact in unique_artifacts {
-        let outcome = write_artifact(artifact, args.force, args.dry_run)?;
+    for artifact in &artifacts {
+        if let Err(err) = check_dangling_symlinks(&artifact.path) {
+            errors.push(format!("{err:#}"));
+            continue;
+        }
+        let phys = canonical_or_lexical(&artifact.path);
+        if !seen_physical.insert(phys) {
+            continue;
+        }
         let display = artifact.path.display().to_string();
-        match outcome {
-            WriteOutcome::Created => created.push(display),
-            WriteOutcome::Updated => updated.push(display),
-            WriteOutcome::Unchanged => unchanged.push(display),
-            WriteOutcome::Conflict => conflicts.push(display),
+        match write_artifact(artifact, args.force, args.dry_run) {
+            Ok(WriteOutcome::Created) => created.push(display),
+            Ok(WriteOutcome::Updated) => updated.push(display),
+            Ok(WriteOutcome::Unchanged) => unchanged.push(display),
+            Ok(WriteOutcome::Conflict) => conflicts.push(display),
+            Err(err) => errors.push(format!("{err:#}")),
         }
     }
 
     let mut removed = Vec::new();
     for cleanup in &legacy_cleanups {
-        if let Some(path) = apply_legacy_cleanup(cleanup, args.dry_run)? {
-            let rendered = path.display().to_string();
-            if !removed.contains(&rendered) {
-                removed.push(rendered);
+        match apply_legacy_cleanup(cleanup, &seen_physical, args.dry_run) {
+            Ok(Some(path)) => {
+                let rendered = path.display().to_string();
+                if !removed.contains(&rendered) {
+                    removed.push(rendered);
+                }
             }
+            Ok(None) => {}
+            Err(err) => errors.push(format!("{err:#}")),
         }
     }
 
@@ -237,10 +255,21 @@ fn run_with_mode(mode: Mode, mut args: SkillArgs, root: &clap::Command) -> Resul
             updated: &updated,
             unchanged: &unchanged,
             conflicts: &conflicts,
+            errors: &errors,
             removed: &removed,
         },
     );
 
+    if !errors.is_empty() && !conflicts.is_empty() {
+        bail!(
+            "{} error(s) and {} locally customized file(s) (use --force to overwrite)",
+            errors.len(),
+            conflicts.len()
+        );
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
     if !conflicts.is_empty() {
         bail!(
             "{} file(s) have local customizations (use --force to overwrite)",
@@ -319,10 +348,29 @@ fn check_dangling_symlinks(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn apply_legacy_cleanup(cleanup: &LegacyCleanup, dry_run: bool) -> Result<Option<PathBuf>> {
+fn dir_contains_written_artifact(dir: &Path, seen_physical: &BTreeSet<PathBuf>) -> bool {
+    let canon = canonical_or_lexical(dir);
+    seen_physical.iter().any(|p| p.starts_with(&canon))
+}
+
+fn apply_legacy_cleanup(
+    cleanup: &LegacyCleanup,
+    seen_physical: &BTreeSet<PathBuf>,
+    dry_run: bool,
+) -> Result<Option<PathBuf>> {
     match cleanup {
-        LegacyCleanup::SkillDir(dir) => cleanup_legacy_skill_dir(dir, dry_run),
-        LegacyCleanup::PluginDir(dir) => cleanup_legacy_plugin_dir(dir, dry_run),
+        LegacyCleanup::SkillDir(dir) => {
+            if dir_contains_written_artifact(dir, seen_physical) {
+                return Ok(None);
+            }
+            cleanup_legacy_skill_dir(dir, dry_run)
+        }
+        LegacyCleanup::PluginDir(dir) => {
+            if dir_contains_written_artifact(dir, seen_physical) {
+                return Ok(None);
+            }
+            cleanup_legacy_plugin_dir(dir, dry_run)
+        }
     }
 }
 
@@ -469,7 +517,7 @@ fn is_unmodified_managed_skill_md(text: &str) -> bool {
         return !recorded_hash.is_empty() && templates::short_sha256(body) == recorded_hash;
     }
 
-    // Legacy pre-marker upgrade path (v0.17–v0.23.0): match ONLY exact
+    // Legacy pre-marker upgrade path (v0.17.0–v0.23.0): match ONLY exact
     // cryptographic SHA-256 hashes of released scriber outputs so any edited
     // legacy skill or marker-stripped file is protected.
     let hash = templates::short_sha256(text);
@@ -483,14 +531,18 @@ fn is_unmodified_managed_plugin_json(text: &str) -> bool {
     let Some(obj) = val.as_object_mut() else {
         return false;
     };
-    let Some(recorded) = obj
+    if let Some(recorded) = obj
         .remove("_scriber_managed")
         .and_then(|v| v.as_str().map(str::to_string))
-    else {
-        return false;
-    };
+    {
+        let canonical = serde_json::to_string_pretty(&val).unwrap_or_default();
+        return !recorded.is_empty() && templates::short_sha256(&canonical) == recorded;
+    }
+    // Legacy pre-marker plugin.json upgrade path (v0.17.0–v0.23.0): match ONLY
+    // exact SHA-256 hashes of released manifests.
     let canonical = serde_json::to_string_pretty(&val).unwrap_or_default();
-    !recorded.is_empty() && templates::short_sha256(&canonical) == recorded
+    let hash = templates::short_sha256(&canonical);
+    LEGACY_PLUGIN_SHA256S.contains(&hash.as_str())
 }
 
 const LEGACY_AGENTS_START: &str = "<!-- claudex:start -->";
@@ -596,6 +648,9 @@ fn render_summary(json: bool, mode: Mode, global: bool, dry_run: bool, lists: &S
         if !lists.conflicts.is_empty() {
             payload["conflicts"] = json!(lists.conflicts);
         }
+        if !lists.errors.is_empty() {
+            payload["errors"] = json!(lists.errors);
+        }
         if !lists.removed.is_empty() {
             payload["removed"] = json!(lists.removed);
         }
@@ -639,6 +694,12 @@ fn render_summary(json: bool, mode: Mode, global: bool, dry_run: bool, lists: &S
         );
         for path in lists.conflicts {
             println!("  ! {path}");
+        }
+    }
+    if !lists.errors.is_empty() {
+        println!("Failed {} file(s):", lists.errors.len());
+        for err in lists.errors {
+            println!("  x {err}");
         }
     }
     if !lists.removed.is_empty() {

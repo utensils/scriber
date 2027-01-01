@@ -378,12 +378,16 @@ fn opencode_custom_prefix_honors_config_pricing_overrides_fresh_and_existing() {
     let home = TempDir::new().unwrap();
     let oc_dir = home.path().join(".local/share/opencode");
     let sess_dir = oc_dir.join("storage/session/proj1");
-    let msg_dir_live = oc_dir.join("storage/message/ses_live");
-    let msg_dir_ret = oc_dir.join("storage/message/ses_retained");
     fs::create_dir_all(&sess_dir).unwrap();
-    fs::create_dir_all(&msg_dir_live).unwrap();
-    fs::create_dir_all(&msg_dir_ret).unwrap();
-    for (sid, msg_dir) in [("ses_live", &msg_dir_live), ("ses_retained", &msg_dir_ret)] {
+    let cases = [
+        ("ses_live_homelab", "homelab", "claude-sonnet-4-6"),
+        ("ses_ret_homelab", "homelab", "claude-sonnet-4-6"),
+        ("ses_live_copilot", "github-copilot", "claude-sonnet-4-6"),
+        ("ses_ret_copilot", "github-copilot", "claude-sonnet-4-6"),
+    ];
+    for (sid, provider, model) in cases {
+        let msg_dir = oc_dir.join("storage/message").join(sid);
+        fs::create_dir_all(&msg_dir).unwrap();
         fs::write(
             sess_dir.join(format!("{sid}.json")),
             format!(
@@ -394,46 +398,74 @@ fn opencode_custom_prefix_honors_config_pricing_overrides_fresh_and_existing() {
         fs::write(
             msg_dir.join("msg_1.json"),
             format!(
-                r#"{{"id":"msg_1","sessionID":"{sid}","role":"assistant","providerID":"homelab","modelID":"my-llm","cost":0,"tokens":{{"input":1000000,"output":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":1760000001000,"completed":1760000003000}}}}"#
+                r#"{{"id":"msg_1","sessionID":"{sid}","role":"assistant","providerID":"{provider}","modelID":"{model}","cost":0,"tokens":{{"input":1000000,"output":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":1760000001000,"completed":1760000003000}}}}"#
             ),
         )
         .unwrap();
     }
 
-    // 1. Index BEFORE configuring pricing_overrides -> both start at $0.
+    // 1. Index BEFORE configuring pricing_overrides -> all 4 start at $0.
     let before = json_of(&run(home.path(), &["cost", "--by", "session", "--json"]));
     let before_arr = before.as_array().unwrap();
-    assert_eq!(before_arr.len(), 2);
+    assert_eq!(before_arr.len(), 4);
     assert!(
         before_arr
             .iter()
             .all(|r| r["cost_usd"].as_f64() == Some(0.0))
     );
 
-    // 2. Delete ses_retained from disk and sync so it becomes a retained row.
-    fs::remove_file(sess_dir.join("ses_retained.json")).unwrap();
+    // 2. Delete retained sessions from disk and sync so they become retained rows.
+    fs::remove_file(sess_dir.join("ses_ret_homelab.json")).unwrap();
+    fs::remove_file(sess_dir.join("ses_ret_copilot.json")).unwrap();
     assert!(run(home.path(), &["sync"]).status.success());
 
-    // 3. Add `pricing_overrides` AFTER indexing -> BOTH live and retained rows
-    // must reprice in place to $2.00 on the next command without `--rebuild`!
+    // 3. Add `pricing_overrides` AFTER indexing -> live + retained rows reprice in place.
     let cfg_dir = home.path().join(".scriber");
     fs::create_dir_all(&cfg_dir).unwrap();
     fs::write(
         cfg_dir.join("config.json"),
-        r#"{"pricing_overrides":{"homelab/*":{"input_per_mtok":2.0,"output_per_mtok":10.0}}}"#,
+        r#"{"pricing_overrides":{"homelab/*":{"input_per_mtok":0.25,"output_per_mtok":1.0},"github-copilot/*":{"input_per_mtok":0.50,"output_per_mtok":2.0}}}"#,
     )
     .unwrap();
 
-    let after = json_of(&run(home.path(), &["cost", "--by", "session", "--json"]));
-    let after_arr = after.as_array().unwrap();
-    assert_eq!(after_arr.len(), 2);
-    for row in after_arr {
+    let after_add = json_of(&run(home.path(), &["cost", "--by", "session", "--json"]));
+    let after_add_arr = after_add.as_array().unwrap();
+    assert_eq!(after_add_arr.len(), 4);
+    for row in after_add_arr {
+        let sid = row["session_id"].as_str().unwrap();
         let cost = row["cost_usd"].as_f64().unwrap();
+        let expected = if sid.contains("copilot") { 0.50 } else { 0.25 };
         assert!(
-            (cost - 2.0).abs() < 0.001,
-            "both live and retained homelab/* rows must update to $2.00, got: {row}"
+            (cost - expected).abs() < 0.001,
+            "{sid} must update to ${expected}, got: {row}"
         );
     }
+
+    // 4. Remove `pricing_overrides` -> ALL 4 rows (live + retained, homelab + copilot)
+    // must revert cleanly back to $0.00 (`cost_source = 'provider'`), never $3.00 Sonnet!
+    fs::write(cfg_dir.join("config.json"), "{}").unwrap();
+    let after_remove = json_of(&run(home.path(), &["cost", "--by", "session", "--json"]));
+    let after_remove_arr = after_remove.as_array().unwrap();
+    assert_eq!(after_remove_arr.len(), 4);
+    for row in after_remove_arr {
+        let cost = row["cost_usd"].as_f64().unwrap();
+        assert!(
+            cost.abs() < 1e-9,
+            "removing pricing_overrides must restore $0.00 (not Sonnet $3.00), got: {row}"
+        );
+    }
+    let conn = rusqlite::Connection::open(home.path().join(".scriber/index.db")).unwrap();
+    let non_provider: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM token_usage WHERE cost_source <> 'provider'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        non_provider, 0,
+        "reverted rows must restore cost_source='provider'"
+    );
 }
 
 #[test]

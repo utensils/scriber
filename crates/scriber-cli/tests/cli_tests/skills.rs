@@ -560,4 +560,75 @@ fn skills_merge_args_openclaw_dir_and_codex_migration_note() {
         "expected codex migration note, got: {}",
         stderr_of(&codex_out)
     );
+
+    // Repo with only `.github/workflows` must NOT auto-detect Copilot.
+    let gh_repo = TempDir::new().unwrap();
+    fs::create_dir_all(gh_repo.path().join(".github/workflows")).unwrap();
+    let gh_out = run(
+        home.path(),
+        &["skills", "--dir", gh_repo.path().to_str().unwrap()],
+    );
+    assert!(gh_out.status.success(), "stderr: {}", stderr_of(&gh_out));
+    assert!(
+        !gh_repo
+            .path()
+            .join(".github/skills/scriber/SKILL.md")
+            .exists(),
+        ".github/workflows alone must not trigger Copilot skill install"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_per_target_errors_still_finish_other_targets_and_cleanup_protects_symlinked_skill() {
+    use std::os::unix::fs::symlink;
+
+    let home = fixture_home();
+    let dir = TempDir::new().unwrap();
+    let dir_str = dir.path().to_str().unwrap();
+
+    // Create a broken symlink for `.pi` while `.claude` is healthy:
+    // `.claude` must still be written and `--json` must report both `created` and `errors`.
+    let pi_dir = dir.path().join(".pi/skills/scriber");
+    fs::create_dir_all(&pi_dir).unwrap();
+    symlink("/nonexistent/pi-target", pi_dir.join("SKILL.md")).unwrap();
+
+    let out = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "pi,claude-code",
+            "--dir",
+            dir_str,
+            "--json",
+        ],
+    );
+    assert!(!out.status.success(), "per-target error must exit nonzero");
+    let v = json_of(&out);
+    assert_eq!(v["created"].as_array().unwrap().len(), 1);
+    assert_eq!(v["errors"].as_array().unwrap().len(), 1);
+    assert!(dir.path().join(".claude/skills/scriber/SKILL.md").exists());
+
+    // If `skills/scriber` is a symlink to `skills/claudex`, legacy cleanup must NOT
+    // delete `skills/claudex` and break the skill we just wrote!
+    let sym = TempDir::new().unwrap();
+    let claudex_dir = sym.path().join(".claude/skills/claudex");
+    fs::create_dir_all(&claudex_dir).unwrap();
+    symlink(&claudex_dir, sym.path().join(".claude/skills/scriber")).unwrap();
+    let sym_out = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            sym.path().to_str().unwrap(),
+        ],
+    );
+    assert!(sym_out.status.success(), "stderr: {}", stderr_of(&sym_out));
+    assert!(
+        sym.path().join(".claude/skills/scriber/SKILL.md").exists(),
+        "legacy cleanup must not delete the symlink target just written to"
+    );
 }

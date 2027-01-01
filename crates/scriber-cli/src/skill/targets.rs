@@ -256,9 +256,19 @@ fn detect_auto_targets(mode: Mode, args: &SkillArgs) -> Result<Vec<SkillTarget>>
         if out.contains(&target) {
             continue;
         }
-        if let Some(spec) = spec_for(target)
-            && root.join(spec.project_probe).exists()
-        {
+        let detected = match target {
+            // Avoid treating every GitHub repo (`.github/workflows`) as Copilot;
+            // only auto-detect Copilot when Copilot-specific files/dirs exist.
+            SkillTarget::Copilot => [
+                ".github/copilot-instructions.md",
+                ".github/skills",
+                ".github/instructions",
+            ]
+            .iter()
+            .any(|p| root.join(p).exists()),
+            other => spec_for(other).is_some_and(|spec| root.join(spec.project_probe).exists()),
+        };
+        if detected {
             out.push(target);
         }
     }

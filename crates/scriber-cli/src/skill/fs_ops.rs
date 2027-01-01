@@ -123,13 +123,57 @@ fn dir_contains_written_artifact(dir: &Path, seen_physical: &BTreeSet<PathBuf>) 
     seen_physical.iter().any(|p| p.starts_with(&canon))
 }
 
-/// Return `true` if resolving `artifact_path` component-by-component traverses
-/// the symlink `candidate` at any position (terminal or intermediate, e.g.
-/// `scriber -> claudex -> dotfiles`, `scriber/SKILL.md -> ../claudex/SKILL.md`,
-/// or `scriber -> claudex/scriber`). Prevents legacy cleanup from breaking
-/// chained or intermediate symlinks.
-fn symlink_chain_passes_through(artifact_path: &Path, candidate: &Path) -> bool {
-    let abs_candidate = lexical_abs_parent_canon(candidate);
+/// Compare two filesystem entries by `(dev, ino)` from `symlink_metadata` on
+/// Unix (case-insensitive-FS and `..`-after-symlink proof), falling back to
+/// resolved parent + name comparison.
+fn entry_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Resolve `path`'s parent physically (handling symlinks before `..`) without
+/// dereferencing the final entry name itself.
+fn physical_parent_plus_name(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        canonical_or_lexical(parent).join(name)
+    } else {
+        abs
+    }
+}
+
+fn same_entry(
+    current: &Path,
+    candidate_dev_ino: Option<(u64, u64)>,
+    candidate_path: &Path,
+) -> bool {
+    if let (Some(a), Some(b)) = (entry_dev_ino(current), candidate_dev_ino) {
+        return a == b;
+    }
+    physical_parent_plus_name(current) == candidate_path
+}
+
+/// Return `true` if resolving `artifact_path` component-by-component visits
+/// `candidate` (whether `candidate` is a symlink, a real skill directory whose
+/// inner `SKILL.md` symlinks out to dotfiles, or a legacy plugin directory).
+/// Fails closed (returns `true`) if the symlink hop limit is exceeded.
+fn path_traverses_entry(artifact_path: &Path, candidate: &Path) -> bool {
+    let candidate_dev_ino = entry_dev_ino(candidate);
+    let candidate_path = physical_parent_plus_name(candidate);
     let abs_start = if artifact_path.is_absolute() {
         artifact_path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -156,19 +200,21 @@ fn symlink_chain_passes_through(artifact_path: &Path, candidate: &Path) -> bool 
         }
         current.push(&raw_comp);
 
+        if same_entry(&current, candidate_dev_ino, &candidate_path) {
+            return true;
+        }
+
         let is_sym = fs::symlink_metadata(&current)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
         if is_sym {
-            if lexical_abs_parent_canon(&current) == abs_candidate {
+            hops += 1;
+            if hops > 40 {
+                // Fail closed so we never unlink a chain we couldn't finish resolving.
                 return true;
             }
-            hops += 1;
-            if hops > 32 {
-                return false;
-            }
             let Ok(target) = fs::read_link(&current) else {
-                return false;
+                return true;
             };
             if target.is_absolute() {
                 current.clear();
@@ -187,52 +233,29 @@ fn symlink_chain_passes_through(artifact_path: &Path, candidate: &Path) -> bool 
     false
 }
 
-/// Canonicalize the parent directory of `path` (not `path` itself, so symlinks
-/// keep their own entry name) for reliable symlink-identity comparison.
-fn lexical_abs_parent_canon(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    };
-    let norm = normalize_lexical(&abs);
-    if let (Some(parent), Some(name)) = (norm.parent(), norm.file_name()) {
-        canonical_or_lexical(parent).join(name)
-    } else {
-        norm
-    }
-}
-
 pub(super) fn apply_legacy_cleanup(
     cleanup: &LegacyCleanup,
     seen_physical: &BTreeSet<PathBuf>,
-    written_paths: &[PathBuf],
+    attempted_paths: &[PathBuf],
     dry_run: bool,
 ) -> Result<Option<PathBuf>> {
     match cleanup {
         LegacyCleanup::SkillDir(dir) => {
-            // If `claudex` is itself a symlink (e.g. `claudex -> scriber`),
-            // unlinking it is safe ONLY when no written artifact's symlink chain
-            // passes through `claudex` (protecting `scriber -> claudex -> dotfiles`).
+            if attempted_paths.iter().any(|p| path_traverses_entry(p, dir)) {
+                return Ok(None);
+            }
             let is_symlink = fs::symlink_metadata(dir)
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
-            if is_symlink {
-                if written_paths
-                    .iter()
-                    .any(|w| symlink_chain_passes_through(w, dir))
-                {
-                    return Ok(None);
-                }
-            } else if dir_contains_written_artifact(dir, seen_physical) {
+            if !is_symlink && dir_contains_written_artifact(dir, seen_physical) {
                 return Ok(None);
             }
             cleanup_legacy_skill_dir(dir, dry_run)
         }
         LegacyCleanup::PluginDir(dir) => {
-            if dir_contains_written_artifact(dir, seen_physical) {
+            if attempted_paths.iter().any(|p| path_traverses_entry(p, dir))
+                || dir_contains_written_artifact(dir, seen_physical)
+            {
                 return Ok(None);
             }
             cleanup_legacy_plugin_dir(dir, dry_run)

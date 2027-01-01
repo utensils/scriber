@@ -104,3 +104,143 @@ fn skills_intermediate_claudex_symlink_chains_are_preserved() {
         "scriber -> claudex/scriber must remain intact"
     );
 }
+
+#[test]
+fn skills_real_claudex_dir_with_symlinked_skill_md_is_preserved_across_layouts() {
+    let home = fixture_home();
+    let managed_old = scriber_cli::skill::templates::skill_md(
+        scriber_cli::skill::templates::Flavor::ClaudeCode,
+        "- `scriber sessions` — Old",
+    );
+
+    // 1. `scriber -> claudex` (real dir) where `claudex/SKILL.md -> dotfiles/SKILL.md`
+    let c1 = TempDir::new().unwrap();
+    let df1 = c1.path().join("dotfiles");
+    fs::create_dir_all(&df1).unwrap();
+    fs::write(df1.join("SKILL.md"), &managed_old).unwrap();
+    let s1 = c1.path().join(".claude/skills");
+    fs::create_dir_all(s1.join("claudex")).unwrap();
+    symlink(df1.join("SKILL.md"), s1.join("claudex/SKILL.md")).unwrap();
+    symlink("claudex", s1.join("scriber")).unwrap();
+    let r1 = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            c1.path().to_str().unwrap(),
+        ],
+    );
+    assert!(r1.status.success(), "stderr: {}", stderr_of(&r1));
+    assert!(
+        s1.join("scriber/SKILL.md").exists(),
+        "real claudex dir with symlinked SKILL.md must stay intact"
+    );
+
+    // 2. `scriber/SKILL.md -> ../claudex/SKILL.md -> dotfiles/SKILL.md`
+    let c2 = TempDir::new().unwrap();
+    let df2 = c2.path().join("dotfiles");
+    fs::create_dir_all(&df2).unwrap();
+    fs::write(df2.join("SKILL.md"), &managed_old).unwrap();
+    let s2 = c2.path().join(".claude/skills");
+    fs::create_dir_all(s2.join("claudex")).unwrap();
+    fs::create_dir_all(s2.join("scriber")).unwrap();
+    symlink(df2.join("SKILL.md"), s2.join("claudex/SKILL.md")).unwrap();
+    symlink("../claudex/SKILL.md", s2.join("scriber/SKILL.md")).unwrap();
+    let r2 = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            c2.path().to_str().unwrap(),
+        ],
+    );
+    assert!(r2.status.success(), "stderr: {}", stderr_of(&r2));
+    assert!(
+        s2.join("scriber/SKILL.md").exists(),
+        "file-level symlink through real claudex dir must stay intact"
+    );
+
+    // 3. Cross-harness conflict with symlinked custom SKILL.md inside real claudex dir
+    let c3 = TempDir::new().unwrap();
+    let df3 = c3.path().join("dotfiles");
+    fs::create_dir_all(&df3).unwrap();
+    fs::write(df3.join("SKILL.md"), "custom dotfiles skill\n").unwrap();
+    let claude_cx = c3.path().join(".claude/skills/claudex");
+    fs::create_dir_all(&claude_cx).unwrap();
+    symlink(df3.join("SKILL.md"), claude_cx.join("SKILL.md")).unwrap();
+    let codex_sk = c3.path().join(".codex/skills");
+    fs::create_dir_all(&codex_sk).unwrap();
+    symlink(&claude_cx, codex_sk.join("scriber")).unwrap();
+    let r3 = Command::new(BIN)
+        .env("HOME", c3.path())
+        .env("NO_COLOR", "1")
+        .args(["skills", "--global", "--target", "claude-code,codex"])
+        .output()
+        .expect("spawn scriber");
+    assert!(!r3.status.success());
+    assert!(
+        codex_sk.join("scriber/SKILL.md").exists(),
+        "codex symlink to real claudex dir with symlinked custom SKILL.md must not dangle"
+    );
+
+    // 4. Plugin layout with inner file symlink under real legacy claudex plugin dir
+    let c4 = TempDir::new().unwrap();
+    let df4 = c4.path().join("dotfiles");
+    fs::create_dir_all(&df4).unwrap();
+    fs::write(df4.join("SKILL.md"), &managed_old).unwrap();
+    let cx_plug = c4.path().join("claudex/skills/claudex");
+    fs::create_dir_all(&cx_plug).unwrap();
+    symlink(df4.join("SKILL.md"), cx_plug.join("SKILL.md")).unwrap();
+    fs::create_dir_all(c4.path().join("scriber/skills")).unwrap();
+    symlink(
+        "../../claudex/skills/claudex",
+        c4.path().join("scriber/skills/scriber"),
+    )
+    .unwrap();
+    let r4 = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "plugin",
+            "--dir",
+            c4.path().to_str().unwrap(),
+        ],
+    );
+    assert!(r4.status.success(), "stderr: {}", stderr_of(&r4));
+    assert!(
+        c4.path().join("scriber/skills/scriber/SKILL.md").exists(),
+        "plugin skill linking through legacy claudex plugin dir must stay intact"
+    );
+
+    // 5. `--dir link/../proj` with symlinked `--dir` prefix + chained `scriber -> claudex -> dotfiles`
+    let c5 = TempDir::new().unwrap();
+    fs::create_dir_all(c5.path().join("other/deep")).unwrap();
+    fs::create_dir_all(c5.path().join("other/proj/.claude/skills")).unwrap();
+    let df5 = c5.path().join("dotfiles");
+    fs::create_dir_all(&df5).unwrap();
+    symlink(c5.path().join("other/deep"), c5.path().join("link")).unwrap();
+    let s5 = c5.path().join("other/proj/.claude/skills");
+    symlink(&df5, s5.join("claudex")).unwrap();
+    symlink("claudex", s5.join("scriber")).unwrap();
+    let dir_arg = c5.path().join("link/../proj");
+    let r5 = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            dir_arg.to_str().unwrap(),
+        ],
+    );
+    assert!(r5.status.success(), "stderr: {}", stderr_of(&r5));
+    assert!(
+        s5.join("scriber/SKILL.md").exists(),
+        "symlinked --dir with .. traversal must still protect chained claudex symlink"
+    );
+}

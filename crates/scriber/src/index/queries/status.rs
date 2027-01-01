@@ -5,10 +5,9 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter};
 
 use super::super::IndexStore;
-use super::super::helpers::{
-    delete_session_derived, logical_key_expr_sql, now_unix_secs, reconcile_codex_copies,
-};
-use super::super::types::{HostStatusRow, ProviderStatusRow, RetentionStats};
+use super::super::dedup::reconcile_all_session_copies;
+use super::super::helpers::{delete_session_derived, logical_key_expr_sql, now_unix_secs};
+use super::super::types::{DatabaseInfo, HostStatusRow, ProviderStatusRow, RetentionStats};
 use crate::filter::ResolvedFilter;
 use crate::providers::Provider;
 
@@ -309,7 +308,7 @@ impl IndexStore {
             tx.execute("DELETE FROM sessions WHERE id = ?", params![id])?;
         }
         tx.execute("UPDATE sessions SET superseded_by = NULL WHERE superseded_by NOT IN (SELECT id FROM sessions)", [])?;
-        reconcile_codex_copies(&tx)?;
+        reconcile_all_session_copies(&tx)?;
         tx.commit()?;
         Ok(ids.len())
     }
@@ -318,6 +317,71 @@ impl IndexStore {
         let _lock = self.acquire_write_lock()?;
         self.conn.execute_batch("VACUUM")?;
         Ok(())
+    }
+
+    /// Return the index SQLite database path, on-disk file sizes (`.db`,
+    /// `-wal`, `-shm`), schema version, and reclaimable freelist bytes.
+    pub fn db_info(&self) -> Result<DatabaseInfo> {
+        let page_size: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let page_count: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let freelist_count: i64 = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        let schema_version: i64 = self
+            .meta_get("schema_version")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        let is_memory =
+            self.db_path == std::path::Path::new(":memory:") || self.db_path.as_os_str().is_empty();
+        let (path, size_bytes, wal_bytes, shm_bytes) = if is_memory {
+            (":memory:".to_string(), 0, 0, 0)
+        } else {
+            // Resolve symlinks before locating SQLite's sibling `-wal`/`-shm`
+            // sidecars (SQLite opens sidecars next to the canonical target).
+            let real_path =
+                std::fs::canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
+            let db_size = match std::fs::metadata(&real_path) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e.into()),
+            };
+            let sidecar_size = |suffix: &str| -> Result<u64> {
+                let mut os = real_path.as_os_str().to_os_string();
+                os.push(suffix);
+                match std::fs::metadata(std::path::PathBuf::from(os)) {
+                    Ok(m) => Ok(m.len()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(e) => Err(e.into()),
+                }
+            };
+            let wal_size = sidecar_size("-wal")?;
+            let shm_size = sidecar_size("-shm")?;
+            (
+                self.db_path.to_string_lossy().into_owned(),
+                db_size,
+                wal_size,
+                shm_size,
+            )
+        };
+        let total_bytes = size_bytes
+            .saturating_add(wal_bytes)
+            .saturating_add(shm_bytes);
+        let reclaimable_bytes =
+            (freelist_count.max(0) as u64).saturating_mul(page_size.max(0) as u64);
+
+        Ok(DatabaseInfo {
+            path,
+            size_bytes,
+            wal_bytes,
+            shm_bytes,
+            total_bytes,
+            schema_version,
+            page_size,
+            page_count,
+            freelist_count,
+            reclaimable_bytes,
+        })
     }
 
     /// Return `(name, sql, explain_plan_lines)` for every production hot-path
@@ -451,6 +515,11 @@ impl IndexStore {
             (
                 "v14_backfill",
                 super::super::migrate::v14_backfill_sql(),
+                Vec::new(),
+            ),
+            (
+                "seed_canonical_roots",
+                super::super::project_overrides::SEED_CANONICAL_ROOTS_SQL.to_string(),
                 Vec::new(),
             ),
         ];

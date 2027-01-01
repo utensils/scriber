@@ -5,9 +5,8 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 
 use super::IndexStore;
-use super::helpers::{
-    compute_logical_session_key, delete_session_derived, now_unix_secs, reconcile_codex_copies,
-};
+use super::dedup::reconcile_all_session_copies;
+use super::helpers::{compute_logical_session_key, delete_session_derived, now_unix_secs};
 use super::merge_copy::{
     CopySessionCtx, SrcSession, copy_legacy_fts_messages, copy_session_derived,
     inspect_merge_source, load_source_sessions, reprice_merged_sessions, table_exists,
@@ -164,7 +163,7 @@ impl IndexStore {
             copy_legacy_fts_messages(&src, &tx, &legacy_src_to_dst, &mut report)?;
         }
         if report.inserted > 0 || report.updated > 0 {
-            reconcile_codex_copies(&tx)?;
+            reconcile_all_session_copies(&tx)?;
             let _ = reconcile_opencode_costs_for_sessions(&tx, &merged_dst_rowids)?;
             reprice_merged_sessions(&tx, &merged_dst_rowids)?;
         }
@@ -299,12 +298,9 @@ impl IndexStore {
         }
 
         let known_roots: Vec<(String, Option<String>)> = {
-            let mut st = self.conn.prepare(
-                "SELECT project_name, repo_remote FROM sessions
-                 WHERE worktree_name IS NULL AND project_name != ''
-                 GROUP BY project_name
-                 ORDER BY COUNT(*) DESC, LENGTH(project_name) ASC, project_name ASC",
-            )?;
+            let mut st = self
+                .conn
+                .prepare(super::project_overrides::SEED_CANONICAL_ROOTS_SQL)?;
             let mapped = st.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
             })?;
@@ -479,17 +475,40 @@ fn insert_new_merged_session(
         (live, arch)
     };
 
-    let (project_name, worktree_name, repo_remote) =
-        if s.repo_remote.is_some() || s.worktree_name.is_some() {
-            (
-                s.project_name.clone(),
-                s.worktree_name.clone(),
-                s.repo_remote.clone(),
-            )
+    let src_base = s.base_project_name.as_deref().unwrap_or(&s.project_name);
+    let raw = s.raw_cwd.as_deref().unwrap_or(src_base);
+    let clean_raw = crate::project::clean_path_str(raw);
+    let clean_base = crate::project::clean_path_str(src_base);
+    let restored_src_wt = super::project_overrides::restore_worktree_name(
+        &s.worktree_name,
+        s.base_project_name.is_some(),
+        &clean_raw,
+        &clean_base,
+    );
+    let (project_name, base_project_name, worktree_name, repo_remote) =
+        if s.repo_remote.is_some() || restored_src_wt.is_some() {
+            match state.resolver.apply_override(raw, src_base) {
+                Some(target) => (
+                    target,
+                    Some(src_base.to_string()),
+                    s.worktree_name.clone(),
+                    s.repo_remote.clone(),
+                ),
+                None => (
+                    src_base.to_string(),
+                    None,
+                    restored_src_wt,
+                    s.repo_remote.clone(),
+                ),
+            }
         } else {
-            let raw = s.raw_cwd.as_deref().unwrap_or(&s.project_name);
             let norm = state.resolver.resolve(raw, s.repo_remote.as_deref());
-            (norm.project_root, norm.worktree_name, norm.repo_remote)
+            (
+                norm.project_root,
+                norm.pre_override_root,
+                norm.worktree_name,
+                norm.repo_remote,
+            )
         };
 
     let logical_key = compute_logical_session_key(
@@ -500,15 +519,16 @@ fn insert_new_merged_session(
     );
     tx.execute(
         "INSERT INTO sessions (
-            project_name, file_path, file_size, file_mtime,
+            project_name, base_project_name, file_path, file_size, file_mtime,
             session_id, parent_session_id, first_timestamp, last_timestamp,
             duration_ms, message_count, model, indexed_at,
             provider, present_on_disk, archived_at, last_seen,
             extras, superseded_by, source_key, raw_cwd, worktree_name, repo_remote, host,
             logical_session_key
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
         params![
             project_name,
+            base_project_name,
             fpath,
             s.file_size,
             s.file_mtime,
@@ -578,20 +598,46 @@ pub(super) fn stable_session_identity_key(
     let parent = parent_session_id.map(str::trim).filter(|s| !s.is_empty());
     let skey = source_key.map(str::trim).filter(|s| !s.is_empty());
 
-    // Claude subagents carry their parent's sessionId + parent_session_id; use
-    // a stable discriminator (path-independent source_key or subagent filename)
-    // so they neither overwrite the parent nor collapse into one another.
-    if provider != "codex" && parent.is_some() {
+    // Subagent transcripts:
+    // - Claude subagents ALWAYS key under `<parent>::sub::<leaf>` so a
+    //   subagent can never collide with or overwrite a retained top-level
+    //   session even if its `sessionId` differs from its parent directory.
+    // - Harnesses whose subagents carry their own globally unique non-generic
+    //   `session_id != parent_session_id` (`omp`, `antigravity`, `opencode`,
+    //   `kilo`) key by their own `session_id`.
+    if provider != "codex"
+        && let Some(parent_id) = parent
+    {
+        if matches!(provider, "omp" | "antigravity" | "opencode" | "kilo")
+            && let Some(id) = sid
+            && id != parent_id
+        {
+            let stem = Path::new(file_path).file_stem().and_then(|n| n.to_str());
+            let is_generic_stem = stem == Some(id) && is_generic_filename_stem(id);
+            if !is_generic_stem {
+                return Some(id.to_string());
+            }
+        }
         let leaf = skey
-            .filter(|k| is_path_independent_key(k))
+            .filter(|k| is_path_independent_key(k) && *k != parent_id)
             .unwrap_or_else(|| {
                 Path::new(file_path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(file_path)
             });
-        let parent_id = parent.unwrap_or_default();
         return Some(format!("{parent_id}::sub::{leaf}"));
+    }
+
+    // Legacy root-level Claude `agent-*.jsonl` beside its parent `<uuid>.jsonl`
+    // carries the parent's `sessionId` with `parent_session_id = None`; scope
+    // by filename so it never collides with the parent session row.
+    if provider == "claude"
+        && let Some(id) = sid
+        && let Some(fname) = Path::new(file_path).file_name().and_then(|n| n.to_str())
+        && fname.starts_with("agent-")
+    {
+        return Some(format!("{id}::sub::{fname}"));
     }
 
     // Prefer non-generic `session_id` FIRST (H2: OpenCode/OpenClaw source_keys
@@ -614,7 +660,7 @@ pub(super) fn stable_session_identity_key(
     None
 }
 
-fn is_path_independent_key(key: &str) -> bool {
+pub(super) fn is_path_independent_key(key: &str) -> bool {
     !key.starts_with('/') && !key.contains('/') && !key.contains('\\') && !key.contains("://")
 }
 
@@ -622,7 +668,7 @@ pub(super) fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
-fn is_generic_filename_stem(stem: &str) -> bool {
+pub(super) fn is_generic_filename_stem(stem: &str) -> bool {
     matches!(
         stem.to_ascii_lowercase().as_str(),
         "changes"

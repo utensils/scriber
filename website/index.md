@@ -44,7 +44,7 @@ features:
       Run scriber mcp to expose 6 read-only, token-budgeted tools directly to
       Claude Code, Cursor, Antigravity, Codex, and Zed — zero shell-escaping needed.
   - title: Millisecond queries, -40% disk
-    details: Schema v14 materialized session rollups, zstd-compressed messages,
+    details: Schema v15 materialized session rollups, zstd-compressed messages,
       contentless FTS5, covering indexes, and fast read-only opens deliver up to
       10× faster warm dashboards and 2.3× faster multi-GB report suites.
   - title: Additive, retentive & mergeable

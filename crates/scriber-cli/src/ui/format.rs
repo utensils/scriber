@@ -229,6 +229,31 @@ pub fn fmt_duration(ms: u64) -> String {
     }
 }
 
+/// Format a byte count into a concise human-readable file size (`0 B`, `512 B`,
+/// `32 KB`, `142 MB`, `1.2 GB`).
+pub fn fmt_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        if b >= 100.0 * MB {
+            format!("{:.0} MB", b / MB)
+        } else {
+            format!("{:.1} MB", b / MB)
+        }
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Format a percentage with comma separators for large values (`42.5%`, `25,098%`).
 pub fn fmt_percent(pct: f64) -> String {
     if pct.abs() >= 1000.0 {

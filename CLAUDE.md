@@ -250,8 +250,8 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   crate-internal GitHub PR link extractor and `providers/telemetry.rs` provides shared file-edit,
   derived turn-duration, and message PR-link extraction.
 - `crates/scriber/src/project/{mod,git,heuristics,tests}.rs` — 4-layer pure-Rust git-first project/worktree
-  normalizer (config overrides → `.git` file/dir walk + `remote.origin.url` →
-  transcript remote → multi-provider deleted-worktree path heuristics).
+  normalizer (`.git` file/dir walk + `remote.origin.url` → transcript remote →
+  multi-provider deleted-worktree path heuristics → reversible `config.json` `projects` overrides).
 - `crates/scriber/src/remote/{mod,config,specs,ssh,probe,transport,mirror,sync,tests}.rs` — multi-host
   SSH/rsync remote transcript synchronization (`remotes.json`), strictly acyclic DAG (`specs` →
   `config` → `ssh` → `probe`/`transport`/`mirror` → `sync`), single-RTT POSIX probe, SQLite
@@ -264,7 +264,7 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
 - `crates/scriber/src/types/{mod,pricing,matchers,tests_claude,tests_other}.rs` — token usage and
   pricing math. `cost_for_model` is the single source of truth for computed costs.
 - `crates/scriber/src/index/` — `IndexStore` (SQLite via `rusqlite`, bundled) decomposed into
-  focused modules: `mod.rs`, `types.rs`, `helpers.rs`, `pr_backfill.rs`, `schema.rs`, `migrate.rs`,
+  focused modules: `mod.rs`, `types.rs`, `helpers.rs`, `dedup.rs`, `pr_backfill.rs`, `project_overrides.rs`, `schema.rs`, `migrate.rs`,
   `reprice.rs`, `sync_ops.rs`, `sync_provider.rs`, `sync_write.rs`, `merge.rs`, `merge_copy.rs`,
   `iter.rs`, and `queries/{mod,sessions,costs,projects,search,detail,stats,summary,status}.rs`.
   `IndexStore::open_at(path)` is a test-only constructor.
@@ -312,10 +312,10 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   reporting spans every provider whose root exists (`providers::enabled_default()`).
   Filtering happens at query time (`--provider`), never at sync time — the index
   always holds everything available.
-- **Schema v14 + materialized session rollups, covering indexes, & contentless FTS5.**
+- **Schema v15 + materialized session rollups, covering indexes, & contentless FTS5.**
   `messages` stores zstd-compressed blobs (`content_zstd`) paired with a contentless FTS5 table
   (`content='', contentless_delete=1`) and `AFTER DELETE` trigger; `sessions` stores `raw_cwd`,
-  `worktree_name`, `repo_remote`, `host`, `is_usage_primary`, `logical_session_key`, and
+  `worktree_name`, `repo_remote`, `base_project_name`, `host`, `is_usage_primary`, `logical_session_key`, and
   trigger-maintained per-session token/cost/coverage/model rollups (`trg_tu_ai`/`au`/`ad`,
   `trg_sessions_lsk_ai`/`au`) backed by covering indexes (`idx_sessions_active_primary`,
   `idx_sessions_active_ts`, `idx_sessions_active_sid`, `idx_token_usage_covering`, and

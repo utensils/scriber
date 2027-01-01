@@ -16,7 +16,7 @@ Cursor state.vscdb & ~/.cursor/*  (Cursor IDE & CLI)   ├─ 24 harnesses (read
         ▼
 providers::*                  — SessionProvider: enumerate + parse → ProviderRecord (24 harnesses)
         ▼
-index::IndexStore             — rusqlite, bundled, schema_version = 14, additive/retentive, zstd + contentless FTS5
+index::IndexStore             — rusqlite, bundled, schema_version = 15, additive/retentive, zstd + contentless FTS5
         ▼
 api::Scriber                  — typed library facade for embedding
         │   or
@@ -42,7 +42,7 @@ scriber is a Cargo workspace:
 | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `crates/scriber-cli/src/main.rs`    | clap parser (`cli_args.rs`, `cli_errors.rs`), dispatches to `commands::*::run`. Pre-parses `--color` from argv before `Cli::parse()` so clap-generated help/errors honor the flag.                             |
 | `crates/scriber/src/providers/*.rs` | The provider abstraction covering all 24 harnesses (`SessionProvider` trait + `Provider` enum + shared `telemetry.rs` and `pr.rs`). `enabled_default()` returns every provider whose root exists.              |
-| `crates/scriber/src/project/*.rs`   | 4-layer pure-Rust git-first project/worktree normalizer (config overrides → `.git` walk + `remote.origin.url` → transcript remote → deleted-worktree heuristics).                                              |
+| `crates/scriber/src/project/*.rs`   | 4-layer pure-Rust git-first project/worktree normalizer (`.git` walk + `remote.origin.url` → transcript remote → deleted-worktree heuristics → reversible `config.json` overrides).                            |
 | `crates/scriber/src/remote/*.rs`    | Multi-host SSH/`rsync` remote transcript synchronization (`remotes.json`), single-RTT POSIX probe, SQLite WAL-safe snapshotting, and per-host mirror orchestration.                                            |
 | `crates/scriber-cli/src/cli.rs`     | Clap-only `FilterArgs`, `ProviderArg`, and `skills` argument types. Resolves CLI flags into the library's `filter::ResolvedFilter`.                                                                            |
 | `crates/scriber/src/api.rs`         | Preferred library facade (`Scriber`, `ScriberConfig`, `QueryFilter`, `ProviderKind`) returning typed structs.                                                                                                  |
@@ -50,7 +50,7 @@ scriber is a Cargo workspace:
 | `crates/scriber/src/store.rs`       | Claude file discovery, project-directory decoding (`/.hidden` ↔ `--hidden`, `/seg` ↔ `-seg`), worktree canonicalization.                                                                                       |
 | `crates/scriber/src/parser.rs`      | `SessionStats` / `ModelSessionStats` accumulators; `stream_records` reads JSONL one record at a time.                                                                                                          |
 | `crates/scriber/src/types/*.rs`     | `TokenUsage`, `ModelPricing`, effective-date rate schedules (`for_model_at`), Claude 1h cache writes & fast mode, and custom `pricing_overrides`.                                                              |
-| `crates/scriber/src/index/*.rs`     | `IndexStore` (SQLite, schema v14): materialized session rollups, covering indexes, zstd-compressed `messages`, contentless FTS5, incremental wave sync, in-place repricing, and read-only multi-machine merge. |
+| `crates/scriber/src/index/*.rs`     | `IndexStore` (SQLite, schema v15): materialized session rollups, covering indexes, zstd-compressed `messages`, contentless FTS5, incremental wave sync, in-place repricing, and read-only multi-machine merge. |
 | `crates/scriber-cli/src/skill/*.rs` | `scriber skills` — generates the agent skill from the live clap tree.                                                                                                                                          |
 | `crates/scriber-cli/src/ui/*.rs`    | `SmartTable`, palette, compact formatters (`fmt_cost`, `fmt_count`), `Spinner`, pipe-safe rendering, and `ColorChoice`.                                                                                        |
 | `crates/scriber-cli/src/commands/*` | Streamlined CLI commands: `dashboard` (bare `scriber`), `projects`, `sessions`, `show`, `search`, `cost`, `stats`, `export`, `sync`, `mcp`, `watch`, `skills`, `completions`, and `update`.                    |

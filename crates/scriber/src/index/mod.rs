@@ -7,12 +7,14 @@ use rusqlite::{Connection, params};
 
 use crate::providers::Provider;
 
+mod dedup;
 mod helpers;
 mod iter;
 mod merge;
 mod merge_copy;
 mod migrate;
 mod pr_backfill;
+mod project_overrides;
 mod queries;
 mod reprice;
 mod schema;
@@ -24,7 +26,7 @@ mod types;
 pub use helpers::PRICING_REVISION;
 pub use iter::{SearchIter, SessionIter};
 pub use types::{
-    ActivityData, AttachmentRow, CostSummary, DashboardKpis, FileModRow, HostCostRow,
+    ActivityData, AttachmentRow, CostSummary, DashboardKpis, DatabaseInfo, FileModRow, HostCostRow,
     HostStatusRow, IndexedSession, MergeReport, ModelUsageRow, MostRecentSession,
     PermissionChangeRow, PrLinkRow, ProjectCostRow, ProjectSummaryRow, ProviderCostRow,
     ProviderStatusRow, RetentionStats, SearchContextMessage, SearchFtsOptions, SearchHit,

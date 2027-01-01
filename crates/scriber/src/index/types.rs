@@ -66,6 +66,21 @@ pub struct HostCostRow {
     pub models: Vec<String>,
 }
 
+/// Index SQLite database location, on-disk footprint, and schema metadata.
+#[derive(Debug, Clone, Serialize)]
+pub struct DatabaseInfo {
+    pub path: String,
+    pub size_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub total_bytes: u64,
+    pub schema_version: i64,
+    pub page_size: i64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub reclaimable_bytes: u64,
+}
+
 /// Per-host index status summary (`scriber sync --status`).
 #[derive(Debug, Clone, Serialize)]
 pub struct HostStatusRow {

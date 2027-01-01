@@ -35,7 +35,7 @@ fn reprice_corrects_stale_computed_costs() {
         (cost - 5.0).abs() < 1e-9,
         "expected repriced $5.00, got {cost}"
     );
-    assert_eq!(meta_val(&db, "schema_version").as_deref(), Some("14"));
+    assert_eq!(meta_val(&db, "schema_version").as_deref(), Some("15"));
     assert_eq!(
         meta_val(&db, "pricing_revision"),
         Some(scriber::index::PRICING_REVISION.to_string())

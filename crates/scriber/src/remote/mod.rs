@@ -28,8 +28,9 @@ pub use mirror::build_mirror_providers;
 pub use probe::{parse_probe_output, probe_remote};
 pub use specs::{
     REMOTE_PROVIDER_SPECS, RemoteOs, RemoteProviderSpec, derive_host_label_from_ssh_target,
-    normalize_remote_host_label, validate_remote_rel_path, validate_ssh_options,
-    validate_ssh_target,
+    normalize_remote_host_label, validate_remote_abs_path, validate_remote_extra_dir,
+    validate_remote_home_path, validate_remote_rel_path, validate_remote_username,
+    validate_ssh_options, validate_ssh_target,
 };
 pub use sync::sync_remote;
 

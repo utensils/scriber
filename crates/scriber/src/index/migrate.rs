@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Result;
@@ -322,6 +322,14 @@ impl IndexStore {
         if needs_v14_upgrade {
             self.migrate_to_v14()?;
         }
+        // v14 → v15: store each overridden row's true pre-override canonical
+        // project root in `sessions.base_project_name` so adding, retargeting,
+        // or removing `config.json` `projects` overrides is reversible and
+        // never pollutes root seeding.
+        if from_ver < 15 {
+            self.add_column_if_missing("sessions", "base_project_name", "TEXT")?;
+            self.backfill_v15_base_projects()?;
+        }
         Ok((migrated_fts, needs_v14_upgrade))
     }
 
@@ -491,103 +499,103 @@ impl IndexStore {
     /// Normalize existing `sessions` rows through the 4-layer Git-first project
     /// & worktree resolver in place, preserving `raw_cwd` and rolling worktrees
     /// into their canonical repository root.
+    ///
+    /// - Full pass runs only when `PROJECT_NORMALIZATION_REVISION` advances.
+    /// - When only `config.json` `projects` overrides changed (`project_overrides_fp`),
+    ///   reapplies overrides reversibly via `sessions.base_project_name` without
+    ///   disturbing unrelated rows, worktree labels, or stored git remotes.
     pub(super) fn maybe_normalize_projects(&self) -> Result<()> {
+        if self.meta_get("v15_base_backfill_pending").as_deref() == Some("1") {
+            self.backfill_v15_base_projects()?;
+        }
         let stored: i64 = self
             .meta_get("project_normalization_revision")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        if stored >= PROJECT_NORMALIZATION_REVISION {
+        let current_fp = crate::config::active_project_overrides_fingerprint();
+        let stored_fp = self.meta_get("project_overrides_fp").unwrap_or_default();
+        let full_pass = stored < PROJECT_NORMALIZATION_REVISION;
+        if !full_pass && stored_fp == current_fp {
             return Ok(());
         }
 
-        let overrides = crate::config::source_config()
-            .map(|c| c.projects)
-            .unwrap_or_default();
-        let mut local_resolver = ProjectResolver::new(&overrides);
-        let mut remote_resolver = ProjectResolver::new_remote(&overrides);
-
-        type ProjectNormRow = (
-            i64,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        );
-        let rows: Vec<ProjectNormRow> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT s.id,
-                        s.host,
-                        COALESCE(s.raw_cwd, s.project_name),
-                        s.project_name,
-                        s.repo_remote,
-                        (SELECT p.pr_repository FROM pr_links p
-                         WHERE p.session_rowid = s.id AND p.pr_repository != ''
-                         LIMIT 1)
-                 FROM sessions s",
-            )?;
-            stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
+        let overrides = match crate::config::source_config() {
+            Ok(c) => c.projects,
+            Err(_) => {
+                // Never treat an unreadable/malformed config as "all overrides
+                // removed" during an open-time pass (library callers may not
+                // have validated config up front).
+                if !full_pass {
+                    return Ok(());
+                }
+                BTreeMap::new()
+            }
         };
 
-        // Pass 1: seed known canonical roots deterministically (prefer primary
-        // roots with highest session count and shortest paths so secondary
-        // clones or subdirectories never hijack `known_by_remote`).
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for (_, _, raw_cwd, _, _, _) in &rows {
-            *counts.entry(raw_cwd.as_str()).or_insert(0) += 1;
-        }
-        let mut seed_order: Vec<usize> = (0..rows.len()).collect();
-        seed_order.sort_by(|&a, &b| {
-            let ca = counts.get(rows[a].2.as_str()).copied().unwrap_or(0);
-            let cb = counts.get(rows[b].2.as_str()).copied().unwrap_or(0);
-            cb.cmp(&ca)
-                .then_with(|| rows[a].2.len().cmp(&rows[b].2.len()))
-                .then_with(|| rows[a].2.cmp(&rows[b].2))
-        });
-        for idx in seed_order {
-            let (_, host, raw_cwd, _, repo_remote, pr_repo) = &rows[idx];
-            let hint = repo_remote.as_deref().or(pr_repo.as_deref());
-            if host.is_empty() {
-                local_resolver.register_known_root(raw_cwd, hint);
-            }
-            remote_resolver.register_known_root(raw_cwd, hint);
+        if !full_pass {
+            return self.reapply_project_overrides(&overrides, &current_fp);
         }
 
-        // Pass 2: resolve every row and update in one transaction.
+        let mut local_resolver = ProjectResolver::new(&overrides);
+        let mut remote_resolver = ProjectResolver::new_remote(&overrides);
+        let target_info =
+            super::project_overrides::analyze_override_targets(&self.conn, &overrides)?;
+        super::project_overrides::seed_resolvers_with_target_info(
+            &self.conn,
+            &mut local_resolver,
+            &mut remote_resolver,
+            &target_info,
+        )?;
+
+        let rows = self.load_project_norm_rows()?;
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut upd = tx.prepare_cached(
                 "UPDATE sessions
-                 SET raw_cwd = ?, project_name = ?, worktree_name = ?, repo_remote = ?
+                 SET raw_cwd = ?, project_name = ?, base_project_name = ?, worktree_name = ?, repo_remote = ?
                  WHERE id = ?",
             )?;
-            for (id, host, raw_cwd, current_project, repo_remote, pr_repo) in rows {
+            for (id, host, raw_cwd, current_project, current_worktree, repo_remote, pr_repo) in rows
+            {
                 let hint = repo_remote.as_deref().or(pr_repo.as_deref());
                 let resolved = if host.is_empty() {
                     local_resolver.resolve(&raw_cwd, hint)
                 } else {
                     remote_resolver.resolve(&raw_cwd, hint)
                 };
+                let clean_raw = crate::project::clean_path_str(&raw_cwd);
+                let cur_proj_str = current_project.as_deref().unwrap_or("");
+                let clean_proj = crate::project::clean_path_str(cur_proj_str);
+                if !cur_proj_str.is_empty()
+                    && super::project_overrides::is_raw_fallback_overwriting_stored(
+                        &resolved.pre_override_root,
+                        &resolved.project_root,
+                        &clean_raw,
+                        &clean_proj,
+                    )
+                {
+                    continue;
+                }
+                let true_base = resolved
+                    .pre_override_root
+                    .as_deref()
+                    .unwrap_or(&resolved.project_root);
+                if resolved.worktree_name.is_none() && !true_base.is_empty() {
+                    remote_resolver.register_known_root(true_base, resolved.repo_remote.as_deref());
+                }
                 let new_project = if resolved.project_root.is_empty() {
-                    current_project.unwrap_or_default()
+                    cur_proj_str.to_string()
                 } else {
                     resolved.project_root
                 };
+                let new_remote = repo_remote.or(resolved.repo_remote);
+                let new_worktree = resolved.worktree_name.or(current_worktree);
                 upd.execute(params![
                     resolved.raw_cwd,
                     new_project,
-                    resolved.worktree_name,
-                    resolved.repo_remote,
+                    resolved.pre_override_root,
+                    new_worktree,
+                    new_remote,
                     id,
                 ])?;
             }
@@ -597,7 +605,50 @@ impl IndexStore {
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('project_normalization_revision', ?)",
             params![PROJECT_NORMALIZATION_REVISION.to_string()],
         )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('project_overrides_fp', ?)",
+            params![current_fp],
+        )?;
         tx.commit()?;
         Ok(())
     }
+
+    fn load_project_norm_rows(&self) -> Result<Vec<ProjectNormRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id,
+                    s.host,
+                    COALESCE(s.raw_cwd, s.project_name),
+                    s.project_name,
+                    s.worktree_name,
+                    s.repo_remote,
+                    (SELECT p.pr_repository FROM pr_links p
+                     WHERE p.session_rowid = s.id AND p.pr_repository != ''
+                     LIMIT 1)
+             FROM sessions s",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
 }
+
+type ProjectNormRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);

@@ -3,6 +3,7 @@ mod codex_openclaw;
 mod common;
 mod copilot_dashboard;
 mod errors_search_summary;
+mod project_overrides;
 mod prs_export_no_index;
 mod reports_cost;
 mod skills;

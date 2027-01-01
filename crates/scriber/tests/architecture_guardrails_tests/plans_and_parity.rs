@@ -70,6 +70,12 @@ fn assert_plans_for_filter(store: &IndexStore, filter: &ResolvedFilter, label: &
         "[{label}] `v14_backfill` must be O(N) covering probe: {backfill_plan}"
     );
 
+    let (_, seed_plan) = &map["seed_canonical_roots"];
+    assert!(
+        !seed_plan.contains("CORRELATED"),
+        "[{label}] `seed_canonical_roots` must aggregate in O(N) without correlated subqueries: {seed_plan}"
+    );
+
     if filter.is_unfiltered() {
         let (_, sessions_plan) = &map["sessions"];
         assert!(

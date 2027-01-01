@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::specs::{
     RemoteOs, derive_host_label_from_ssh_target, normalize_remote_host_label,
-    validate_remote_binary_path, validate_remote_rel_path, validate_ssh_options,
-    validate_ssh_target,
+    validate_remote_binary_path, validate_remote_extra_dir, validate_remote_home_path,
+    validate_remote_username, validate_ssh_options, validate_ssh_target,
 };
 use crate::filter::ProviderKind;
 use crate::index::MergeReport;
@@ -64,10 +64,17 @@ pub struct RemoteHostConfig {
     /// Optional allowlisted SSH flags (e.g. `["-p", "2222", "-i", "~/.ssh/key"]`).
     #[serde(default)]
     pub ssh_options: Vec<String>,
-    /// Extra remote transcript directories relative to remote `$HOME`, keyed by
-    /// provider id (e.g. `{"omp": [".omp/custom/sessions"]}`).
+    /// Extra remote transcript directories (`$HOME`-relative, `~/...`, or
+    /// absolute `/...`), keyed by provider id (e.g. `{"omp": [".omp/agent/sessions-factory"]}`).
     #[serde(default)]
     pub extra_dirs: BTreeMap<String, Vec<String>>,
+    /// Optional remote service user to run probe/rsync/sqlite commands as via
+    /// non-interactive `sudo -n -u <user> -H` (e.g. `"omp-factory"`).
+    #[serde(default)]
+    pub sudo_user: Option<String>,
+    /// Optional explicit absolute remote `$HOME` override (e.g. `"/var/lib/omp-factory"`).
+    #[serde(default)]
+    pub remote_home: Option<String>,
     /// Sync transport mode (`transcripts` default, or `index`).
     #[serde(default)]
     pub mode: RemoteSyncMode,
@@ -86,6 +93,8 @@ impl Default for RemoteHostConfig {
             providers: Vec::new(),
             ssh_options: Vec::new(),
             extra_dirs: BTreeMap::new(),
+            sudo_user: None,
+            remote_home: None,
             mode: RemoteSyncMode::Transcripts,
             auto_sync: true,
             remote_scriber_bin: None,
@@ -128,12 +137,18 @@ impl RemotesConfig {
             if let Some(ref bin) = entry.remote_scriber_bin {
                 validate_remote_binary_path(bin)?;
             }
+            if let Some(ref user) = entry.sudo_user {
+                entry.sudo_user = Some(validate_remote_username(user)?);
+            }
+            if let Some(ref home) = entry.remote_home {
+                entry.remote_home = Some(validate_remote_home_path(home)?);
+            }
             for (prov_id, dirs) in &mut entry.extra_dirs {
                 if !ProviderKind::ALL.iter().any(|k| k.id() == prov_id) {
                     bail!("unknown provider {prov_id:?} in remotes.{name}.extra_dirs");
                 }
                 for dir in dirs.iter_mut() {
-                    *dir = validate_remote_rel_path(dir)?;
+                    *dir = validate_remote_extra_dir(dir)?;
                 }
                 dirs.sort();
                 dirs.dedup();
@@ -175,6 +190,8 @@ impl RemotesConfig {
             providers: Vec::new(),
             ssh_options: Vec::new(),
             extra_dirs: BTreeMap::new(),
+            sudo_user: None,
+            remote_home: None,
             mode: RemoteSyncMode::Transcripts,
             remote_scriber_bin: None,
             mirror_dir_override: None,
@@ -265,8 +282,13 @@ pub struct RemoteTarget {
     pub providers: Vec<ProviderKind>,
     /// Allowlisted SSH flags (e.g. `["-p", "2222"]`).
     pub ssh_options: Vec<String>,
-    /// Extra remote directories relative to remote `$HOME`, keyed by provider id.
+    /// Extra remote directories (`$HOME`-relative, `~/...`, or absolute `/...`),
+    /// keyed by provider id.
     pub extra_dirs: BTreeMap<String, Vec<String>>,
+    /// Optional remote user for non-interactive `sudo -n -u <user> -H`.
+    pub sudo_user: Option<String>,
+    /// Optional explicit absolute remote `$HOME` override.
+    pub remote_home: Option<String>,
     /// Transport mode (`Transcripts` default, or `Index`).
     pub mode: RemoteSyncMode,
     /// Optional remote `scriber` binary path when `mode == RemoteSyncMode::Index`.
@@ -283,6 +305,8 @@ impl RemoteTarget {
             providers: Vec::new(),
             ssh_options: Vec::new(),
             extra_dirs: BTreeMap::new(),
+            sudo_user: None,
+            remote_home: None,
             mode: RemoteSyncMode::Transcripts,
             remote_scriber_bin: None,
             mirror_dir_override: None,
@@ -296,6 +320,8 @@ impl RemoteTarget {
             providers: cfg.providers.clone(),
             ssh_options: cfg.ssh_options.clone(),
             extra_dirs: cfg.extra_dirs.clone(),
+            sudo_user: cfg.sudo_user.clone(),
+            remote_home: cfg.remote_home.clone(),
             mode: cfg.mode,
             remote_scriber_bin: cfg.remote_scriber_bin.clone(),
             mirror_dir_override: None,

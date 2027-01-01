@@ -24,7 +24,7 @@ pub(super) fn looks_like_session_id_prefix(selector: &str) -> bool {
 }
 
 pub(super) const STALE_SECS: u64 = 300;
-pub(super) const SCHEMA_VERSION: i64 = 14;
+pub(super) const SCHEMA_VERSION: i64 = 15;
 /// Bump whenever any trigger body changes so `ensure_wal_and_schema` drops and
 /// recreates triggers cleanly on existing databases.
 pub(super) const TRIGGER_REVISION: i64 = 2;

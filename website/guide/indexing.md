@@ -7,7 +7,7 @@ directly — it's an implementation detail — but a few things are worth knowin
 
 ```
 ~/.scriber/
-├── index.db          # SQLite, schema_version = 14 (zstd + contentless FTS5)
+├── index.db          # SQLite, schema_version = 15 (zstd + contentless FTS5)
 ├── config.json       # optional extra session_dirs, projects, monthly_budget_usd, pricing_overrides
 ├── remotes.json      # optional multi-host SSH remote sync configuration
 ├── remotes/          # narrow per-host transcript mirrors (`scriber sync --remote`)

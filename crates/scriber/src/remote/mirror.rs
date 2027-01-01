@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use super::specs::{REMOTE_PROVIDER_SPECS, RemoteOs, validate_remote_rel_path};
+use super::specs::{REMOTE_PROVIDER_SPECS, RemoteOs, remote_path_to_mirror_rel};
 use crate::filter::ProviderKind;
 use crate::providers::{
     AiderProvider, AntigravityProvider, ClaudeProvider, ClineProvider, CodexProvider,
@@ -151,7 +151,7 @@ pub fn build_mirror_providers(
         }
         if let Some(extras) = extra_dirs.get("aider") {
             for rel in extras {
-                if let Ok(clean) = validate_remote_rel_path(rel) {
+                if let Ok(clean) = remote_path_to_mirror_rel(rel) {
                     let p = mirror_dir.join(clean);
                     if p.exists() {
                         aider_roots.push(p);
@@ -183,17 +183,19 @@ impl MirrorBuilder<'_> {
         self.filter_providers.is_empty() || self.filter_providers.contains(&kind)
     }
 
-    fn attach_extras(&self, provider: Provider, id: &str) -> Provider {
-        let dirs: Vec<PathBuf> = self
-            .extra_dirs
+    fn extra_mirror_dirs(&self, id: &str) -> Vec<PathBuf> {
+        self.extra_dirs
             .get(id)
             .into_iter()
             .flatten()
-            .filter_map(|rel| validate_remote_rel_path(rel).ok())
+            .filter_map(|rel| remote_path_to_mirror_rel(rel).ok())
             .map(|rel| self.mirror_dir.join(rel))
             .filter(|p| p.exists())
-            .collect();
-        provider.with_session_dirs(dirs)
+            .collect()
+    }
+
+    fn attach_extras(&self, provider: Provider, id: &str) -> Provider {
+        provider.with_session_dirs(self.extra_mirror_dirs(id))
     }
 
     fn push_if_enabled(&mut self, provider: Provider, id: &str) {
@@ -257,6 +259,20 @@ impl MirrorBuilder<'_> {
                 p = p.with_session_dirs(rest.to_vec());
             }
             self.push_if_enabled(p, id);
+            return;
+        }
+        // When none of the default roots exist on the remote, still construct
+        // the provider from any existing mirrored `extra_dirs` (e.g. a custom
+        // Antigravity or Kilo directory under a service account).
+        let extras = self.extra_mirror_dirs(id);
+        if let Some((first, rest)) = extras.split_first() {
+            let mut p = make(first.clone());
+            if !rest.is_empty() {
+                p = p.with_session_dirs(rest.to_vec());
+            }
+            if p.enabled() {
+                self.out.push(p);
+            }
         }
     }
 

@@ -9,8 +9,8 @@ use super::mirror::build_mirror_providers;
 use super::probe::probe_remote;
 use super::specs::{
     derive_host_label_from_ssh_target, is_sqlite_file, is_sqlite_sidecar,
-    normalize_remote_host_label, validate_remote_binary_path, validate_ssh_options,
-    validate_ssh_target,
+    normalize_remote_host_label, remote_path_to_mirror_rel, validate_remote_binary_path,
+    validate_remote_home_path, validate_remote_username, validate_ssh_options, validate_ssh_target,
 };
 use super::ssh::build_ssh_command;
 use super::transport::{
@@ -31,6 +31,12 @@ pub fn sync_remote(
     validate_ssh_options(&target.ssh_options)?;
     if let Some(ref bin) = target.remote_scriber_bin {
         validate_remote_binary_path(bin)?;
+    }
+    if let Some(ref user) = target.sudo_user {
+        validate_remote_username(user)?;
+    }
+    if let Some(ref home) = target.remote_home {
+        validate_remote_home_path(home)?;
     }
 
     let probe = probe_remote(target)?;
@@ -192,19 +198,22 @@ fn classify_remote_files(
             if rel.to_ascii_lowercase().ends_with("-shm") {
                 continue;
             }
+            let Ok(mirror_rel) = remote_path_to_mirror_rel(rel) else {
+                continue;
+            };
             if is_sqlite_file(rel) {
                 sqlite_files.push((prov_id.clone(), rel.clone()));
-                active_manifest.insert(rel.clone());
+                active_manifest.insert(mirror_rel);
             } else if is_sqlite_sidecar(rel) {
                 // Only transfer -wal when remote lacks sqlite3 (never -shm),
                 // and ALWAYS AFTER its parent .db file (M4).
                 if !probe.has_sqlite3 && rel.to_ascii_lowercase().ends_with("-wal") {
                     sqlite_wal_files.push((prov_id.clone(), rel.clone()));
-                    active_manifest.insert(rel.clone());
+                    active_manifest.insert(mirror_rel);
                 }
             } else {
                 regular_files.push(rel.clone());
-                active_manifest.insert(rel.clone());
+                active_manifest.insert(mirror_rel);
             }
         }
     }
@@ -285,9 +294,12 @@ fn transfer_remote_sqlite_files(
     // `active_manifest` BEFORE running `PRAGMA quick_check` so an old WAL
     // from a prior sync is never replayed against a newer DB.
     for (_, rel) in &classified.sqlite_files {
-        let local_db = mirror_dir.join(rel);
-        let wal_rel = format!("{rel}-wal");
-        if !classified.active_manifest.contains(&wal_rel) {
+        let Ok(mirror_rel) = remote_path_to_mirror_rel(rel) else {
+            continue;
+        };
+        let local_db = mirror_dir.join(&mirror_rel);
+        let wal_mirror_rel = format!("{mirror_rel}-wal");
+        if !classified.active_manifest.contains(&wal_mirror_rel) {
             let _ = std::fs::remove_file(format!("{}-wal", local_db.display()));
         }
         let _ = std::fs::remove_file(format!("{}-shm", local_db.display()));
@@ -298,7 +310,10 @@ fn transfer_remote_sqlite_files(
         if unhealthy.contains(prov) {
             continue;
         }
-        let local_db = mirror_dir.join(rel);
+        let Ok(mirror_rel) = remote_path_to_mirror_rel(rel) else {
+            continue;
+        };
+        let local_db = mirror_dir.join(mirror_rel);
         if local_db.is_file() && !sqlite_quick_check_ok(&local_db) {
             warnings.push(format!(
                 "mirrored SQLite database {rel} failed PRAGMA quick_check; skipping provider {prov:?} this run"
@@ -541,10 +556,22 @@ fn sync_remote_index(
     // M10: Try `sync --local-only` first; if an older remote binary (e.g.
     // v0.19.0) rejects `--local-only`, fall back to plain `sync`.
     if let Some(bin) = scriber_bin {
+        validate_remote_binary_path(bin)?;
+        let env_prefix = match target.remote_home.as_deref() {
+            Some(rh) => {
+                let rh = validate_remote_home_path(rh)?;
+                format!("env HOME={} ", super::ssh::sh_single_quote(&rh))
+            }
+            None => String::new(),
+        };
+        let sudo_prefix = match target.sudo_user.as_deref() {
+            Some(user) => format!("sudo -n -u {} -H -- ", validate_remote_username(user)?),
+            None => String::new(),
+        };
         let mut cmd = build_ssh_command(target);
         cmd.arg("--")
             .arg(&target.ssh_target)
-            .arg(format!("{bin} sync --local-only"));
+            .arg(format!("{sudo_prefix}{env_prefix}{bin} sync --local-only"));
         let status = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -556,7 +583,7 @@ fn sync_remote_index(
             fallback
                 .arg("--")
                 .arg(&target.ssh_target)
-                .arg(format!("{bin} sync"));
+                .arg(format!("{sudo_prefix}{env_prefix}{bin} sync"));
             let fb = fallback
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

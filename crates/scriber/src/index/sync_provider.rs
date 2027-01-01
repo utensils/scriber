@@ -12,6 +12,7 @@ use super::helpers::{
     encode_msg_type, now_unix_secs, session_model_label,
 };
 use super::merge::stable_session_identity_key;
+use super::project_overrides::SEED_CANONICAL_ROOTS_SQL;
 use super::sync_write::{
     RederiveState, soft_delete_missing_sessions, stamp_provider_sync_meta, write_session_derived,
 };
@@ -267,13 +268,7 @@ impl IndexStore {
             .map(|c| c.projects)
             .unwrap_or_default();
         let mut resolver = ProjectResolver::with_local_fs(&overrides, is_local);
-        let mut stmt = self.conn.prepare(
-            "SELECT project_name, repo_remote
-             FROM sessions
-             WHERE worktree_name IS NULL
-             GROUP BY project_name
-             ORDER BY COUNT(*) DESC, LENGTH(project_name) ASC, project_name ASC",
-        )?;
+        let mut stmt = self.conn.prepare(SEED_CANONICAL_ROOTS_SQL)?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
@@ -629,7 +624,7 @@ fn apply_parsed_task(
     let row_id = if let Some(old_id) = reuse_id {
         let mut stmt = tx.prepare_cached(
             r#"UPDATE sessions SET
-                   project_name = ?, file_size = ?, file_mtime = ?, session_id = ?,
+                   project_name = ?, base_project_name = ?, file_size = ?, file_mtime = ?, session_id = ?,
                    parent_session_id = ?, first_timestamp = ?, last_timestamp = ?,
                    duration_ms = ?, message_count = ?, model = ?, indexed_at = ?,
                    provider = ?, present_on_disk = 1, archived_at = ?, last_seen = ?, extras = ?,
@@ -639,6 +634,7 @@ fn apply_parsed_task(
         )?;
         stmt.execute(params![
             project_display,
+            resolved_proj.pre_override_root,
             task.size,
             task.mtime,
             entry.session_id,
@@ -665,14 +661,15 @@ fn apply_parsed_task(
     } else {
         let mut stmt = tx.prepare_cached(
             r#"INSERT INTO sessions
-               (project_name, file_path, file_size, file_mtime, session_id, parent_session_id,
+               (project_name, base_project_name, file_path, file_size, file_mtime, session_id, parent_session_id,
                 first_timestamp, last_timestamp, duration_ms, message_count, model, indexed_at,
                 provider, present_on_disk, archived_at, last_seen, extras, source_key,
                 raw_cwd, worktree_name, repo_remote, host, logical_session_key)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         )?;
         stmt.execute(params![
             project_display,
+            resolved_proj.pre_override_root,
             &task.path_str,
             task.size,
             task.mtime,

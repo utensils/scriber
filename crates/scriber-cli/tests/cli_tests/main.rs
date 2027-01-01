@@ -5,4 +5,5 @@ mod copilot_dashboard;
 mod errors_search_summary;
 mod prs_export_no_index;
 mod reports_cost;
+mod skills;
 mod skills_filters;

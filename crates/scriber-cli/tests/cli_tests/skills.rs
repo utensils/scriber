@@ -1,0 +1,396 @@
+//! End-to-end tests for `scriber skills` (single command, auto-detection,
+//! managed SHA-256 auto-updates, custom-edit protection, symlink dedup, and
+//! legacy `generate`/`install` compatibility aliases).
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use tempfile::TempDir;
+
+use super::common::*;
+
+#[test]
+fn skills_generate_writes_all_targets() {
+    let home = fixture_home();
+    let out_dir = TempDir::new().unwrap();
+    let out = run(
+        home.path(),
+        &[
+            "skills",
+            "generate",
+            "--dir",
+            out_dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    for rel in [
+        ".claude/skills/scriber/SKILL.md",
+        ".agents/skills/scriber/SKILL.md",
+        ".pi/skills/scriber/SKILL.md",
+        "skills/scriber/SKILL.md",
+        "AGENTS.md",
+    ] {
+        assert!(
+            out_dir.path().join(rel).exists(),
+            "{rel} should have been written"
+        );
+    }
+}
+
+#[test]
+fn skills_install_global_openclaw_uses_state_dir() {
+    let home = fixture_home();
+    let out = Command::new(BIN)
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("OPENCLAW_STATE_DIR", "~/openclaw-state")
+        .args(["skills", "install", "--global", "--target", "openclaw"])
+        .output()
+        .expect("spawn scriber");
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let skill = home.path().join("openclaw-state/skills/scriber/SKILL.md");
+    assert!(skill.exists());
+    let md = fs::read_to_string(skill).unwrap();
+    assert!(md.contains("OpenClaw"));
+    assert!(!md.contains("allowed-tools"));
+    assert!(!Path::new("~/openclaw-state/skills/scriber/SKILL.md").exists());
+}
+
+#[test]
+fn skills_managed_auto_updates_without_force_and_protects_custom_edits() {
+    let home = fixture_home();
+    let out_dir = TempDir::new().unwrap();
+    let dir_str = out_dir.path().to_str().unwrap();
+
+    // Bare `scriber skills` creates the managed skill file.
+    let first = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            dir_str,
+            "--json",
+        ],
+    );
+    assert!(first.status.success(), "stderr: {}", stderr_of(&first));
+    let v1 = json_of(&first);
+    assert_eq!(v1["created"].as_array().unwrap().len(), 1);
+    assert!(v1["updated"].as_array().unwrap().is_empty());
+
+    // Re-running is idempotent without --force (reports unchanged).
+    let second = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            dir_str,
+            "--json",
+        ],
+    );
+    assert!(second.status.success(), "stderr: {}", stderr_of(&second));
+    let v2 = json_of(&second);
+    assert!(v2["written"].as_array().unwrap().is_empty());
+    assert_eq!(v2["unchanged"].as_array().unwrap().len(), 1);
+
+    // Simulate an older unmodified scriber-managed skill (valid checksum over older body):
+    // updates automatically WITHOUT --force!
+    let skill_path = out_dir.path().join(".claude/skills/scriber/SKILL.md");
+    let old_md = scriber_cli::skill::templates::skill_md(
+        scriber_cli::skill::templates::Flavor::ClaudeCode,
+        "- `scriber sessions` — Old list",
+    );
+    fs::write(&skill_path, old_md).unwrap();
+    let upgraded = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            dir_str,
+            "--json",
+        ],
+    );
+    assert!(
+        upgraded.status.success(),
+        "stderr: {}",
+        stderr_of(&upgraded)
+    );
+    let v3 = json_of(&upgraded);
+    assert_eq!(v3["updated"].as_array().unwrap().len(), 1);
+
+    // Locally customized file MUST fail without --force, and succeed WITH --force.
+    let mut customized = fs::read_to_string(&skill_path).unwrap();
+    customized.push_str("\n## My local custom note\n");
+    fs::write(&skill_path, customized).unwrap();
+
+    let blocked = run(
+        home.path(),
+        &["skills", "--target", "claude-code", "--dir", dir_str],
+    );
+    assert!(
+        !blocked.status.success(),
+        "should refuse to clobber custom edits"
+    );
+    assert!(stderr_of(&blocked).contains("local customizations"));
+
+    let forced = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            dir_str,
+            "--force",
+        ],
+    );
+    assert!(forced.status.success(), "stderr: {}", stderr_of(&forced));
+}
+
+#[test]
+fn skills_global_auto_detects_installed_harnesses_and_dry_run_writes_nothing() {
+    let home = TempDir::new().unwrap();
+    fs::create_dir_all(home.path().join(".claude")).unwrap();
+    fs::create_dir_all(home.path().join(".codex")).unwrap();
+    fs::create_dir_all(home.path().join(".config/goose")).unwrap();
+    fs::create_dir_all(home.path().join(".qwen")).unwrap();
+
+    // --dry-run must report what would be written without creating files.
+    let dry = Command::new(BIN)
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env_remove("OPENCLAW_STATE_DIR")
+        .args(["skills", "--global", "--dry-run", "--json"])
+        .output()
+        .expect("spawn scriber");
+    assert!(dry.status.success(), "stderr: {}", stderr_of(&dry));
+    let dry_json = json_of(&dry);
+    assert_eq!(dry_json["dry_run"], true);
+    assert!(!home.path().join(".claude/skills/scriber/SKILL.md").exists());
+
+    // Real run writes ONLY to the installed harness dirs (+ ~/.codex/AGENTS.md)
+    // and never creates unrequested dirs like ~/.cursor or ~/.kilocode.
+    let live = Command::new(BIN)
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env_remove("OPENCLAW_STATE_DIR")
+        .args(["skills", "--global", "--json"])
+        .output()
+        .expect("spawn scriber");
+    assert!(live.status.success(), "stderr: {}", stderr_of(&live));
+    for expected in [
+        ".claude/skills/scriber/SKILL.md",
+        ".codex/skills/scriber/SKILL.md",
+        ".codex/AGENTS.md",
+        ".config/goose/skills/scriber/SKILL.md",
+        ".qwen/skills/scriber/SKILL.md",
+    ] {
+        assert!(
+            home.path().join(expected).exists(),
+            "expected detected harness skill {expected}"
+        );
+    }
+    for untouched in [".cursor", ".kilocode", ".factory", ".kiro", ".vibe"] {
+        assert!(
+            !home.path().join(untouched).exists(),
+            "auto must not create unused harness dir {untouched}"
+        );
+    }
+}
+
+#[test]
+fn skills_target_all_covers_all_harnesses_and_cwd_home_auto_globals() {
+    let home = TempDir::new().unwrap();
+    fs::create_dir_all(home.path().join(".claude")).unwrap();
+    fs::create_dir_all(home.path().join(".codex")).unwrap();
+
+    // Running bare `scriber skills` with CWD == $HOME automatically installs globally
+    // instead of dropping project-shaped `./skills/scriber` into $HOME.
+    let from_home = Command::new(BIN)
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env_remove("OPENCLAW_STATE_DIR")
+        .args(["skills"])
+        .output()
+        .expect("spawn scriber");
+    assert!(
+        from_home.status.success(),
+        "stderr: {}",
+        stderr_of(&from_home)
+    );
+    assert!(stderr_of(&from_home).contains("running in $HOME"));
+    assert!(home.path().join(".claude/skills/scriber/SKILL.md").exists());
+    assert!(home.path().join(".codex/skills/scriber/SKILL.md").exists());
+    assert!(
+        !home.path().join("skills/scriber/SKILL.md").exists(),
+        "must not drop project skills/scriber into $HOME"
+    );
+
+    // Explicit `--target all` covers every supported harness directory.
+    let stage = TempDir::new().unwrap();
+    let all_out = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "all",
+            "--dir",
+            stage.path().to_str().unwrap(),
+        ],
+    );
+    assert!(all_out.status.success(), "stderr: {}", stderr_of(&all_out));
+    for rel in [
+        ".claude/skills/scriber/SKILL.md",
+        ".agents/skills/scriber/SKILL.md",
+        ".codex/skills/scriber/SKILL.md",
+        ".gemini/skills/scriber/SKILL.md",
+        ".opencode/skills/scriber/SKILL.md",
+        ".github/skills/scriber/SKILL.md",
+        ".cursor/skills/scriber/SKILL.md",
+        ".omp/agent/skills/scriber/SKILL.md",
+        ".pi/skills/scriber/SKILL.md",
+        "skills/scriber/SKILL.md",
+        ".goose/skills/scriber/SKILL.md",
+        ".qwen/skills/scriber/SKILL.md",
+        ".factory/skills/scriber/SKILL.md",
+        ".cline/skills/scriber/SKILL.md",
+        ".roo/skills/scriber/SKILL.md",
+        ".kilocode/skills/scriber/SKILL.md",
+        ".continue/skills/scriber/SKILL.md",
+        ".vibe/skills/scriber/SKILL.md",
+        ".kiro/skills/scriber/SKILL.md",
+        "AGENTS.md",
+    ] {
+        assert!(
+            stage.path().join(rel).exists(),
+            "--target all must write {rel}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_deduplicates_symlinked_harness_directories() {
+    use std::os::unix::fs::symlink;
+
+    let home = TempDir::new().unwrap();
+    let agents_skills = home.path().join(".agents/skills");
+    let codex_dir = home.path().join(".codex");
+    fs::create_dir_all(&agents_skills).unwrap();
+    fs::create_dir_all(&codex_dir).unwrap();
+    symlink(&agents_skills, codex_dir.join("skills")).unwrap();
+
+    let out = Command::new(BIN)
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env_remove("OPENCLAW_STATE_DIR")
+        .args(["skills", "--global", "--target", "agents,codex", "--json"])
+        .output()
+        .expect("spawn scriber");
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let v = json_of(&out);
+    // Both targets map to the same physical SKILL.md, so it is written once.
+    assert_eq!(v["created"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn skills_agents_md_splice_is_idempotent() {
+    let home = fixture_home();
+    let out_dir = TempDir::new().unwrap();
+    let args = [
+        "skills",
+        "--target",
+        "agents-md",
+        "--dir",
+        out_dir.path().to_str().unwrap(),
+    ];
+    run(home.path(), &args);
+    run(home.path(), &args);
+    let agents = fs::read_to_string(out_dir.path().join("AGENTS.md")).unwrap();
+    assert_eq!(
+        agents.matches("<!-- scriber:start -->").count(),
+        1,
+        "splice must not duplicate the block on re-run"
+    );
+}
+
+#[test]
+fn skills_generate_json_summary_shape() {
+    let home = fixture_home();
+    let out_dir = TempDir::new().unwrap();
+    let out = run(
+        home.path(),
+        &[
+            "skills",
+            "generate",
+            "--target",
+            "claude-code",
+            "--dir",
+            out_dir.path().to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let v = json_of(&out);
+    assert_eq!(v["mode"], "generate");
+    assert_eq!(v["written"].as_array().unwrap().len(), 1);
+    assert!(v["hint"].is_string(), "generate nudges toward install");
+}
+
+#[test]
+fn skills_command_list_includes_skills_itself() {
+    let home = fixture_home();
+    let out_dir = TempDir::new().unwrap();
+    run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            out_dir.path().to_str().unwrap(),
+        ],
+    );
+    let md = fs::read_to_string(out_dir.path().join(".claude/skills/scriber/SKILL.md")).unwrap();
+    // The command list is clap-derived, so every subcommand appears.
+    assert!(md.contains("`scriber sessions`"));
+    assert!(md.contains("`scriber skills`"));
+    assert!(md.contains("`scriber projects`"));
+    assert!(md.contains("`scriber cost`"));
+}
+
+#[test]
+fn committed_skill_matches_generator_output() {
+    // Drift guard: the checked-in .claude/skills/scriber/SKILL.md must be exactly
+    // what `scriber skills --target claude-code` produces. Regenerate it
+    // with `scriber skills --target claude-code --dir .`.
+    let home = fixture_home();
+    let out_dir = TempDir::new().unwrap();
+    run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            out_dir.path().to_str().unwrap(),
+        ],
+    );
+    let generated =
+        fs::read_to_string(out_dir.path().join(".claude/skills/scriber/SKILL.md")).unwrap();
+    let committed_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(".claude/skills/scriber/SKILL.md");
+    let committed = fs::read_to_string(&committed_path).unwrap();
+    assert_eq!(
+        generated, committed,
+        "committed SKILL.md is stale — regenerate with \
+         `scriber skills --target claude-code --dir .`"
+    );
+}

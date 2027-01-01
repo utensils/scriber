@@ -39,7 +39,7 @@ scriber stats --tools --since 2w             # tool call frequencies
 scriber stats --timeline --weekly --limit 12 # weekly usage trend
 scriber export 3f2a1b --json > session.json  # export live or retained sessions
 scriber sync --status                        # read-only provider & index health
-scriber skills install --global --target agents
+scriber skills --global                      # install/update agent skill across detected harnesses
 ```
 
 ## Additional session directories & config
@@ -152,7 +152,7 @@ Source builds require Rust 1.95+. Prebuilt binaries have no runtime dependencies
 | [`sync`](https://utensils.io/scriber/commands/sync)                       | Incremental sync, read-only `--status` / `--deep`, `--merge <db>`, `--prune`, `--vacuum`, `--rebuild`      |
 | [`mcp`](https://utensils.io/scriber/commands/mcp)                         | Read-only stdio MCP server exposing scriber tools to coding agents                                         |
 | [`watch`](https://utensils.io/scriber/commands/watch)                     | Tail Claude Code's debug log, run headless local/remote background sync, and evaluate monthly budget alerts |
-| [`skills`](https://utensils.io/scriber/commands/skills)                   | Generate or install the agent skill (Claude Code, Agents/Codex, Antigravity, Cursor, …)   |
+| [`skills`](https://utensils.io/scriber/commands/skills)                   | Install or update the agent skill across detected coding harnesses (auto-updates managed files)            |
 | [`completions <shell>`](https://utensils.io/scriber/commands/completions) | Generate shell completions (bash, zsh, fish, elvish, powershell)                          |
 | [`update`](https://utensils.io/scriber/commands/update)                   | Self-update scriber (`--check --json`), or print the upgrade recipe for Nix/cargo/brew    |
 

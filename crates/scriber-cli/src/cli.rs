@@ -159,30 +159,34 @@ impl FilterArgs {
 
 // --- `scriber skills` ---
 
-/// Generate or install the agent skill that describes scriber.
+/// Legacy compatibility subcommands (`scriber skills install` / `generate`).
+/// Primary UX is bare `scriber skills [OPTIONS]`.
 #[derive(Subcommand, Debug)]
 pub enum SkillCommand {
-    /// Write skill files to a directory for review (default ./scriber-skills)
-    #[command(after_long_help = crate::cli_help::SKILLS_GENERATE_EXAMPLES)]
+    /// Deprecated alias: write skill files to a staging directory (default ./scriber-skills)
+    #[command(hide = true, after_long_help = crate::cli_help::SKILLS_GENERATE_EXAMPLES)]
     Generate(SkillArgs),
-    /// Write skill files into live harness configuration locations
-    #[command(after_long_help = crate::cli_help::SKILLS_INSTALL_EXAMPLES)]
+    /// Alias for bare `scriber skills`: install or update skill files
+    #[command(hide = true, after_long_help = crate::cli_help::SKILLS_INSTALL_EXAMPLES)]
     Install(SkillArgs),
 }
 
-/// Options shared by `skills generate` and `skills install`.
+/// Options for `scriber skills` (and compatibility aliases `install`/`generate`).
 #[derive(Args, Debug, Clone)]
 pub struct SkillArgs {
-    /// Harness target(s) to write for (repeatable or comma-separated).
-    #[arg(long, value_enum, value_delimiter = ',', default_value = "all")]
+    /// Harness target(s) to install for (default: `auto` — installed harnesses in --global mode, portable core + detected dirs in projects).
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "auto")]
     pub target: Vec<SkillTarget>,
-    /// Output root (generate) or base directory override (install).
+    /// Stage or install into this base directory instead of the current project or ~/.
     #[arg(long)]
     pub dir: Option<PathBuf>,
-    /// Install to user-level config (~/) instead of the current project.
+    /// Install to user-level config (~/) instead of the current project (automatic when run from $HOME).
     #[arg(long)]
     pub global: bool,
-    /// Overwrite existing files.
+    /// Preview files that would be created, updated, or removed without writing to disk.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Overwrite files even if they contain local user customizations.
     #[arg(long)]
     pub force: bool,
     /// Output the summary as JSON.
@@ -190,36 +194,57 @@ pub struct SkillArgs {
     pub json: bool,
 }
 
-/// Harness flavor a skill is generated for.
+/// Harness flavor a skill is written for.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillTarget {
+    /// Auto-detect installed harnesses (--global) or portable project targets + existing harness dirs
+    Auto,
     /// Claude Code — `.claude/skills/scriber/SKILL.md`
     ClaudeCode,
-    /// Shared Agent Skills directory (Codex, Antigravity, OpenCode) — `.agents/skills/scriber/SKILL.md`
-    #[value(alias = "codex")]
+    /// Shared Agent Skills directory — `.agents/skills/scriber/SKILL.md`
     Agents,
+    /// OpenAI Codex — `.codex/skills/scriber/SKILL.md`
+    Codex,
     /// Antigravity / Gemini CLI — `.gemini/skills/scriber/SKILL.md`
     #[value(alias = "gemini")]
     Antigravity,
-    /// OpenCode — `.opencode/skills/scriber/SKILL.md`
+    /// OpenCode — `.opencode/skills/scriber/SKILL.md` (`~/.config/opencode/skills/` with `--global`)
     #[value(name = "opencode")]
     OpenCode,
-    /// GitHub Copilot — `.github/skills/scriber/SKILL.md` (or `~/.copilot/skills/` with `--global`)
+    /// GitHub Copilot — `.github/skills/scriber/SKILL.md` (`~/.copilot/skills/` with `--global`)
     Copilot,
     /// Cursor — `.cursor/skills/scriber/SKILL.md`
     Cursor,
     /// OMP — `.omp/agent/skills/scriber/SKILL.md`
     Omp,
-    /// Pi — `.pi/skills/scriber/SKILL.md`
+    /// Pi — `.pi/skills/scriber/SKILL.md` (`~/.pi/agent/skills/` with `--global`)
     Pi,
-    /// OpenClaw — `skills/scriber/SKILL.md` or `$OPENCLAW_STATE_DIR/skills/scriber/SKILL.md`
+    /// OpenClaw — `skills/scriber/SKILL.md` (`$OPENCLAW_STATE_DIR` or `~/.openclaw/skills/` with `--global`)
     #[value(name = "openclaw")]
     OpenClaw,
-    /// Idempotent block spliced into `AGENTS.md`
+    /// Goose — `.goose/skills/scriber/SKILL.md` (`~/.config/goose/skills/` with `--global`)
+    Goose,
+    /// Qwen Code — `.qwen/skills/scriber/SKILL.md`
+    Qwen,
+    /// Factory Droid — `.factory/skills/scriber/SKILL.md`
+    Droid,
+    /// Cline — `.cline/skills/scriber/SKILL.md`
+    Cline,
+    /// Roo Code — `.roo/skills/scriber/SKILL.md`
+    Roo,
+    /// Kilo Code — `.kilocode/skills/scriber/SKILL.md`
+    Kilo,
+    /// Continue — `.continue/skills/scriber/SKILL.md`
+    Continue,
+    /// Mistral Vibe — `.vibe/skills/scriber/SKILL.md`
+    Vibe,
+    /// Kiro — `.kiro/skills/scriber/SKILL.md`
+    Kiro,
+    /// Idempotent block spliced into `AGENTS.md` (`~/.codex/AGENTS.md` with `--global`)
     AgentsMd,
     /// Claude Code plugin — `.claude-plugin/plugin.json` + skill
     Plugin,
-    /// Expand to claude-code + agents + antigravity + pi + openclaw + agents-md
+    /// Install for all supported harnesses + `AGENTS.md`
     All,
 }
 

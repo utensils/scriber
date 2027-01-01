@@ -65,4 +65,61 @@ fn plugin_json_is_valid_and_versioned() {
             .unwrap()
             .contains("scriber")
     );
+    assert!(manifest["_scriber_managed"].is_string());
+}
+
+#[test]
+fn managed_skill_checksum_detects_edits_and_allows_unmodified_upgrades() {
+    use std::path::Path;
+
+    let skill_path = Path::new("SKILL.md");
+    for flavor in [
+        Flavor::ClaudeCode,
+        Flavor::AgentSkills,
+        Flavor::Pi,
+        Flavor::OpenClaw,
+    ] {
+        let rendered = templates::skill_md(flavor, CL);
+        assert!(
+            scriber_cli::skill::is_unmodified_managed_file(skill_path, rendered.as_bytes()),
+            "freshly rendered {flavor:?} skill must verify as unmodified managed"
+        );
+        // Any 1-line user edit before the marker must fail verification.
+        let edited = rendered.replace("## Pricing Notes", "## Custom Local Notes");
+        assert!(
+            !scriber_cli::skill::is_unmodified_managed_file(skill_path, edited.as_bytes()),
+            "edited {flavor:?} skill must be protected"
+        );
+        // Appending text after the marker must also fail verification.
+        let appended = format!("{rendered}\nMy extra instructions\n");
+        assert!(
+            !scriber_cli::skill::is_unmodified_managed_file(skill_path, appended.as_bytes()),
+            "appended {flavor:?} skill must be protected"
+        );
+    }
+
+    // Legacy pre-marker scriber skill upgrades cleanly, while hand-written custom skill is protected.
+    let legacy = "---\nname: scriber\ndescription: old\n---\n\n# scriber — Multi-Provider\nRun `scriber <command> --help` for full flags.\n## Agent Guardrails\n";
+    assert!(scriber_cli::skill::is_unmodified_managed_file(
+        skill_path,
+        legacy.as_bytes()
+    ));
+    let custom = "---\nname: scriber\ndescription: mine\n---\n\n# Custom workflow\n";
+    assert!(!scriber_cli::skill::is_unmodified_managed_file(
+        skill_path,
+        custom.as_bytes()
+    ));
+
+    // Plugin manifest checksum detects edits too.
+    let plugin_path = Path::new("plugin.json");
+    let manifest = templates::plugin_json();
+    assert!(scriber_cli::skill::is_unmodified_managed_file(
+        plugin_path,
+        manifest.as_bytes()
+    ));
+    let edited_manifest = manifest.replace("James Brink", "Custom Maintainer");
+    assert!(!scriber_cli::skill::is_unmodified_managed_file(
+        plugin_path,
+        edited_manifest.as_bytes()
+    ));
 }

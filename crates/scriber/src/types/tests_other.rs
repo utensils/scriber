@@ -728,3 +728,31 @@ fn effort_suffix_fallback_prices_antigravity_and_codex_models() {
     assert_eq!(input_1m("ollama/gemini-4-neon-high"), 0.0);
     assert_eq!(input_1m("gemini-4-neon-high:free"), 0.0);
 }
+
+#[test]
+fn opencode_cloud_namespaces_price_open_weight_models() {
+    assert!(input_1m("zai/glm-5") > 0.0, "zai/glm-5 must be priced");
+    assert!(
+        input_1m("zai-coding-plan/glm-5") > 0.0,
+        "zai-coding-plan/glm-5 must be priced"
+    );
+    assert!(
+        input_1m("zhipuai/glm-5") > 0.0,
+        "zhipuai/glm-5 must be priced"
+    );
+    assert!(
+        input_1m("moonshotai-cn/kimi-k2.5") > 0.0,
+        "moonshotai-cn/kimi-k2.5 must be priced"
+    );
+    assert!(
+        input_1m("togetherai/qwen/qwen3-coder") > 0.0,
+        "togetherai/qwen/qwen3-coder must be priced"
+    );
+    assert!(
+        input_1m("fireworks-ai/qwen/qwen3-coder") > 0.0,
+        "fireworks-ai/qwen/qwen3-coder must be priced"
+    );
+    // Bare self-hosted weights still stay $0.
+    assert_eq!(input_1m("glm-5"), 0.0);
+    assert_eq!(input_1m("kimi-k2.5"), 0.0);
+}

@@ -1,23 +1,29 @@
-//! `scriber skills` — generate or install an agent skill describing scriber.
+//! `scriber skills` — install or update the agent skill describing scriber.
 //!
-//! `generate` writes files into a directory for review; `install` writes them
-//! into live harness configuration locations (project by default, or the
-//! user-level config with `--global`). One shared skill body is wrapped in
-//! target-appropriate frontmatter (see [`templates`]).
+//! One unified command (`scriber skills`) installs or updates skill files across
+//! coding harnesses, automatically detecting installed harnesses in `--global`
+//! mode (and auto-enabling `--global` when invoked from `$HOME`).
+//!
+//! Generated `SKILL.md` and `plugin.json` files embed a managed SHA-256
+//! fingerprint so unmodified scriber skills update cleanly without `--force`,
+//! while locally customized files are detected and protected unless `--force`
+//! is supplied. Legacy `install` and `generate` subcommands remain available as
+//! hidden compatibility aliases.
 
+mod targets;
 pub mod templates;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::cli::{SkillArgs, SkillCommand, SkillTarget};
-use templates::Flavor;
+use crate::cli::{SkillArgs, SkillCommand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Generate,
     Install,
 }
@@ -31,56 +37,126 @@ impl Mode {
     }
 }
 
-/// A single file to write.
-struct Artifact {
-    path: PathBuf,
-    content: Content,
+pub(super) struct Artifact {
+    pub(super) path: PathBuf,
+    pub(super) content: Content,
 }
 
-/// A legacy `claudex` skill or plugin path to clean up on `install`.
-enum LegacyCleanup {
-    /// Legacy `<base>/skills/claudex` directory containing `SKILL.md`.
+pub(super) enum LegacyCleanup {
     SkillDir(PathBuf),
-    /// Legacy `<bundle_base>/claudex` Claude Code plugin directory.
     PluginDir(PathBuf),
 }
 
-enum Content {
-    /// A text file written verbatim (honors `--force` for overwrites).
+pub(super) enum Content {
     Text(String),
-    /// A markdown block spliced idempotently into a shared `AGENTS.md`.
     AgentsBlock(String),
 }
 
-/// Entry point dispatched from `main`. `root` is the live clap command tree,
-/// used to derive the always-accurate command list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteOutcome {
+    Created,
+    Updated,
+    Unchanged,
+}
+
+/// Entry point dispatched from `main` for bare `scriber skills [ARGS]` or
+/// compatibility subcommands `install` / `generate`.
+pub fn execute_or_default(
+    command: Option<SkillCommand>,
+    top_args: SkillArgs,
+    root: &clap::Command,
+) -> Result<()> {
+    match command {
+        Some(SkillCommand::Generate(sub_args)) => execute(
+            SkillCommand::Generate(merge_skill_args(top_args, sub_args)),
+            root,
+        ),
+        Some(SkillCommand::Install(sub_args)) => execute(
+            SkillCommand::Install(merge_skill_args(top_args, sub_args)),
+            root,
+        ),
+        None => run_with_mode(Mode::Install, top_args, root),
+    }
+}
+
+fn merge_skill_args(top: SkillArgs, mut sub: SkillArgs) -> SkillArgs {
+    let top_is_default = top.target == [crate::cli::SkillTarget::Auto];
+    let sub_is_default = sub.target == [crate::cli::SkillTarget::Auto];
+    if sub_is_default && !top_is_default {
+        sub.target = top.target;
+    } else if !top_is_default && !sub_is_default {
+        let mut combined = top.target;
+        combined.extend(sub.target);
+        sub.target = combined;
+    }
+    sub.dir = sub.dir.or(top.dir);
+    sub.global = sub.global || top.global;
+    sub.force = sub.force || top.force;
+    sub.dry_run = sub.dry_run || top.dry_run;
+    sub.json = sub.json || top.json;
+    sub
+}
+
+/// Entry point for explicit `SkillCommand` compatibility subcommands.
 pub fn execute(command: SkillCommand, root: &clap::Command) -> Result<()> {
     let (mode, args) = match command {
         SkillCommand::Generate(args) => (Mode::Generate, args),
         SkillCommand::Install(args) => (Mode::Install, args),
     };
+    if mode == Mode::Generate && !args.json {
+        eprintln!(
+            "note: `scriber skills generate` is deprecated; use `scriber skills --dir <path>` or `scriber skills --dry-run`."
+        );
+    }
+    run_with_mode(mode, args, root)
+}
 
-    let targets = expand_targets(&args.target);
+fn run_with_mode(mode: Mode, mut args: SkillArgs, root: &clap::Command) -> Result<()> {
+    if mode == Mode::Install && !args.global && args.dir.is_none() && targets::cwd_is_home() {
+        args.global = true;
+        if !args.json {
+            eprintln!(
+                "note: running in $HOME — installing globally to detected harness directories (pass --dir . to force project layout)."
+            );
+        }
+    }
+
+    let resolved_targets = targets::expand_targets(mode, &args)?;
     let command_list = templates::command_list(root);
 
     let mut artifacts = Vec::new();
     let mut legacy_cleanups = Vec::new();
-    for target in &targets {
-        artifacts.extend(plan_target(*target, mode, &args, &command_list)?);
+    for target in &resolved_targets {
+        artifacts.extend(targets::plan_target(*target, mode, &args, &command_list)?);
         if mode == Mode::Install {
-            legacy_cleanups.extend(plan_legacy_cleanup(*target, &args)?);
+            legacy_cleanups.extend(targets::plan_legacy_cleanup(*target, &args)?);
         }
     }
 
-    let mut written = Vec::new();
+    // Deduplicate physical targets when two harness skill dirs are symlinked
+    // to each other (e.g. `~/.codex/skills/scriber -> ~/.agents/skills/scriber`).
+    let mut seen_physical: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut created = Vec::new();
+    let mut updated = Vec::new();
+    let mut unchanged = Vec::new();
+
     for artifact in &artifacts {
-        write_artifact(artifact, args.force)?;
-        written.push(artifact.path.display().to_string());
+        let phys = canonical_or_lexical(&artifact.path);
+        if !seen_physical.insert(phys) {
+            continue;
+        }
+        let outcome = write_artifact(artifact, args.force, args.dry_run)?;
+        let display = artifact.path.display().to_string();
+        match outcome {
+            WriteOutcome::Created => created.push(display),
+            WriteOutcome::Updated => updated.push(display),
+            WriteOutcome::Unchanged => unchanged.push(display),
+        }
     }
 
     let mut removed = Vec::new();
     for cleanup in &legacy_cleanups {
-        if let Some(path) = apply_legacy_cleanup(cleanup)? {
+        if let Some(path) = apply_legacy_cleanup(cleanup, args.dry_run)? {
             let rendered = path.display().to_string();
             if !removed.contains(&rendered) {
                 removed.push(rendered);
@@ -88,225 +164,47 @@ pub fn execute(command: SkillCommand, root: &clap::Command) -> Result<()> {
         }
     }
 
-    render_summary(args.json, mode, &written, &removed);
+    render_summary(
+        args.json,
+        mode,
+        args.dry_run,
+        &created,
+        &updated,
+        &unchanged,
+        &removed,
+    );
     Ok(())
 }
 
-/// Expand `all` and de-duplicate while preserving order.
-fn expand_targets(requested: &[SkillTarget]) -> Vec<SkillTarget> {
-    let mut targets = Vec::new();
-    let push = |target: SkillTarget, targets: &mut Vec<SkillTarget>| {
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
-    };
-
-    for &target in requested {
-        match target {
-            SkillTarget::All => {
-                push(SkillTarget::ClaudeCode, &mut targets);
-                push(SkillTarget::Agents, &mut targets);
-                push(SkillTarget::Antigravity, &mut targets);
-                push(SkillTarget::Pi, &mut targets);
-                push(SkillTarget::OpenClaw, &mut targets);
-                push(SkillTarget::AgentsMd, &mut targets);
-            }
-            other => push(other, &mut targets),
-        }
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
     }
-    targets
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(pc) = fs::canonicalize(parent)
+    {
+        return pc.join(name);
+    }
+    path.to_path_buf()
 }
 
-/// Build the artifacts for one target.
-fn plan_target(
-    target: SkillTarget,
-    mode: Mode,
-    args: &SkillArgs,
-    command_list: &str,
-) -> Result<Vec<Artifact>> {
-    match target {
-        SkillTarget::ClaudeCode => {
-            let base = base_dir(mode, args, ".claude", ".claude")?;
-            Ok(vec![Artifact {
-                path: base.join("skills").join("scriber").join("SKILL.md"),
-                content: Content::Text(templates::skill_md(Flavor::ClaudeCode, command_list)),
-            }])
-        }
-        SkillTarget::Agents => {
-            let base = base_dir(mode, args, ".agents", ".agents")?;
-            Ok(vec![Artifact {
-                path: base.join("skills").join("scriber").join("SKILL.md"),
-                content: Content::Text(templates::skill_md(Flavor::AgentSkills, command_list)),
-            }])
-        }
-        SkillTarget::Antigravity => {
-            let base = base_dir(mode, args, ".gemini", ".gemini")?;
-            Ok(vec![Artifact {
-                path: base.join("skills").join("scriber").join("SKILL.md"),
-                content: Content::Text(templates::skill_md(Flavor::AgentSkills, command_list)),
-            }])
-        }
-        SkillTarget::OpenCode => {
-            let base = base_dir(mode, args, ".opencode", ".config/opencode")?;
-            Ok(vec![Artifact {
-                path: base.join("skills").join("scriber").join("SKILL.md"),
-                content: Content::Text(templates::skill_md(Flavor::AgentSkills, command_list)),
-            }])
-        }
-        SkillTarget::Copilot => {
-            let base = base_dir(mode, args, ".github", ".copilot")?;
-            Ok(vec![Artifact {
-                path: base.join("skills").join("scriber").join("SKILL.md"),
-                content: Content::Text(templates::skill_md(Flavor::AgentSkills, command_list)),
-            }])
-        }
-        SkillTarget::Cursor => {
-            let base = base_dir(mode, args, ".cursor", ".cursor")?;
-            Ok(vec![Artifact {
-                path: base.join("skills").join("scriber").join("SKILL.md"),
-                content: Content::Text(templates::skill_md(Flavor::AgentSkills, command_list)),
-            }])
-        }
-        SkillTarget::Omp => {
-            let base = base_dir(mode, args, ".omp/agent", ".omp/agent")?;
-            Ok(vec![Artifact {
-                path: base.join("skills").join("scriber").join("SKILL.md"),
-                content: Content::Text(templates::skill_md(Flavor::Pi, command_list)),
-            }])
-        }
-        SkillTarget::Pi => {
-            let base = base_dir(mode, args, ".pi", ".pi/agent")?;
-            Ok(vec![Artifact {
-                path: base.join("skills").join("scriber").join("SKILL.md"),
-                content: Content::Text(templates::skill_md(Flavor::Pi, command_list)),
-            }])
-        }
-        SkillTarget::OpenClaw => {
-            let base = openclaw_base_dir(mode, args)?;
-            Ok(vec![Artifact {
-                path: base.join("skills").join("scriber").join("SKILL.md"),
-                content: Content::Text(templates::skill_md(Flavor::OpenClaw, command_list)),
-            }])
-        }
-        SkillTarget::AgentsMd => {
-            let base = base_dir(mode, args, "", ".codex")?;
-            Ok(vec![Artifact {
-                path: base.join("AGENTS.md"),
-                content: Content::AgentsBlock(templates::agents_block(command_list)),
-            }])
-        }
-        SkillTarget::Plugin => {
-            // The plugin is a project artifact; `--global` does not relocate it.
-            let base = bundle_base(mode, args).join("scriber");
-            Ok(vec![
-                Artifact {
-                    path: base.join(".claude-plugin").join("plugin.json"),
-                    content: Content::Text(templates::plugin_json()),
-                },
-                Artifact {
-                    path: base.join("skills").join("scriber").join("SKILL.md"),
-                    content: Content::Text(templates::skill_md(Flavor::ClaudeCode, command_list)),
-                },
-            ])
-        }
-        SkillTarget::All => unreachable!("expand_targets removes All"),
-    }
-}
-
-/// Plan legacy `claudex` skill/plugin paths to remove after installing `scriber`.
-fn plan_legacy_cleanup(target: SkillTarget, args: &SkillArgs) -> Result<Vec<LegacyCleanup>> {
-    match target {
-        SkillTarget::ClaudeCode => {
-            let base = base_dir(Mode::Install, args, ".claude", ".claude")?;
-            Ok(vec![LegacyCleanup::SkillDir(
-                base.join("skills").join("claudex"),
-            )])
-        }
-        SkillTarget::Agents => {
-            let base = base_dir(Mode::Install, args, ".agents", ".agents")?;
-            let mut dirs = vec![LegacyCleanup::SkillDir(base.join("skills").join("claudex"))];
-            if args.global {
-                let codex = base_dir(Mode::Install, args, ".codex", ".codex")?;
-                dirs.push(LegacyCleanup::SkillDir(
-                    codex.join("skills").join("claudex"),
-                ));
-            }
-            Ok(dirs)
-        }
-        SkillTarget::Antigravity => {
-            let base = base_dir(Mode::Install, args, ".gemini", ".gemini")?;
-            Ok(vec![LegacyCleanup::SkillDir(
-                base.join("skills").join("claudex"),
-            )])
-        }
-        SkillTarget::OpenCode => {
-            let base = base_dir(Mode::Install, args, ".opencode", ".config/opencode")?;
-            Ok(vec![LegacyCleanup::SkillDir(
-                base.join("skills").join("claudex"),
-            )])
-        }
-        SkillTarget::Copilot => {
-            let base = base_dir(Mode::Install, args, ".github", ".copilot")?;
-            Ok(vec![LegacyCleanup::SkillDir(
-                base.join("skills").join("claudex"),
-            )])
-        }
-        SkillTarget::Cursor => {
-            let base = base_dir(Mode::Install, args, ".cursor", ".cursor")?;
-            Ok(vec![LegacyCleanup::SkillDir(
-                base.join("skills").join("claudex"),
-            )])
-        }
-        SkillTarget::Omp => {
-            let base = base_dir(Mode::Install, args, ".omp/agent", ".omp/agent")?;
-            Ok(vec![LegacyCleanup::SkillDir(
-                base.join("skills").join("claudex"),
-            )])
-        }
-        SkillTarget::Pi => {
-            let base = base_dir(Mode::Install, args, ".pi", ".pi/agent")?;
-            let mut dirs = vec![LegacyCleanup::SkillDir(base.join("skills").join("claudex"))];
-            // Early `claudex skills install --global --target pi` wrote to `~/.pi/skills/claudex`.
-            if args.global {
-                let legacy_pi = base_dir(Mode::Install, args, ".pi", ".pi")?;
-                dirs.push(LegacyCleanup::SkillDir(
-                    legacy_pi.join("skills").join("claudex"),
-                ));
-            }
-            Ok(dirs)
-        }
-        SkillTarget::OpenClaw => {
-            let base = openclaw_base_dir(Mode::Install, args)?;
-            Ok(vec![LegacyCleanup::SkillDir(
-                base.join("skills").join("claudex"),
-            )])
-        }
-        SkillTarget::Plugin => {
-            let base = bundle_base(Mode::Install, args).join("claudex");
-            Ok(vec![LegacyCleanup::PluginDir(base)])
-        }
-        // `splice_agents` already replaces legacy `<!-- claudex:start -->` blocks in place.
-        SkillTarget::AgentsMd => Ok(Vec::new()),
-        SkillTarget::All => unreachable!("expand_targets removes All"),
-    }
-}
-
-/// Remove a legacy `claudex` skill or plugin installation if present, without
-/// deleting unrelated user files.
-fn apply_legacy_cleanup(cleanup: &LegacyCleanup) -> Result<Option<PathBuf>> {
+fn apply_legacy_cleanup(cleanup: &LegacyCleanup, dry_run: bool) -> Result<Option<PathBuf>> {
     match cleanup {
-        LegacyCleanup::SkillDir(dir) => cleanup_legacy_skill_dir(dir),
-        LegacyCleanup::PluginDir(dir) => cleanup_legacy_plugin_dir(dir),
+        LegacyCleanup::SkillDir(dir) => cleanup_legacy_skill_dir(dir, dry_run),
+        LegacyCleanup::PluginDir(dir) => cleanup_legacy_plugin_dir(dir, dry_run),
     }
 }
 
-fn cleanup_legacy_skill_dir(dir: &Path) -> Result<Option<PathBuf>> {
+fn cleanup_legacy_skill_dir(dir: &Path, dry_run: bool) -> Result<Option<PathBuf>> {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return Ok(None);
     };
     if meta.file_type().is_symlink() {
-        fs::remove_file(dir)
-            .with_context(|| format!("could not remove legacy skill symlink {}", dir.display()))?;
+        if !dry_run {
+            fs::remove_file(dir).with_context(|| {
+                format!("could not remove legacy skill symlink {}", dir.display())
+            })?;
+        }
         return Ok(Some(dir.to_path_buf()));
     }
     if !meta.is_dir() {
@@ -318,6 +216,9 @@ fn cleanup_legacy_skill_dir(dir: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
 
+    if dry_run {
+        return Ok(Some(dir.to_path_buf()));
+    }
     fs::remove_file(&skill_md)
         .with_context(|| format!("could not remove legacy skill {}", skill_md.display()))?;
     if fs::remove_dir(dir).is_ok() {
@@ -327,7 +228,7 @@ fn cleanup_legacy_skill_dir(dir: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn cleanup_legacy_plugin_dir(dir: &Path) -> Result<Option<PathBuf>> {
+fn cleanup_legacy_plugin_dir(dir: &Path, dry_run: bool) -> Result<Option<PathBuf>> {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return Ok(None);
     };
@@ -337,20 +238,23 @@ fn cleanup_legacy_plugin_dir(dir: &Path) -> Result<Option<PathBuf>> {
 
     let manifest = dir.join(".claude-plugin").join("plugin.json");
     let skill_md = dir.join("skills").join("claudex").join("SKILL.md");
-    let mut last_removed = None;
-
-    for file in [&manifest, &skill_md] {
-        if fs::symlink_metadata(file).is_ok() {
-            fs::remove_file(file).with_context(|| {
-                format!("could not remove legacy plugin file {}", file.display())
-            })?;
-            last_removed = Some(file.to_path_buf());
-        }
-    }
-    let Some(fallback_path) = last_removed else {
+    let present: Vec<&PathBuf> = [&manifest, &skill_md]
+        .into_iter()
+        .filter(|p| fs::symlink_metadata(p).is_ok())
+        .collect();
+    if present.is_empty() {
         return Ok(None);
-    };
+    }
+    if dry_run {
+        return Ok(Some(dir.to_path_buf()));
+    }
 
+    let mut last_removed = None;
+    for file in present {
+        fs::remove_file(file)
+            .with_context(|| format!("could not remove legacy plugin file {}", file.display()))?;
+        last_removed = Some(file.to_path_buf());
+    }
     for sub in [
         dir.join("skills").join("claudex"),
         dir.join("skills"),
@@ -361,122 +265,116 @@ fn cleanup_legacy_plugin_dir(dir: &Path) -> Result<Option<PathBuf>> {
     if fs::remove_dir(dir).is_ok() {
         Ok(Some(dir.to_path_buf()))
     } else {
-        Ok(Some(fallback_path))
+        Ok(last_removed)
     }
 }
 
-/// Directory that contains a target's `skills/` (or holds `AGENTS.md`).
-fn base_dir(
-    mode: Mode,
-    args: &SkillArgs,
-    project_prefix: &str,
-    global_prefix: &str,
-) -> Result<PathBuf> {
-    match mode {
-        Mode::Generate => {
-            let root = args
-                .dir
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("scriber-skills"));
-            Ok(join_prefix(root, project_prefix))
-        }
-        Mode::Install if args.global => {
-            let root = match &args.dir {
-                Some(dir) => dir.clone(),
-                None => home_dir()?,
-            };
-            Ok(join_prefix(root, global_prefix))
-        }
-        Mode::Install => {
-            let root = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-            Ok(join_prefix(root, project_prefix))
-        }
-    }
-}
-
-/// Root for the project-shaped plugin bundle that `--global` does not move.
-fn bundle_base(mode: Mode, args: &SkillArgs) -> PathBuf {
-    let default = match mode {
-        Mode::Generate => PathBuf::from("scriber-skills"),
-        Mode::Install => PathBuf::from("."),
-    };
-    args.dir.clone().unwrap_or(default)
-}
-
-fn openclaw_base_dir(mode: Mode, args: &SkillArgs) -> Result<PathBuf> {
-    match mode {
-        Mode::Generate => Ok(args
-            .dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("scriber-skills"))),
-        Mode::Install if args.global => {
-            if let Some(dir) = &args.dir {
-                return Ok(dir.clone());
-            }
-            if let Ok(state_dir) = std::env::var("OPENCLAW_STATE_DIR")
-                && !state_dir.trim().is_empty()
-            {
-                return expand_home(state_dir.trim());
-            }
-            Ok(home_dir()?.join(".openclaw"))
-        }
-        Mode::Install => Ok(args.dir.clone().unwrap_or_else(|| PathBuf::from("."))),
-    }
-}
-
-fn join_prefix(root: PathBuf, prefix: &str) -> PathBuf {
-    if prefix.is_empty() {
-        root
-    } else {
-        root.join(prefix)
-    }
-}
-
-fn home_dir() -> Result<PathBuf> {
-    dirs::home_dir().context("could not determine your home directory for --global install")
-}
-
-fn expand_home(value: &str) -> Result<PathBuf> {
-    if let Some(rest) = value.strip_prefix("~/") {
-        Ok(home_dir()?.join(rest))
-    } else if value == "~" {
-        home_dir()
-    } else {
-        Ok(PathBuf::from(value))
-    }
-}
-
-fn write_artifact(artifact: &Artifact, force: bool) -> Result<()> {
-    if let Some(parent) = artifact.path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("could not create {}", parent.display()))?;
-    }
-
+fn write_artifact(artifact: &Artifact, force: bool, dry_run: bool) -> Result<WriteOutcome> {
     match &artifact.content {
-        Content::Text(text) => write_new_file(&artifact.path, text.as_bytes(), force),
-        Content::AgentsBlock(block) => splice_agents(&artifact.path, block),
+        Content::Text(text) => write_managed_file(&artifact.path, text.as_bytes(), force, dry_run),
+        Content::AgentsBlock(block) => splice_agents(&artifact.path, block, dry_run),
     }
 }
 
-/// Write a file, refusing to clobber an existing one unless `force` is set.
-fn write_new_file(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
-    if path.exists() && !force {
-        bail!(
-            "{} already exists (use --force to overwrite)",
-            path.display()
-        );
+/// Write a managed skill or manifest file:
+/// - New file → `Created`
+/// - Byte-identical existing file → `Unchanged`
+/// - Unmodified scriber-managed file (valid SHA-256 marker or legacy pre-marker
+///   scriber template) → `Updated` automatically without `--force`
+/// - User-customized or unrelated file → error unless `--force` is passed
+fn write_managed_file(
+    path: &Path,
+    new_bytes: &[u8],
+    force: bool,
+    dry_run: bool,
+) -> Result<WriteOutcome> {
+    let outcome = if path.exists() {
+        let existing =
+            fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+        if existing == new_bytes {
+            return Ok(WriteOutcome::Unchanged);
+        }
+        if !force && !is_unmodified_managed_file(path, &existing) {
+            bail!(
+                "{} has local customizations (use --force to overwrite)",
+                path.display()
+            );
+        }
+        WriteOutcome::Updated
+    } else {
+        WriteOutcome::Created
+    };
+
+    if !dry_run {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+        }
+        fs::write(path, new_bytes)
+            .with_context(|| format!("could not write {}", path.display()))?;
     }
-    fs::write(path, bytes).with_context(|| format!("could not write {}", path.display()))
+    Ok(outcome)
+}
+
+/// Check whether `existing` is an unmodified scriber-managed file that can be
+/// safely auto-updated without `--force`.
+pub fn is_unmodified_managed_file(path: &Path, existing: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(existing) else {
+        return false;
+    };
+    if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        return is_unmodified_managed_plugin_json(text);
+    }
+    is_unmodified_managed_skill_md(text)
+}
+
+fn is_unmodified_managed_skill_md(text: &str) -> bool {
+    let trimmed = text.trim_end_matches('\n');
+    if let Some(marker_pos) = trimmed.rfind(templates::MANAGED_MARKER_PREFIX) {
+        let tail = &trimmed[marker_pos + templates::MANAGED_MARKER_PREFIX.len()..];
+        let Some(recorded_hash) = tail.strip_suffix(templates::MANAGED_MARKER_SUFFIX) else {
+            return false;
+        };
+        let body = trimmed[..marker_pos].strip_suffix('\n').unwrap_or("");
+        return !recorded_hash.is_empty() && templates::short_sha256(body) == recorded_hash;
+    }
+
+    // Legacy pre-marker upgrade path (v0.1–v0.23 scriber skills): must match
+    // our exact frontmatter header, title, and unedited command footer so
+    // custom user files or edited skills are never clobbered silently.
+    text.starts_with("---\nname: scriber\n")
+        && text.contains("# scriber — ")
+        && text.contains("Run `scriber <command> --help` for full flags.")
+        && text.contains("## Agent Guardrails")
+}
+
+fn is_unmodified_managed_plugin_json(text: &str) -> bool {
+    let Ok(mut val) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    if let Some(recorded) = obj
+        .remove("_scriber_managed")
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        let canonical = serde_json::to_string_pretty(&val).unwrap_or_default();
+        return !recorded.is_empty() && templates::short_sha256(&canonical) == recorded;
+    }
+    // Legacy pre-marker scriber plugin.json.
+    obj.get("name").and_then(Value::as_str) == Some("scriber")
+        && obj.get("repository").and_then(Value::as_str)
+            == Some("https://github.com/utensils/scriber")
 }
 
 const LEGACY_AGENTS_START: &str = "<!-- claudex:start -->";
 const LEGACY_AGENTS_END: &str = "<!-- claudex:end -->";
 
-/// Splice the scriber block into `AGENTS.md`, replacing an existing marked block
-/// (including any legacy `claudex` block) in place so re-running never duplicates it.
-fn splice_agents(path: &Path, block: &str) -> Result<()> {
+fn splice_agents(path: &Path, block: &str, dry_run: bool) -> Result<WriteOutcome> {
+    let existed = path.exists();
     let existing = fs::read_to_string(path).unwrap_or_default();
 
     let scriber_span = find_marked_span(&existing, templates::AGENTS_START, templates::AGENTS_END);
@@ -487,7 +385,6 @@ fn splice_agents(path: &Path, block: &str) -> Result<()> {
             format!("{}{}{}", &existing[..start], block, &existing[end..])
         }
         (Some((s_start, s_end)), Some((l_start, l_end))) => {
-            // Replace the scriber block and strip any leftover legacy claudex block.
             let mut text = if s_start > l_start {
                 let without_scriber =
                     format!("{}{}{}", &existing[..s_start], block, &existing[s_end..]);
@@ -516,7 +413,23 @@ fn splice_agents(path: &Path, block: &str) -> Result<()> {
         (None, None) => format!("{}\n\n{block}\n", existing.trim_end()),
     };
 
-    fs::write(path, updated).with_context(|| format!("could not write {}", path.display()))
+    if existed && updated == existing {
+        return Ok(WriteOutcome::Unchanged);
+    }
+    if !dry_run {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+        }
+        fs::write(path, updated).with_context(|| format!("could not write {}", path.display()))?;
+    }
+    Ok(if existed {
+        WriteOutcome::Updated
+    } else {
+        WriteOutcome::Created
+    })
 }
 
 fn find_marked_span(text: &str, start_marker: &str, end_marker: &str) -> Option<(usize, usize)> {
@@ -536,12 +449,29 @@ fn strip_span(text: &str, start: usize, end: usize) -> String {
     }
 }
 
-fn render_summary(json: bool, mode: Mode, written: &[String], removed: &[String]) {
-    // `generate` writes a review copy; nudge the user toward activating it.
+fn render_summary(
+    json: bool,
+    mode: Mode,
+    dry_run: bool,
+    created: &[String],
+    updated: &[String],
+    unchanged: &[String],
+    removed: &[String],
+) {
     let hint = (mode == Mode::Generate).then(install_hint);
+    let mut written = Vec::with_capacity(created.len() + updated.len());
+    written.extend(created.iter().cloned());
+    written.extend(updated.iter().cloned());
 
     if json {
-        let mut payload = json!({ "mode": mode.label(), "written": written });
+        let mut payload = json!({
+            "mode": mode.label(),
+            "dry_run": dry_run,
+            "written": written,
+            "created": created,
+            "updated": updated,
+            "unchanged": unchanged,
+        });
         if !removed.is_empty() {
             payload["removed"] = json!(removed);
         }
@@ -555,15 +485,35 @@ fn render_summary(json: bool, mode: Mode, written: &[String], removed: &[String]
         return;
     }
 
-    println!("Wrote {} file(s) ({}):", written.len(), mode.label());
-    for path in written {
-        println!("  {path}");
+    let prefix = if dry_run { "Would write" } else { "Wrote" };
+    if !written.is_empty() {
+        println!("{prefix} {} file(s):", written.len());
+        for path in created {
+            println!("  + {path}");
+        }
+        for path in updated {
+            println!("  ~ {path}");
+        }
+    }
+    if !unchanged.is_empty() {
+        println!(
+            "{} {} file(s) already up to date:",
+            if dry_run { "Would skip" } else { "Up to date" },
+            unchanged.len()
+        );
+        for path in unchanged {
+            println!("  = {path}");
+        }
     }
     if !removed.is_empty() {
         println!();
-        println!("Removed {} legacy claudex skill path(s):", removed.len());
+        println!(
+            "{} {} legacy claudex skill path(s):",
+            if dry_run { "Would remove" } else { "Removed" },
+            removed.len()
+        );
         for path in removed {
-            println!("  {path}");
+            println!("  - {path}");
         }
     }
     if let Some(hint) = &hint {
@@ -572,11 +522,8 @@ fn render_summary(json: bool, mode: Mode, written: &[String], removed: &[String]
     }
 }
 
-/// Guidance shown after `generate`: how to turn the review copy into a live
-/// skill, with a manual-copy escape hatch for non-standard layouts.
 fn install_hint() -> String {
-    "These files are for review. Activate the skill with `scriber skills install` \
-     (add --global for user-level, or --target to choose a harness), or copy them \
-     into your harness configuration directories manually."
+    "These files are staged for review. Install directly into your harnesses with \
+     `scriber skills` (or `scriber skills --global` for user-level config)."
         .to_string()
 }

@@ -6,180 +6,10 @@
 //! `SCRIBER_NO_INDEX_DEFAULT` to keep output stable and avoid drawing spinners.
 
 use std::fs;
-use std::path::Path;
-use std::process::Command;
 
 use tempfile::TempDir;
 
 use super::common::*;
-
-#[test]
-fn skills_generate_writes_all_targets() {
-    let home = fixture_home();
-    let out_dir = TempDir::new().unwrap();
-    let out = run(
-        home.path(),
-        &[
-            "skills",
-            "generate",
-            "--dir",
-            out_dir.path().to_str().unwrap(),
-        ],
-    );
-    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
-    for rel in [
-        ".claude/skills/scriber/SKILL.md",
-        ".agents/skills/scriber/SKILL.md",
-        ".pi/skills/scriber/SKILL.md",
-        "skills/scriber/SKILL.md",
-        "AGENTS.md",
-    ] {
-        assert!(
-            out_dir.path().join(rel).exists(),
-            "{rel} should have been written"
-        );
-    }
-}
-
-#[test]
-fn skills_install_global_openclaw_uses_state_dir() {
-    let home = fixture_home();
-    let out = Command::new(BIN)
-        .env("HOME", home.path())
-        .env("NO_COLOR", "1")
-        .env("OPENCLAW_STATE_DIR", "~/openclaw-state")
-        .args(["skills", "install", "--global", "--target", "openclaw"])
-        .output()
-        .expect("spawn scriber");
-    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
-    let skill = home.path().join("openclaw-state/skills/scriber/SKILL.md");
-    assert!(skill.exists());
-    let md = fs::read_to_string(skill).unwrap();
-    assert!(md.contains("OpenClaw"));
-    assert!(!md.contains("allowed-tools"));
-    assert!(!Path::new("~/openclaw-state/skills/scriber/SKILL.md").exists());
-}
-
-#[test]
-fn skills_generate_refuses_overwrite_without_force() {
-    let home = fixture_home();
-    let out_dir = TempDir::new().unwrap();
-    let args = [
-        "skills",
-        "generate",
-        "--target",
-        "claude-code",
-        "--dir",
-        out_dir.path().to_str().unwrap(),
-    ];
-    assert!(run(home.path(), &args).status.success());
-    // Second run without --force must fail.
-    let second = run(home.path(), &args);
-    assert!(!second.status.success(), "should refuse to clobber");
-    assert!(stderr_of(&second).contains("already exists"));
-    // With --force it succeeds.
-    let mut forced = args.to_vec();
-    forced.push("--force");
-    assert!(run(home.path(), &forced).status.success());
-}
-
-#[test]
-fn skills_agents_md_splice_is_idempotent() {
-    let home = fixture_home();
-    let out_dir = TempDir::new().unwrap();
-    let args = [
-        "skills",
-        "generate",
-        "--target",
-        "agents-md",
-        "--dir",
-        out_dir.path().to_str().unwrap(),
-    ];
-    run(home.path(), &args);
-    run(home.path(), &args);
-    let agents = fs::read_to_string(out_dir.path().join("AGENTS.md")).unwrap();
-    assert_eq!(
-        agents.matches("<!-- scriber:start -->").count(),
-        1,
-        "splice must not duplicate the block on re-run"
-    );
-}
-
-#[test]
-fn skills_generate_json_summary_shape() {
-    let home = fixture_home();
-    let out_dir = TempDir::new().unwrap();
-    let out = run(
-        home.path(),
-        &[
-            "skills",
-            "generate",
-            "--target",
-            "claude-code",
-            "--dir",
-            out_dir.path().to_str().unwrap(),
-            "--json",
-        ],
-    );
-    let v = json_of(&out);
-    assert_eq!(v["mode"], "generate");
-    assert_eq!(v["written"].as_array().unwrap().len(), 1);
-    assert!(v["hint"].is_string(), "generate nudges toward install");
-}
-
-#[test]
-fn skills_command_list_includes_skills_itself() {
-    let home = fixture_home();
-    let out_dir = TempDir::new().unwrap();
-    run(
-        home.path(),
-        &[
-            "skills",
-            "generate",
-            "--target",
-            "claude-code",
-            "--dir",
-            out_dir.path().to_str().unwrap(),
-        ],
-    );
-    let md = fs::read_to_string(out_dir.path().join(".claude/skills/scriber/SKILL.md")).unwrap();
-    // The command list is clap-derived, so every subcommand appears.
-    assert!(md.contains("`scriber sessions`"));
-    assert!(md.contains("`scriber skills`"));
-    assert!(md.contains("`scriber projects`"));
-    assert!(md.contains("`scriber cost`"));
-}
-
-#[test]
-fn committed_skill_matches_generator_output() {
-    // Drift guard: the checked-in .claude/skills/scriber/SKILL.md must be exactly
-    // what `scriber skills generate --target claude-code` produces. Regenerate it
-    // with `scriber skills generate --target claude-code --dir . --force`.
-    let home = fixture_home();
-    let out_dir = TempDir::new().unwrap();
-    run(
-        home.path(),
-        &[
-            "skills",
-            "generate",
-            "--target",
-            "claude-code",
-            "--dir",
-            out_dir.path().to_str().unwrap(),
-        ],
-    );
-    let generated =
-        fs::read_to_string(out_dir.path().join(".claude/skills/scriber/SKILL.md")).unwrap();
-    let committed_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(".claude/skills/scriber/SKILL.md");
-    let committed = fs::read_to_string(&committed_path).unwrap();
-    assert_eq!(
-        generated, committed,
-        "committed SKILL.md is stale — regenerate with \
-         `scriber skills generate --target claude-code --dir . --force`"
-    );
-}
 
 // --- shared filtering args ---
 
@@ -541,4 +371,89 @@ fn no_index_search_facets_filter_file_scan() {
     );
     assert!(missed.status.success(), "stderr: {}", stderr_of(&missed));
     assert!(stdout_of(&missed).contains("No matches"));
+}
+
+#[test]
+fn opencode_custom_prefix_honors_config_pricing_overrides() {
+    let home = TempDir::new().unwrap();
+    let cfg_dir = home.path().join(".scriber");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.json"),
+        r#"{"pricing_overrides":{"homelab/*":{"input_per_mtok":2.0,"output_per_mtok":10.0}}}"#,
+    )
+    .unwrap();
+
+    let oc_dir = home.path().join(".local/share/opencode");
+    let sess_dir = oc_dir.join("storage/session/proj1");
+    let msg_dir = oc_dir.join("storage/message/ses_custom1");
+    fs::create_dir_all(&sess_dir).unwrap();
+    fs::create_dir_all(&msg_dir).unwrap();
+    fs::write(
+        sess_dir.join("ses_custom1.json"),
+        r#"{"id":"ses_custom1","directory":"/tmp/homelab-app","time":{"created":1760000000000,"updated":1760000005000}}"#,
+    )
+    .unwrap();
+    fs::write(
+        msg_dir.join("msg_1.json"),
+        r#"{"id":"msg_1","sessionID":"ses_custom1","role":"assistant","providerID":"homelab","modelID":"my-llm","cost":0,"tokens":{"input":1000000,"output":0,"cache":{"read":0,"write":0}},"time":{"created":1760000001000,"completed":1760000003000}}"#,
+    )
+    .unwrap();
+
+    let out = run(home.path(), &["cost", "--by", "session", "--json"]);
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let rows = json_of(&out);
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "expected 1 opencode session: {rows}");
+    let cost = arr[0]["cost_usd"].as_f64().unwrap();
+    assert!(
+        (cost - 2.0).abs() < 0.001,
+        "custom homelab/* override should price 1M input tokens at $2.00, got {cost}"
+    );
+}
+
+#[test]
+fn activity_json_uses_canonical_turn_rollup() {
+    let home = fixture_home();
+    let sync = run(home.path(), &["sync"]);
+    assert!(sync.status.success(), "stderr: {}", stderr_of(&sync));
+
+    let db = home.path().join(".scriber/index.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    for (id, proj, remote, dur) in [
+        (
+            901,
+            "/Users/dev/Projects/utensils/demo",
+            Some("github.com/utensils/demo"),
+            2_000,
+        ),
+        (902, "/Users/dev/.codex/worktrees/ab12/demo", None, 8_000),
+    ] {
+        conn.execute(
+            "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, indexed_at, provider, host, present_on_disk, repo_remote)
+             VALUES (?1, ?2, ?3, 10, 1000, ?4, 1760000000000, 1760000005000, 1000, 'codex', '', 1, ?5)",
+            rusqlite::params![id, proj, format!("/tmp/act-{id}.jsonl"), format!("act-{id}"), remote],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO turn_durations (session_rowid, turn_number, duration_ms, timestamp)
+             VALUES (?1, 1, ?2, '2026-12-31T00:00:00Z')",
+            rusqlite::params![id, dur],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let act = json_of(&run(
+        home.path(),
+        &["stats", "--activity", "--provider", "codex", "--json"],
+    ));
+    let slow = act["slow_projects"].as_array().unwrap();
+    assert_eq!(
+        slow.len(),
+        1,
+        "worktree must roll up in activity --json: {slow:?}"
+    );
+    assert_eq!(slow[0]["project"].as_str(), Some("utensils/demo"));
+    assert_eq!(slow[0]["turn_count"].as_i64(), Some(2));
 }

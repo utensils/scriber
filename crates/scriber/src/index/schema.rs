@@ -6,10 +6,12 @@ use rusqlite::{Connection, params};
 use super::helpers::{
     CLAUDEX_TWIN_DEDUP_REVISION, CODEX_FORK_MODEL_REVISION, CORRUPT_EPOCH_DURATION_THRESHOLD_MS,
     CURSOR_CORRUPT_TURN_CLEANUP_REVISION, PRICING_REVISION, PROJECT_NORMALIZATION_REVISION,
-    SCHEMA_VERSION, TRIGGER_REVISION, V14_COVERING_INDEXES_SQL, all_v14_covering_indexes_present,
-    logical_key_expr_sql, refresh_usage_primary, session_rollup_update_sql,
+    RETAINED_PROVIDER_COST_REVISION, SCHEMA_VERSION, TRIGGER_REVISION, V14_COVERING_INDEXES_SQL,
+    all_v14_covering_indexes_present, logical_key_expr_sql, refresh_usage_primary,
+    session_rollup_update_sql,
 };
 use super::migrate::v14_backfill_sql;
+use super::sync_write::repair_retained_opencode_zero_costs_all_hosts;
 use super::{IndexLockGuard, IndexStore};
 
 const EXPECTED_TRIGGERS: &[&str] = &[
@@ -70,6 +72,7 @@ fn is_schema_current_on(conn: &Connection) -> bool {
         && get("claudex_path_migration").as_deref() == Some("1")
         && get_i64("claudex_twin_dedup_revision") >= CLAUDEX_TWIN_DEDUP_REVISION
         && get_i64("cursor_corrupt_turn_cleanup_revision") >= CURSOR_CORRUPT_TURN_CLEANUP_REVISION
+        && get_i64("retained_provider_cost_revision") >= RETAINED_PROVIDER_COST_REVISION
 }
 
 impl IndexStore {
@@ -199,6 +202,7 @@ impl IndexStore {
         self.migrate_legacy_claudex_paths()?;
         self.dedup_legacy_claudex_twins()?;
         self.maybe_cleanup_corrupt_cursor_turns()?;
+        self.maybe_repair_retained_provider_costs()?;
         if self.meta_get("local_host").is_none() {
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('local_host', ?)",
@@ -235,6 +239,24 @@ impl IndexStore {
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('cursor_corrupt_turn_cleanup_revision', ?)",
             params![CURSOR_CORRUPT_TURN_CLEANUP_REVISION.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn maybe_repair_retained_provider_costs(&self) -> Result<()> {
+        let stored = self
+            .meta_get("retained_provider_cost_revision")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if stored >= RETAINED_PROVIDER_COST_REVISION {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let _ = repair_retained_opencode_zero_costs_all_hosts(&tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('retained_provider_cost_revision', ?)",
+            params![RETAINED_PROVIDER_COST_REVISION.to_string()],
         )?;
         tx.commit()?;
         Ok(())

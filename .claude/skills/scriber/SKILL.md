@@ -56,7 +56,7 @@ deleted or archived on disk are **retained** in the index (`present_on_disk=0`).
 - `scriber sync` — Sync local or remote session indexes, inspect host/provider health, or prune/vacuum
 - `scriber mcp` — Run a read-only stdio MCP server exposing scriber tools to coding agents
 - `scriber watch` — Tail Claude Code's debug log in real time and optionally watch monthly budget alerts
-- `scriber skills` — Generate or install the scriber agent skill for coding harnesses
+- `scriber skills` — Install or update the scriber agent skill across coding harnesses
 - `scriber completions` — Generate shell completions
 - `scriber update` — Self-update to the latest scriber release (or a specific tag)
 
@@ -109,3 +109,5 @@ Run `scriber <command> --help` for full flags.
 ## Pricing Notes
 
 Providers that emit their own cost (`pi`, `omp`, `opencode`, `kilo`, `vibe`, `crush`, `openhands`, `openclaw`, `aider` when cost lines are recorded, and `continue` for tokenless or unpriced models) store `'provider'` costs verbatim. Other providers (`claude`, `codex`, `copilot`, `antigravity`, `cursor`, `goose`, `zed`, `droid`, `kiro`, `gemini`, `cline`, `roo`, `qwen`, and priced-model `continue` / token-only `aider` sessions) are priced from the built-in per-model rate card (bare open-weight and local/Ollama/`:free` models price at `$0`; Copilot USD is an API-equivalent estimate; VS Code Copilot Chat lacks token counts and reports `$0`).
+
+<!-- scriber:managed sha256:4294305e987c7a93 -->

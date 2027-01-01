@@ -160,30 +160,42 @@ Examples:
   scriber completions bash";
 
 pub const SKILLS_EXAMPLES: &str = "\
+Accepted targets:
+  auto (default), all, claude-code, agents, codex, antigravity (alias: gemini),
+  opencode, copilot, cursor, omp, pi, openclaw, goose, qwen, droid, cline,
+  roo, kilo, continue, vibe, kiro, agents-md, plugin
+
+Unmodified scriber-managed skill files update automatically without --force;
+locally customized files are protected unless --force is passed. Running
+`scriber skills` inside $HOME installs globally to your detected harnesses.
+
 Examples:
-  scriber skills generate
-  scriber skills install --global --target agents
-  scriber skills generate --target claude-code,antigravity,cursor --force";
+  scriber skills
+  scriber skills --global
+  scriber skills --dry-run
+  scriber skills --target claude-code,codex,antigravity,goose --global
+  scriber skills --dir ./staging --target all";
 
 pub const SKILLS_GENERATE_EXAMPLES: &str = "\
+Deprecated alias for `scriber skills --dir <path>` (defaults to ./scriber-skills).
+
 Accepted targets:
-  claude-code, agents (alias: codex), antigravity, gemini, opencode,
-  copilot, cursor, omp, pi, openclaw, agents-md, plugin, all
+  auto (default), all, claude-code, agents, codex, antigravity (alias: gemini),
+  opencode, copilot, cursor, omp, pi, openclaw, goose, qwen, droid, cline,
+  roo, kilo, continue, vibe, kiro, agents-md, plugin
 
 Examples:
-  scriber skills generate
-  scriber skills generate --target agents --dir .
-  scriber skills generate --target claude-code,antigravity,agents-md --force";
+  scriber skills --dir ./scriber-skills
+  scriber skills --dry-run
+  scriber skills --target claude-code --dir .";
 
 pub const SKILLS_INSTALL_EXAMPLES: &str = "\
-Accepted targets:
-  claude-code, agents (alias: codex), antigravity, gemini, opencode,
-  copilot, cursor, omp, pi, openclaw, agents-md, plugin, all
+Alias for bare `scriber skills`.
 
 Examples:
-  scriber skills install
-  scriber skills install --global --target antigravity
-  scriber skills install --target claude-code --force";
+  scriber skills
+  scriber skills --global
+  scriber skills --target claude-code,antigravity --global";
 
 pub fn examples_for_bin(bin: &str) -> Option<&'static str> {
     match bin.strip_prefix("scriber ").unwrap_or(bin) {

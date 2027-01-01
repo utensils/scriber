@@ -499,6 +499,11 @@ pub(crate) fn opencode_should_fallback_zero_cost(model: &str, ts_ms: Option<i64>
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    // Explicit user `pricing_overrides` in config.json take precedence even for
+    // custom self-hosted prefixes (e.g. `homelab/*`) or `$0` overrides.
+    if let Some(overridden) = crate::types::lookup_pricing_override(&lower) {
+        return overridden.input_per_mtok > 0.0 || overridden.output_per_mtok > 0.0;
+    }
     if lower.starts_with("github-copilot/") || lower.starts_with("github-copilot-enterprise/") {
         return false;
     }
@@ -518,11 +523,15 @@ pub(crate) fn opencode_should_fallback_zero_cost(model: &str, ts_ms: Option<i64>
                 | "xai"
                 | "deepseek"
                 | "mistral"
+                | "mistralai"
                 | "moonshot"
                 | "moonshotai"
+                | "moonshotai-cn"
                 | "zhipu"
                 | "zhipuai"
+                | "bigmodel"
                 | "zai"
+                | "zai-coding-plan"
                 | "z-ai"
                 | "minimax"
                 | "qwen"
@@ -532,7 +541,9 @@ pub(crate) fn opencode_should_fallback_zero_cost(model: &str, ts_ms: Option<i64>
                 | "togetherai"
                 | "fireworks"
                 | "fireworks-ai"
+                | "novita"
                 | "groq"
+                | "cerebras"
                 | "perplexity"
                 | "cohere"
                 | "vercel"

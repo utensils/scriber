@@ -190,25 +190,48 @@ fn print_watch_banners(
     alerts: &ResolvedAlertConfig,
     remote_interval: Duration,
 ) {
-    if alerts.alerts_active
-        && let Some(budget) = alerts.budget_usd
-    {
-        eprintln!(
-            "Budget alerts enabled: {} monthly (thresholds: {}%)",
-            ui::fmt_cost(budget),
-            alerts
-                .thresholds
-                .iter()
-                .map(|t| format!("{t:.0}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    if alerts.alerts_active {
+        if let Some(budget) = alerts.budget_usd {
+            eprintln!(
+                "Budget alerts enabled: {} monthly (thresholds: {}%)",
+                ui::fmt_cost(budget),
+                alerts
+                    .thresholds
+                    .iter()
+                    .map(|t| format!("{t:.0}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        } else {
+            eprintln!(
+                "{} alert flags/config are set without a budget — pass --budget <USD> or set monthly_budget_usd in config.json",
+                ui::level_warn("warning:")
+            );
+        }
     }
     if opts.remotes {
-        eprintln!(
-            "Remote sync enabled: every {}s (from remotes.json)",
-            remote_interval.as_secs()
-        );
+        match remotes_config() {
+            Ok(cfg) => {
+                let count = cfg.auto_sync_targets().len();
+                if count == 0 {
+                    eprintln!(
+                        "{} --remotes enabled, but remotes.json has no hosts with auto_sync enabled — configure ~/.scriber/remotes.json",
+                        ui::level_warn("warning:")
+                    );
+                } else {
+                    eprintln!(
+                        "Remote sync enabled: every {}s ({count} host(s) from remotes.json)",
+                        remote_interval.as_secs()
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "{} --remotes enabled, but failed to read remotes.json: {err:#}",
+                    ui::level_warn("warning:")
+                );
+            }
+        }
     }
 }
 

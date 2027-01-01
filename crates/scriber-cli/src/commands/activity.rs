@@ -12,6 +12,8 @@ pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
 
     if json {
         let data = idx.query_activity(filter, limit)?;
+        let mut slow_projects = crate::commands::turns::canonical_turn_stats(&idx, None, filter)?;
+        slow_projects.truncate(limit);
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -46,7 +48,7 @@ pub fn run(limit: usize, json: bool, filter: &ResolvedFilter) -> Result<()> {
                     "distinct_session_count": f.distinct_session_count,
                     "top_project": f.top_project,
                 })).collect::<Vec<_>>(),
-                "slow_projects": data.slow_projects.iter().map(|t| serde_json::json!({
+                "slow_projects": slow_projects.iter().map(|t| serde_json::json!({
                     "project": t.project,
                     "turn_count": t.turn_count,
                     "avg_duration_ms": t.avg_duration_ms,
@@ -198,24 +200,15 @@ fn print_files(rows: &[scriber::index::FileModRow]) {
     );
 
     let mut table = SmartTable::new(cols);
-    for f in rows {
-        let display_file = crate::commands::files::shorten_file_for_project(
-            &f.file_path,
-            f.top_project.as_deref(),
-        );
-        let top_proj = f
-            .top_project
-            .as_deref()
-            .map(ui::display_project)
-            .unwrap_or_else(|| "-".to_string());
+    for row in crate::commands::files::prepare_display_rows(rows) {
         let mut cells = vec![
-            SmartCell::project(display_file),
-            SmartCell::count(f.modification_count as u64),
+            SmartCell::project(row.display_file),
+            SmartCell::count(row.mod_count as u64),
         ];
         if show_sessions {
-            cells.push(SmartCell::count(f.distinct_session_count as u64));
+            cells.push(SmartCell::count(row.sess_count as u64));
         }
-        cells.push(SmartCell::dim(top_proj));
+        cells.push(SmartCell::dim(row.top_proj));
         table.add_row(cells);
     }
     println!("{table}");

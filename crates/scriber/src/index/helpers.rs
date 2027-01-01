@@ -282,6 +282,13 @@ pub(super) const CORRUPT_EPOCH_DURATION_THRESHOLD_MS: i64 = 1_000_000_000_000;
 /// durations.
 pub(super) const CURSOR_CORRUPT_TURN_CLEANUP_REVISION: i64 = 1;
 
+/// One-time open-time repair revision for retained (off-disk) OpenCode and
+/// OpenCode-format Kilo DB rows stored with `cost_source = 'provider'` and
+/// `cost_usd = 0.0` on known priced cloud models. Running globally on open (and
+/// after `merge_from`) ensures machines where `~/.local/share/opencode` was
+/// removed or rows arrived via `--merge` still receive accurate historical costs.
+pub(super) const RETAINED_PROVIDER_COST_REVISION: i64 = 1;
+
 pub(super) const CODEX_INHERIT_WRAPPER_MODEL_SQL: &str = r#"
 UPDATE sessions
 SET model = (

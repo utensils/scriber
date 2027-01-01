@@ -202,9 +202,60 @@ fn repair_retained_opencode_zero_costs(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let _ = apply_retained_opencode_zero_cost_repairs(tx, rows)?;
+    Ok(())
+}
+
+/// Global variant of `repair_retained_opencode_zero_costs` across all hosts
+/// and both `opencode` / OpenCode-format `kilo` sessions. Invoked once on index
+/// open (via `RETAINED_PROVIDER_COST_REVISION`) and after `merge_from` so
+/// retained sessions on machines without an active OpenCode directory — or
+/// merged from an older database — are still repaired.
+pub(super) fn repair_retained_opencode_zero_costs_all_hosts(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<usize> {
+    let rows: Vec<RetainedZeroCostRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT tu.rowid, tu.model, tu.input_tokens, tu.output_tokens,
+                    tu.cache_creation_tokens, tu.cache_read_tokens, s.first_timestamp
+             FROM token_usage tu
+             JOIN sessions s ON s.id = tu.session_id
+             WHERE s.provider IN ('opencode', 'kilo')
+               AND (s.present_on_disk = 0 OR s.host <> '')
+               AND (s.provider = 'opencode' OR s.file_path LIKE '%.db/%')
+               AND tu.model IS NOT NULL
+               AND tu.model <> ''
+               AND tu.cost_source = 'provider'
+               AND tu.cost_usd = 0.0
+               AND (tu.input_tokens + tu.output_tokens + tu.cache_creation_tokens + tu.cache_read_tokens) > 0",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(RetainedZeroCostRow {
+                rowid: r.get(0)?,
+                model: r.get(1)?,
+                inp: r.get(2)?,
+                out: r.get(3)?,
+                cw: r.get(4)?,
+                cr: r.get(5)?,
+                first_ts: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    apply_retained_opencode_zero_cost_repairs(tx, rows)
+}
+
+fn apply_retained_opencode_zero_cost_repairs(
+    tx: &rusqlite::Transaction<'_>,
+    rows: Vec<RetainedZeroCostRow>,
+) -> Result<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
     let mut upd = tx.prepare_cached(
         "UPDATE token_usage SET cost_usd = ?1, cost_source = 'computed' WHERE rowid = ?2",
     )?;
+    let mut repaired = 0usize;
     for row in rows {
         let Some(model) = row.model.as_deref().filter(|m| !m.trim().is_empty()) else {
             continue;
@@ -221,9 +272,10 @@ fn repair_retained_opencode_zero_costs(
         let cost = usage.cost_for_model_at(Some(model), row.first_ts);
         if cost > 0.0 {
             upd.execute(params![cost, row.rowid])?;
+            repaired += 1;
         }
     }
-    Ok(())
+    Ok(repaired)
 }
 
 /// Write all derived child rows (`token_usage`, `tool_calls`, `stop_reasons`,

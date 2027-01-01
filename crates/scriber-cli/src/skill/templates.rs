@@ -12,10 +12,29 @@
 //! `command_list` is derived from the live clap command tree so the skill never
 //! drifts from the real CLI.
 
+use sha2::{Digest, Sha256};
+
 /// Markers bounding the scriber block inside a shared `AGENTS.md`, so the block
 /// is replaced in place rather than duplicated on re-runs.
 pub const AGENTS_START: &str = "<!-- scriber:start -->";
 pub const AGENTS_END: &str = "<!-- scriber:end -->";
+
+/// Prefix of the managed-file checksum marker appended to generated `SKILL.md`
+/// files so unmodified scriber skills update cleanly without `--force`, while
+/// any local user customization is detected and protected.
+pub const MANAGED_MARKER_PREFIX: &str = "<!-- scriber:managed sha256:";
+pub const MANAGED_MARKER_SUFFIX: &str = " -->";
+
+/// Short 16-hex-character SHA-256 fingerprint of `content`.
+pub fn short_sha256(content: &str) -> String {
+    let digest = Sha256::digest(content.as_bytes());
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// Frontmatter flavor for a generated `SKILL.md`.
 #[derive(Debug, Clone, Copy)]
@@ -157,7 +176,9 @@ Providers that emit their own cost (`pi`, `omp`, `opencode`, `kilo`, `vibe`, `cr
     )
 }
 
-/// Render a `SKILL.md` with target-specific frontmatter.
+/// Render a `SKILL.md` with target-specific frontmatter and a trailing managed
+/// SHA-256 checksum comment so future `scriber skills` runs update unmodified
+/// files automatically while refusing to clobber local edits without `--force`.
 pub fn skill_md(flavor: Flavor, command_list: &str) -> String {
     let description = description();
     let frontmatter = match flavor {
@@ -170,7 +191,9 @@ pub fn skill_md(flavor: Flavor, command_list: &str) -> String {
         ),
         Flavor::OpenClaw => format!("---\nname: scriber\ndescription: {description}\n---\n"),
     };
-    format!("{frontmatter}\n{}", body(command_list))
+    let content = format!("{frontmatter}\n{}", body(command_list));
+    let hash = short_sha256(&content);
+    format!("{content}\n{MANAGED_MARKER_PREFIX}{hash}{MANAGED_MARKER_SUFFIX}\n")
 }
 
 /// Render the `AGENTS.md` block, wrapped in idempotency markers.
@@ -198,9 +221,10 @@ Run `scriber --help` or `scriber <command> --help` for full flags.
     )
 }
 
-/// Render a Claude Code plugin manifest (`.claude-plugin/plugin.json`).
+/// Render a Claude Code plugin manifest (`.claude-plugin/plugin.json`) with a
+/// `_scriber_managed` checksum field for safe automatic updates.
 pub fn plugin_json() -> String {
-    let manifest = serde_json::json!({
+    let mut manifest = serde_json::json!({
         "name": "scriber",
         "description": description(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -210,5 +234,13 @@ pub fn plugin_json() -> String {
         "license": "MIT",
         "keywords": ["scriber", "claude-code", "codex", "antigravity", "cursor", "copilot", "pi", "cli", "agents", "sessions"],
     });
+    let canonical = serde_json::to_string_pretty(&manifest).unwrap_or_default();
+    let hash = short_sha256(&canonical);
+    if let Some(obj) = manifest.as_object_mut() {
+        obj.insert(
+            "_scriber_managed".to_string(),
+            serde_json::Value::String(hash),
+        );
+    }
     serde_json::to_string_pretty(&manifest).unwrap_or_default()
 }

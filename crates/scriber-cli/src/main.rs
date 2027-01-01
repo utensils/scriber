@@ -291,7 +291,9 @@ fn dispatch_remaining_command(
             sync_only,
             json,
         }),
-        Commands::Skills { command } => skill::execute(command, &Cli::command()),
+        Commands::Skills { args, command } => {
+            skill::execute_or_default(command, args, &Cli::command())
+        }
         Commands::Completions { shell } => generate_completions(shell.as_str()),
         Commands::Update {
             check,

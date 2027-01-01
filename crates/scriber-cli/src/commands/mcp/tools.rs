@@ -367,7 +367,8 @@ fn tool_stats(
             Ok(json!({ "view": "prs", "rows": rows }))
         }
         "turns" => {
-            let rows = idx.query_turn_stats(project, filter, limit)?;
+            let mut rows = crate::commands::turns::canonical_turn_stats(idx, project, filter)?;
+            rows.truncate(limit);
             Ok(json!({ "view": "turns", "rows": rows }))
         }
         "timeline" => {

@@ -114,6 +114,29 @@ fn legacy_claudex_dir_env_fallback_and_scriber_dir_precedence() {
 }
 
 #[cfg(unix)]
+fn output_retry_etxtbsy(cmd: &mut Command) -> std::process::Output {
+    // On Linux, concurrent test threads calling `fork()` while another thread
+    // just finished `fs::copy()` can transiently inherit the open writable fd
+    // long enough for `execve()` to return ETXTBSY (errno 26). Retry briefly.
+    for attempt in 0..10 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err)
+                if err.raw_os_error() == Some(26)
+                    || err.kind() == std::io::ErrorKind::ExecutableFileBusy =>
+            {
+                if attempt == 9 {
+                    panic!("command failed with ETXTBSY after retries: {err}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => panic!("failed to execute command: {err}"),
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(unix)]
 #[test]
 fn invoking_standalone_claudex_binary_installs_scriber_and_symlinks_claudex() {
     use std::os::unix::fs::PermissionsExt;
@@ -125,10 +148,9 @@ fn invoking_standalone_claudex_binary_installs_scriber_and_symlinks_claudex() {
     fs::copy(BIN, &legacy_bin).unwrap();
     fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let out = clean_cmd(&legacy_bin, home.path())
-        .arg("--version")
-        .output()
-        .unwrap();
+    let mut first_cmd = clean_cmd(&legacy_bin, home.path());
+    first_cmd.arg("--version");
+    let out = output_retry_etxtbsy(&mut first_cmd);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -158,10 +180,9 @@ fn invoking_standalone_claudex_binary_installs_scriber_and_symlinks_claudex() {
     assert_eq!(fs::read_link(&legacy_bin).unwrap(), Path::new("scriber"));
 
     // Subsequent invocations via the symlink stay quiet (no repeated migration).
-    let second = clean_cmd(&legacy_bin, home.path())
-        .arg("--version")
-        .output()
-        .unwrap();
+    let mut second_cmd = clean_cmd(&legacy_bin, home.path());
+    second_cmd.arg("--version");
+    let second = output_retry_etxtbsy(&mut second_cmd);
     assert!(second.status.success());
     assert!(
         !String::from_utf8_lossy(&second.stderr).contains("renamed"),

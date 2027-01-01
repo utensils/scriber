@@ -6,7 +6,7 @@ use rusqlite::params;
 
 use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_TOKEN_USAGE_REVISION,
-    CORRUPT_EPOCH_DURATION_THRESHOLD_MS, CURSOR_TURN_DURATION_REVISION,
+    CORRUPT_EPOCH_DURATION_THRESHOLD_MS, CURSOR_TURN_DURATION_REVISION, PROVIDER_COST_REVISION,
     PROVIDER_TELEMETRY_REVISION, claude_project_from_stored_path, encode_usage_modifiers_json,
     inherit_codex_exec_wrapper_models_tx, join_strings, now_unix_secs, reconcile_codex_copies,
 };
@@ -18,9 +18,11 @@ pub(super) struct RederiveState {
     pub(super) claude_rev_key: String,
     pub(super) claude_usage_rev_key: String,
     pub(super) cursor_rev_key: String,
+    pub(super) provider_cost_rev_key: String,
     pub(super) telemetry_rev_key: String,
     pub(super) rederive_claude_project_paths: bool,
     pub(super) rederive_cursor_turn_durations: bool,
+    pub(super) rederive_provider_cost: bool,
     pub(super) rederive_any: bool,
 }
 
@@ -100,6 +102,17 @@ pub(super) fn stamp_provider_sync_meta(
                 CURSOR_TURN_DURATION_REVISION.to_string()
             ],
         )?;
+    } else if matches!(provider_id, "opencode" | "kilo" | "continue") {
+        if rederive.rederive_provider_cost && matches!(provider_id, "opencode" | "kilo") {
+            repair_retained_opencode_zero_costs(tx, provider_id, host)?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            params![
+                rederive.provider_cost_rev_key,
+                PROVIDER_COST_REVISION.to_string()
+            ],
+        )?;
     }
 
     if provider_id != "claude" {
@@ -139,9 +152,83 @@ pub(super) fn stamp_provider_sync_meta(
     Ok(())
 }
 
-/// Insert all per-session derived rows (token_usage, tool_calls, turn_durations,
-/// pr_links, file_modifications, thinking_usage, stop_reasons, attachments,
-/// permission_changes, and precompressed messages + FTS5 postings).
+struct RetainedZeroCostRow {
+    rowid: i64,
+    model: Option<String>,
+    inp: i64,
+    out: i64,
+    cw: i64,
+    cr: i64,
+    first_ts: Option<i64>,
+}
+
+/// Upgrade retained (off-disk) OpenCode and OpenCode-format Kilo DB
+/// (`*.db/<id>`) `token_usage` rows that were stored as
+/// `cost_source = 'provider', cost_usd = 0.0` on known priced cloud models
+/// (excluding Copilot, Copilot Enterprise, custom self-hosted prefixes, and
+/// Cline-style VS Code Kilo extension tasks) to computed rate-card costs so
+/// historical retained totals match live reparsed sessions.
+fn repair_retained_opencode_zero_costs(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    host: &str,
+) -> Result<()> {
+    let rows: Vec<RetainedZeroCostRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT tu.rowid, tu.model, tu.input_tokens, tu.output_tokens,
+                    tu.cache_creation_tokens, tu.cache_read_tokens, s.first_timestamp
+             FROM token_usage tu
+             JOIN sessions s ON s.id = tu.session_id
+             WHERE s.provider = ?1
+               AND s.host = ?2
+               AND s.present_on_disk = 0
+               AND (s.provider = 'opencode' OR s.file_path LIKE '%.db/%')
+               AND tu.model IS NOT NULL
+               AND tu.model <> ''
+               AND tu.cost_source = 'provider'
+               AND tu.cost_usd = 0.0
+               AND (tu.input_tokens + tu.output_tokens + tu.cache_creation_tokens + tu.cache_read_tokens) > 0",
+        )?;
+        stmt.query_map(params![provider_id, host], |r| {
+            Ok(RetainedZeroCostRow {
+                rowid: r.get(0)?,
+                model: r.get(1)?,
+                inp: r.get(2)?,
+                out: r.get(3)?,
+                cw: r.get(4)?,
+                cr: r.get(5)?,
+                first_ts: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut upd = tx.prepare_cached(
+        "UPDATE token_usage SET cost_usd = ?1, cost_source = 'computed' WHERE rowid = ?2",
+    )?;
+    for row in rows {
+        let Some(model) = row.model.as_deref().filter(|m| !m.trim().is_empty()) else {
+            continue;
+        };
+        if !crate::providers::opencode::opencode_should_fallback_zero_cost(model, row.first_ts) {
+            continue;
+        }
+        let usage = crate::types::TokenUsage {
+            input_tokens: row.inp.max(0) as u64,
+            output_tokens: row.out.max(0) as u64,
+            cache_creation_tokens: row.cw.max(0) as u64,
+            cache_read_tokens: row.cr.max(0) as u64,
+        };
+        let cost = usage.cost_for_model_at(Some(model), row.first_ts);
+        if cost > 0.0 {
+            upd.execute(params![cost, row.rowid])?;
+        }
+    }
+    Ok(())
+}
+
+/// Write all derived child rows (`token_usage`, `tool_calls`, `stop_reasons`,
+/// `file_modifications`, `pr_links`, `thinking_blocks`, `turn_durations`, and
+/// compressed `messages` + FTS5) for a single indexed session row.
 pub(super) fn write_session_derived(
     tx: &rusqlite::Transaction<'_>,
     row_id: i64,

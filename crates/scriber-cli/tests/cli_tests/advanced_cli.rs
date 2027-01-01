@@ -281,6 +281,63 @@ fn watch_check_alerts_triggers_once_per_month_and_runs_hook() {
 }
 
 #[test]
+fn watch_sync_only_fails_fast_on_corrupt_db_and_check_alerts_remotes_logs_errors_to_stderr() {
+    // 1. Corrupt index.db must fail fast in `--sync-only` instead of looping silently.
+    let bad_home = TempDir::new().unwrap();
+    let bad_state = bad_home.path().join(".scriber");
+    fs::create_dir_all(&bad_state).unwrap();
+    fs::write(bad_state.join("index.db"), b"not-a-valid-sqlite-database").unwrap();
+    let bad = run(bad_home.path(), &["watch", "--sync-only"]);
+    assert!(
+        !bad.status.success(),
+        "expected --sync-only to fail fast on corrupt index.db"
+    );
+
+    // 2. `--check-alerts --remotes --json` with an unreachable remote must
+    //    keep stdout valid JSON while surfacing the remote failure on stderr.
+    let home = fixture_home();
+    let remotes = home.path().join(".scriber").join("remotes.json");
+    fs::create_dir_all(remotes.parent().unwrap()).unwrap();
+    fs::write(
+        &remotes,
+        r#"{"remotes":{"broken":{"ssh":"127.0.0.1","ssh_options":["-p","1","-o","ConnectTimeout=1"]}}}"#,
+    )
+    .unwrap();
+    let out = run(
+        home.path(),
+        &[
+            "watch",
+            "--check-alerts",
+            "--remotes",
+            "--budget",
+            "999999",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let parsed = json_of(&out);
+    assert!(parsed.is_array(), "stdout must stay valid JSON");
+    let err_out = stderr_of(&out);
+    assert!(
+        err_out.contains("[remote sync]") && err_out.contains("broken"),
+        "expected remote failure warning on stderr, got: {err_out}"
+    );
+
+    // 3. Conflicting watch CLI flags must exit non-zero cleanly.
+    for args in [
+        &["watch", "--sync-only", "--check-alerts"][..],
+        &["watch", "--sync-only", "--follow", "/tmp/log.txt"][..],
+        &["watch", "--remotes", "--remote-interval", "0"][..],
+    ] {
+        let res = run(home.path(), args);
+        assert!(
+            !res.status.success(),
+            "expected watch {args:?} to fail validation"
+        );
+    }
+}
+
+#[test]
 fn config_pricing_overrides_price_custom_models_via_cli() {
     let home = fixture_home();
     let projects = home.path().join(".claude").join("projects");

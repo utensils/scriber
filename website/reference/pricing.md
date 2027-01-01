@@ -314,16 +314,17 @@ Research verified October 21, 2026. A requested speed, current configuration,
 subscription allowance, and the tier actually used are different evidence.
 Scriber never applies today's speed setting to historical requests.
 
-| Harness / record                    | What can be recovered                                                                                                                                   | Scriber calculation                                                                                                                                      |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Codex CLI and desktop rollout JSONL | Token counts and model; sampled desktop `turn_context` and `token_count` records have no service tier. The upstream request to persist it remains open. | Standard API-equivalent estimate; no inferred fast/ultrafast surcharge.                                                                                  |
-| Claude Code                         | Assistant `message.usage.speed` records `fast` or `standard`; `service_tier` is a separate field.                                                       | Explicit fast-token subsets use the supported Opus or Fable/Mythos 5.2 fast rate, including mixed-speed sessions. Missing speed stays at standard rates. |
-| Pi / OMP                            | Assistant `usage.cost.total` when recorded.                                                                                                             | Preserve the harness-supplied cost, including zero. A harness estimate does not prove the server billed that tier.                                       |
-| OpenCode                            | Assistant message `cost` when recorded.                                                                                                                 | Preserve the supplied cost.                                                                                                                              |
-| Cline / Roo Code                    | Per-request cost or task `totalCost`, depending on source format.                                                                                       | Preserve the supplied cost; no independent speed inference.                                                                                              |
-| OpenClaw                            | Trajectory cost and optional service-tier metadata; session-state `fastMode` may also exist.                                                            | Preserve supplied cost. A session-level `fastMode` flag is not per-request billing evidence.                                                             |
-| Copilot CLI / VS Code               | CLI premium-request metadata; VS Code transcripts lack token usage.                                                                                     | CLI USD is an API-equivalent estimate; VS Code is unpriced. Speed is not reconstructed.                                                                  |
-| Gemini CLI                          | Token usage; no normalized per-request speed billing evidence in the supported record shape.                                                            | Standard rate-card estimate.                                                                                                                             |
+| Harness / record                    | What can be recovered                                                                                                                                   | Scriber calculation                                                                                                                                                                                        |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Codex CLI and desktop rollout JSONL | Token counts and model; sampled desktop `turn_context` and `token_count` records have no service tier. The upstream request to persist it remains open. | Standard API-equivalent estimate; no inferred fast/ultrafast surcharge.                                                                                                                                    |
+| Claude Code                         | Assistant `message.usage.speed` records `fast` or `standard`; `service_tier` is a separate field.                                                       | Explicit fast-token subsets use the supported Opus or Fable/Mythos 5.2 fast rate, including mixed-speed sessions. Missing speed stays at standard rates.                                                   |
+| Pi / OMP                            | Assistant `usage.cost.total` when recorded.                                                                                                             | Preserve the harness-supplied cost, including zero. A harness estimate does not prove the server billed that tier.                                                                                         |
+| OpenCode / Kilo Code                | Assistant message `cost` when recorded.                                                                                                                 | Preserve positive supplied costs, local/free models, and GitHub Copilot (including Enterprise) verbatim; fall back to scriber's rate card when a known priced cloud model logs `$0` with nonzero tokens.   |
+| Continue                            | Per-message `usage.totalCost`/`cost` or session `usage.totalCost`.                                                                                      | Priced models with tokens use scriber's rate card (plus any isolated positive tokenless turn cost); unpriced non-local models preserve per-message or session `totalCost`; local/Ollama/`:free` stay `$0`. |
+| Cline / Roo Code                    | Per-request cost or task `totalCost`, depending on source format.                                                                                       | Preserve the supplied cost; no independent speed inference.                                                                                                                                                |
+| OpenClaw                            | Trajectory cost and optional service-tier metadata; session-state `fastMode` may also exist.                                                            | Preserve supplied cost. A session-level `fastMode` flag is not per-request billing evidence.                                                                                                               |
+| Copilot CLI / VS Code               | CLI premium-request metadata; VS Code transcripts lack token usage.                                                                                     | CLI USD is an API-equivalent estimate; VS Code is unpriced. Speed is not reconstructed.                                                                                                                    |
+| Gemini CLI                          | Token usage; no normalized per-request speed billing evidence in the supported record shape.                                                            | Standard rate-card estimate.                                                                                                                                                                               |
 
 OpenAI's [Fast mode API documentation](https://developers.openai.com/api/docs/guides/fast-mode)
 identifies the **response** `service_tier` as evidence of the tier used; the
@@ -359,12 +360,14 @@ represent subscription dollars spent or a percentage of an account allowance.
 
 ## Provider-supplied cost
 
-Pi computes a cost for every assistant message (and reports `$0` for local
-Ollama models), and OpenClaw records a running total per trajectory. scriber
-**trusts those figures** rather than re-deriving them from the tier table — so
-a Pi or OpenClaw session's cost reflects the figure the harness recorded,
-including free local inference. Internally this is `ModelSessionStats::embedded_cost`,
-which the index uses in place of `cost_for_model` when present.
+Harnesses that record their own costs (`pi`, `omp`, `opencode`, `kilo`, `cline`,
+`roo`, `openclaw`, `vibe`, `crush`, `openhands`, `aider` when cost lines are
+recorded, and `continue` for unpriced non-local or tokenless sessions) store
+`ModelSessionStats::embedded_cost`, which the index uses in place of
+`cost_for_model` when present (`cost_source = 'provider'`). For OpenCode and
+Kilo Code, positive supplied costs, local/free models, and GitHub Copilot
+(including Enterprise) are preserved verbatim, while `$0` rows on known priced
+cloud models with nonzero tokens fall back to scriber's rate card.
 
 ## GitHub Copilot
 
@@ -379,12 +382,14 @@ in the session's `extras`. VS Code Copilot Chat stores no token counts locally
 ## Repricing existing data
 
 Every `token_usage` row records a **`cost_source`**: `computed` (priced from the
-tiers above) or `provider` (a figure the provider reported — Pi and OpenClaw
-today). The binary also carries a **`PRICING_REVISION`** that is bumped whenever
+tiers above) or `provider` (a figure the provider reported — e.g. Pi, OMP,
+OpenClaw, OpenCode, Kilo, Cline/Roo, or Continue unpriced sessions). The binary also carries a **`PRICING_REVISION`** that is bumped whenever
 the rate card changes. On the next run after an upgrade, scriber reprices every
 `computed` row **in place** with the current tiers and stamps the new revision,
-so the one-off pass runs exactly once. `provider` rows are never touched, so
-provider-billed figures (including `$0` local models) are preserved.
+so the one-off pass runs exactly once. `PRICING_REVISION` never touches
+`provider` rows, so provider-billed figures (including `$0` local models) are
+preserved; targeted parser cost upgrades (such as OpenCode/Kilo `$0`
+priced-cloud-model fallback) are gated separately by `PROVIDER_COST_REVISION`.
 
 This is the non-destructive counterpart to `scriber sync --rebuild`: that command
 deletes and rebuilds from disk and so **cannot** recover archived/retained

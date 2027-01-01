@@ -17,10 +17,10 @@ Running bare `scriber` opens an instant 7-day executive dashboard (headline tota
 
 ## System Commands
 
-| Command                                                | Purpose                                                                            |
-| ------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| [`scriber mcp`](/commands/mcp)                         | Read-only stdio MCP server exposing scriber tools to coding agents                 |
-| [`scriber watch`](/commands/watch)                     | Tail Claude Code's debug log and evaluate monthly budget alert hooks               |
-| [`scriber skills`](/commands/skills)                   | Generate or install the scriber agent skill across harnesses                       |
-| [`scriber completions <shell>`](/commands/completions) | Generate dynamic shell completions (`bash`, `zsh`, `fish`, `elvish`, `powershell`) |
-| [`scriber update`](/commands/update)                   | Self-update scriber (`--check --json`) or print channel upgrade recipe             |
+| Command                                                | Purpose                                                                                                                               |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| [`scriber mcp`](/commands/mcp)                         | Read-only stdio MCP server exposing scriber tools to coding agents                                                                    |
+| [`scriber watch`](/commands/watch)                     | Tail Claude Code's debug log, run headless local/remote background sync (`--sync-only --remotes`), and evaluate monthly budget alerts |
+| [`scriber skills`](/commands/skills)                   | Generate or install the scriber agent skill across harnesses                                                                          |
+| [`scriber completions <shell>`](/commands/completions) | Generate dynamic shell completions (`bash`, `zsh`, `fish`, `elvish`, `powershell`)                                                    |
+| [`scriber update`](/commands/update)                   | Self-update scriber (`--check --json`) or print channel upgrade recipe                                                                |

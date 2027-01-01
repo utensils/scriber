@@ -457,6 +457,18 @@ pub fn canonical_repo_key(path: &str, repo_remote: Option<&str>) -> String {
             return format!("basename:{}", parts[3].to_ascii_lowercase());
         }
     }
+    // Antigravity external worktree dir (`~/.gemini/antigravity[-cli]/worktrees/<repo>/<wt>`)
+    // -> match by lowercase repo basename if we have a full owner/repo elsewhere.
+    // Never match arbitrary repo-internal `/worktrees/<branch>/<subpath>` paths.
+    if let Some((_, rest)) = trimmed
+        .split_once("/.gemini/antigravity/worktrees/")
+        .or_else(|| trimmed.split_once("/.gemini/antigravity-cli/worktrees/"))
+    {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            return format!("basename:{}", parts[0].to_ascii_lowercase());
+        }
+    }
     smart_project(path, repo_remote).to_ascii_lowercase()
 }
 

@@ -65,12 +65,23 @@ turn a completed session into Markdown.
 
 - **No scrollback analysis.** Once a line streams past, it's gone from the
   view (though it's still in the log file).
-- **Not the index.** Watch reads the log directly; it doesn't update
-  `~/.scriber/index.db`. The index picks up the completed session the next
-  time you run a read command.
-- **File-based only.** There's no network transport. If `claude` is running on
-  a remote host, either mount the log file over SSHFS or run `scriber watch`
-  on the remote host.
+- **Index updates are opt-in.** Plain `scriber watch` only tails the debug log;
+  pass `--sync-only`, `--remotes`, or `--budget` to periodically refresh local
+  providers and configured SSH remotes in `~/.scriber/index.db`.
+- **File-based log tailing.** `--follow` tails a local log file (mount over
+  SSHFS or run `scriber watch` on the remote host to stream a remote debug log);
+  use `--remotes` to pull remote session transcripts over SSH into the index.
+
+## Headless background sync for multi-host setups
+
+If you configure SSH remotes in `~/.scriber/remotes.json`, you can run
+`scriber watch` in headless `--sync-only` mode to refresh local providers and
+all enabled remotes on a steady cadence (optionally paired with monthly budget
+alerts):
+
+```bash
+scriber watch --sync-only --remotes --remote-interval 900
+```
 
 ## Shell ergonomics
 

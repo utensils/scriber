@@ -256,6 +256,13 @@ pub(super) const CLAUDE_USAGE_REVISION: i64 = 1;
 /// provider.
 pub(super) const PROVIDER_TELEMETRY_REVISION: i64 = 2;
 
+/// Revision for OpenCode, Kilo Code (which shares OpenCode's parser), and
+/// Continue cost-fallback derivation (`cost: 0` on known priced cloud models
+/// falls back to scriber's rate card, mixed positive/zero-cost messages price
+/// zero-cost tokens separately, and Continue session `totalCost` / free-model
+/// edge cases are handled accurately).
+pub(super) const PROVIDER_COST_REVISION: i64 = 2;
+
 /// Revision for Cursor turn-duration derivation. Earlier builds subtracted
 /// `performance.now()` (`clientStartTime`) from epoch milliseconds
 /// (`clientEndTime`), producing ~55-year turn durations. A bump reparses

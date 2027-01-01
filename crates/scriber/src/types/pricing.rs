@@ -22,6 +22,38 @@ impl ModelPricing {
         Self::for_model_at(model, None)
     }
 
+    /// Return `true` when `model` belongs to a local/self-hosted inference
+    /// runtime (`ollama/`, `lmstudio/`, `vllm/`, `mlx/`, `llama.cpp/`,
+    /// `local/`, etc.) or an explicitly `:free` OpenRouter variant. Excludes
+    /// cloud-routed hubs like `huggingface/` / `hf.co/`.
+    pub fn is_local_or_free(model: &str) -> bool {
+        let raw = model.trim().to_ascii_lowercase();
+        raw.ends_with(":free")
+            || raw.starts_with("ollama/")
+            || raw.starts_with("ollama-")
+            || raw.starts_with("ollama_chat/")
+            || raw.starts_with("local/")
+            || raw.starts_with("lmstudio/")
+            || raw.starts_with("lmstudio-")
+            || raw.starts_with("vllm/")
+            || raw.starts_with("mlx/")
+            || raw.starts_with("mlx-")
+            || raw.starts_with("mlx-community/")
+            || raw.starts_with("gguf/")
+            || raw.starts_with("llama.cpp/")
+            || raw.starts_with("bonsai2-")
+            || raw.starts_with("plato/")
+            || raw.starts_with("hal9000/")
+    }
+
+    /// Return `true` when `model` belongs to an explicitly free OpenRouter
+    /// variant (`:free`), a local/self-hosted inference namespace, or an
+    /// unpriced open-weight hub prefix (`huggingface/`, `hf.co/`).
+    pub fn is_explicitly_free(model: &str) -> bool {
+        let raw = model.trim().to_ascii_lowercase();
+        Self::is_local_or_free(&raw) || raw.starts_with("huggingface/") || raw.starts_with("hf.co/")
+    }
+
     /// Date-aware variant of [`Self::for_model`] that honors effective-date
     /// promotional rate transitions when a session timestamp is known.
     pub fn for_model_at(model: Option<&str>, timestamp_ms: Option<i64>) -> Self {
@@ -35,25 +67,7 @@ impl ModelPricing {
             return sonnet_pricing();
         }
         // Explicitly free OpenRouter variants or local/self-hosted model namespaces.
-        if raw.ends_with(":free")
-            || raw.starts_with("ollama/")
-            || raw.starts_with("ollama-")
-            || raw.starts_with("ollama_chat/")
-            || raw.starts_with("local/")
-            || raw.starts_with("lmstudio/")
-            || raw.starts_with("lmstudio-")
-            || raw.starts_with("vllm/")
-            || raw.starts_with("mlx/")
-            || raw.starts_with("mlx-")
-            || raw.starts_with("mlx-community/")
-            || raw.starts_with("gguf/")
-            || raw.starts_with("huggingface/")
-            || raw.starts_with("hf.co/")
-            || raw.starts_with("llama.cpp/")
-            || raw.starts_with("bonsai2-")
-            || raw.starts_with("plato/")
-            || raw.starts_with("hal9000/")
-        {
+        if Self::is_explicitly_free(&raw) {
             return free_pricing();
         }
         // Strip OpenRouter routing suffixes (`:nitro`, `:floor`, `:online`, `:exacto`).

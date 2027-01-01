@@ -115,7 +115,9 @@ pub(super) fn run_indexed(
         };
         let nice = ui::smart_project(&proj, remote.as_deref());
         let entry = proj_merged.entry(group_key).or_insert((nice.clone(), 0));
-        if entry.0.contains("(wt:") && !nice.contains("(wt:") {
+        let entry_is_wt = entry.0.contains("(wt:") || entry.0.contains("/worktrees/");
+        let nice_is_wt = nice.contains("(wt:") || nice.contains("/worktrees/");
+        if entry_is_wt && !nice_is_wt {
             entry.0 = nice;
         }
         entry.1 += cnt.max(0) as u64;

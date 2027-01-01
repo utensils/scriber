@@ -59,7 +59,7 @@ export default defineConfig({
       { text: 'Commands', link: '/commands/' },
       { text: 'Reference', link: '/reference/' },
       {
-        text: 'v0.24.0', // x-release-plz-version
+        text: 'v0.25.0', // x-release-plz-version
         items: [
           {
             text: 'Changelog',

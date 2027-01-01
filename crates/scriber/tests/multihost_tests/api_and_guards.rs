@@ -374,3 +374,157 @@ fn ssh_option_whitespace_injection_and_claudex_cycle_and_remotes_reassign_guards
     drop(_home);
     cycle_check.unwrap();
 }
+
+#[test]
+fn merge_applies_active_project_overrides_and_restores_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let _home = HomeGuard::set(dir.path());
+    let run_test = (|| -> anyhow::Result<()> {
+        let cfg_dir = dir.path().join(".scriber");
+        fs::create_dir_all(&cfg_dir)?;
+        let cfg_path = cfg_dir.join("config.json");
+
+        // Source DB on remote host with a row that already has repo_remote + worktree_name.
+        let src_db = dir.path().join("src.db");
+        {
+            let _s = IndexStore::open_at(&src_db)?;
+            let conn = Connection::open(&src_db)?;
+            conn.execute(
+                "INSERT INTO sessions (project_name, base_project_name, raw_cwd, worktree_name, repo_remote,
+                    file_path, file_size, file_mtime, session_id, indexed_at, provider, present_on_disk)
+                 VALUES
+                 ('/remote/repo-a', NULL, '/remote/wt/feat-1', 'feat-1', 'github.com/acme/repo-a',
+                  '/remote/s1.jsonl', 100, 100, 'aaaa1111-2222-3333-4444-555555555555',
+                  100, 'claude', 1),
+                 ('/src-only-override', '/remote/true-base', '/remote/true-base', NULL, 'github.com/acme/true-base',
+                  '/remote/s2.jsonl', 100, 100, 'aaaa2222-2222-3333-4444-555555555555',
+                  100, 'claude', 1),
+                 ('/src-wt-override', '/Users/src/worktrees/real-clone', '/Users/src/worktrees/real-clone', 'real-clone', NULL,
+                  '/remote/s3.jsonl', 100, 100, 'aaaa3333-2222-3333-4444-555555555555',
+                  100, 'claude', 1)",
+                [],
+            )?;
+        }
+
+        // Destination DB opens with an active override matching `/remote/repo-a`.
+        fs::write(
+            &cfg_path,
+            r#"{"projects":{"/remote/repo-a":"/local/canonical-a"}}"#,
+        )?;
+        let dst_db = cfg_dir.join("index.db");
+        let mut dst = IndexStore::open_at(&dst_db)?;
+        dst.merge_from_host(&src_db, Some("remote-box"))?;
+        drop(dst);
+
+        let fetch = |sid: &str| -> (String, Option<String>, Option<String>, Option<String>) {
+            let conn = Connection::open(&dst_db).unwrap();
+            conn.query_row(
+                "SELECT project_name, base_project_name, worktree_name, repo_remote FROM sessions
+                 WHERE session_id = ?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            fetch("aaaa1111-2222-3333-4444-555555555555"),
+            (
+                "/local/canonical-a".into(),
+                Some("/remote/repo-a".into()),
+                Some("feat-1".into()),
+                Some("github.com/acme/repo-a".into()),
+            ),
+            "merge must apply active override while preserving base_project_name, worktree_name, and repo_remote"
+        );
+        assert_eq!(
+            fetch("aaaa2222-2222-3333-4444-555555555555"),
+            (
+                "/remote/true-base".into(),
+                None,
+                None,
+                Some("github.com/acme/true-base".into()),
+            ),
+            "merge must read source base_project_name so source overrides never leak into destination"
+        );
+        assert_eq!(
+            fetch("aaaa3333-2222-3333-4444-555555555555"),
+            ("/Users/src/worktrees/real-clone".into(), None, None, None,),
+            "merge must clear override-synthesized worktree label when destination has no matching override"
+        );
+
+        // Removing the override must restore the merged row to `/remote/repo-a`.
+        fs::write(&cfg_path, "{}")?;
+        let _reopened = IndexStore::open_at(&dst_db)?;
+        assert_eq!(
+            fetch("aaaa1111-2222-3333-4444-555555555555"),
+            (
+                "/remote/repo-a".into(),
+                None,
+                Some("feat-1".into()),
+                Some("github.com/acme/repo-a".into()),
+            )
+        );
+        Ok(())
+    })();
+    drop(_home);
+    run_test.unwrap();
+}
+
+#[test]
+fn v14_upgrade_retries_base_backfill_after_unreadable_config() {
+    let dir = TempDir::new().unwrap();
+    let _home = HomeGuard::set(dir.path());
+    let run_test = (|| -> anyhow::Result<()> {
+        let cfg_dir = dir.path().join(".scriber");
+        fs::create_dir_all(&cfg_dir)?;
+        let cfg_path = cfg_dir.join("config.json");
+        let db_path = cfg_dir.join("index.db");
+        {
+            let _ = IndexStore::open_at(&db_path)?;
+            let conn = Connection::open(&db_path)?;
+            conn.execute_batch(
+                "ALTER TABLE sessions DROP COLUMN base_project_name;
+                 UPDATE meta SET value = '14' WHERE key = 'schema_version';
+                 DELETE FROM meta WHERE key = 'project_overrides_fp';",
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (project_name, raw_cwd, file_path, file_size, file_mtime,
+                    session_id, indexed_at, provider, present_on_disk)
+                 VALUES ('/srv/mapped', '/gone/a', '/gone/a.jsonl', 100, 100,
+                         'bbbb1111-2222-3333-4444-555555555555', 100, 'claude', 0)",
+                [],
+            )?;
+        }
+
+        // First open with malformed config: records pending marker rather than dropping backfill.
+        fs::write(&cfg_path, "{ invalid json")?;
+        drop(IndexStore::open_at(&db_path)?);
+        {
+            let conn = Connection::open(&db_path)?;
+            let pending: String = conn.query_row(
+                "SELECT value FROM meta WHERE key = 'v15_base_backfill_pending'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(pending, "1");
+        }
+        assert!(IndexStore::needs_upgrade_at(&db_path));
+
+        // Repair config: next open completes backfill and clears pending marker.
+        fs::write(&cfg_path, r#"{"projects":{"/gone/a":"/srv/mapped"}}"#)?;
+        drop(IndexStore::open_at(&db_path)?);
+        assert!(!IndexStore::needs_upgrade_at(&db_path));
+        {
+            let conn = Connection::open(&db_path)?;
+            let base: Option<String> = conn.query_row(
+                "SELECT base_project_name FROM sessions WHERE session_id = 'bbbb1111-2222-3333-4444-555555555555'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(base.as_deref(), Some("/gone/a"));
+        }
+        Ok(())
+    })();
+    drop(_home);
+    run_test.unwrap();
+}

@@ -4,14 +4,16 @@
 //! `.codex/worktrees/<id>/<repo>`, `.omp/wt/<prefix>-<branch>`, external
 //! `/worktrees/<repo>/<wt>` checkouts), scratchpads (`/private/tmp/claude-*`),
 //! and repo subdirectories. This module resolves any raw CWD into a stable
-//! canonical project identity using four ordered layers:
+//! canonical project identity using three ground-truth layers followed by a
+//! final reversible override mapping:
 //!
-//! 1. **User config overrides** (`config.json` `projects` prefix/glob rules).
-//! 2. **Git ground truth on disk** (pure filesystem `.git` file/dir walk —
+//! 1. **Git ground truth on disk** (pure filesystem `.git` file/dir walk —
 //!    no subprocesses — reading `gitdir`, `commondir`, and `remote.origin.url`).
-//! 3. **Transcript-embedded repo metadata** (`repo_remote` / `pr_repository`).
-//! 4. **Multi-provider deleted-worktree path heuristics** matched against known
+//! 2. **Transcript-embedded repo metadata** (`repo_remote` / `pr_repository`).
+//! 3. **Multi-provider deleted-worktree path heuristics** matched against known
 //!    canonical repo roots in the index.
+//! 4. **User config overrides** (`config.json` `projects` prefix/glob rules),
+//!    applied last while preserving the pre-override root and `repo_remote`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,6 +29,9 @@ pub struct ResolvedProject {
     pub worktree_name: Option<String>,
     /// Normalized git remote slug (e.g. `github.com/utensils/scriber`) when known.
     pub repo_remote: Option<String>,
+    /// Pre-override canonical root when a `config.json` `projects` override
+    /// rewrote `project_root` (enables exact reversible retarget/removal).
+    pub pre_override_root: Option<String>,
 }
 
 /// Normalize a git remote URL into a canonical host/owner/repo slug.
@@ -41,7 +46,13 @@ pub fn normalize_repo_remote(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let without_git = {
+        let mut s = trimmed;
+        while let Some(stripped) = s.strip_suffix(".git") {
+            s = stripped;
+        }
+        s
+    };
 
     // SCP-like syntax: git@github.com:owner/repo
     if let Some(rest) = without_git.strip_prefix("git@")
@@ -61,25 +72,71 @@ pub fn normalize_repo_remote(raw: &str) -> Option<String> {
             .map_or(after_scheme, |(_, rhs)| rhs);
         let (host, path) = after_auth.split_once('/')?;
         let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
-        let path = path.trim_matches('/').to_ascii_lowercase();
-        if !host.is_empty() && path.contains('/') {
-            return Some(format!("{host}/{path}"));
+        let path_parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if !host.is_empty() && path_parts.len() >= 2 {
+            return Some(format!(
+                "{host}/{}",
+                path_parts.join("/").to_ascii_lowercase()
+            ));
         }
+        return None;
     }
 
-    // Bare `owner/repo` shorthand (e.g. from GitHub PR metadata or workspace.yaml)
+    // Bare `owner/repo` shorthand (e.g. from GitHub PR metadata or workspace.yaml).
+    // Reject relative/home/Windows paths like `../repo`, `./repo`, `~/repo`, `C:/repo`.
     let parts: Vec<&str> = without_git.split('/').collect();
+    let valid_owner = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let valid_repo = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains('\\')
+            && !s.contains(' ')
+            && !s.contains(':')
+    };
     if parts.len() == 2
-        && !parts[0].is_empty()
-        && !parts[1].is_empty()
         && !without_git.starts_with('/')
-        && !without_git.contains(' ')
+        && valid_owner(parts[0])
+        && valid_repo(parts[1])
     {
         return Some(format!(
             "github.com/{}/{}",
             parts[0].to_ascii_lowercase(),
             parts[1].to_ascii_lowercase()
         ));
+    }
+
+    // Already-normalized `host/owner/repo` slug (strictly idempotent for
+    // stored `sessions.repo_remote` values, including single-label hosts like
+    // `localhost/o/r` or `gitserver/o/r`, while rejecting relative/Windows/home
+    // paths like `../../srv/repo`, `~/repos/foo`, or `C:/Users/me/repo`).
+    let norm_parts: Vec<&str> = without_git.split('/').collect();
+    let valid_host = norm_parts.first().is_some_and(|h| {
+        !h.is_empty()
+            && *h != "."
+            && *h != ".."
+            && !h.starts_with('.')
+            && !h.ends_with('.')
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    });
+    if norm_parts.len() >= 3
+        && !without_git.starts_with('/')
+        && !without_git.contains('\\')
+        && !without_git.contains(' ')
+        && valid_host
+        && norm_parts[1..]
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != "..")
+    {
+        return Some(without_git.to_ascii_lowercase());
     }
 
     None
@@ -185,7 +242,8 @@ mod tests;
 
 use git::GitInspection;
 pub use heuristics::looks_like_ephemeral_worktree_path;
-use heuristics::{extract_worktree_label, matches_override, resolve_deleted_worktree_pattern};
+use heuristics::resolve_deleted_worktree_pattern;
+pub(crate) use heuristics::{extract_worktree_label, matches_override};
 
 impl ProjectResolver {
     pub fn new(overrides: &BTreeMap<String, String>) -> Self {
@@ -264,6 +322,11 @@ impl ProjectResolver {
     }
 
     /// Resolve a raw CWD and optional transcript-level repo hint.
+    ///
+    /// Always resolves Layers 1–3 WITHOUT user overrides first so the true
+    /// canonical root and git remote are preserved in `pre_override_root` /
+    /// `repo_remote` and never polluted by override targets, then applies any
+    /// matching `config.json` `projects` override as a final reversible mapping.
     pub fn resolve(&mut self, raw_cwd: &str, repo_hint: Option<&str>) -> ResolvedProject {
         let cleaned = clean_path_str(raw_cwd);
         let normalized_hint = repo_hint.and_then(normalize_repo_remote);
@@ -272,17 +335,53 @@ impl ProjectResolver {
             return hit.clone();
         }
 
-        let resolved = self.resolve_uncached(&cleaned, normalized_hint);
-        // Learn canonical roots discovered via live `.git` inspection so later
-        // deleted worktrees in the same sync/backfill pass can match them.
-        if resolved.worktree_name.is_none() {
-            self.register_known_root(&resolved.project_root, resolved.repo_remote.as_deref());
+        let base = self.resolve_base_uncached(&cleaned, normalized_hint);
+        // Register ONLY the pre-override canonical root so override targets
+        // never hijack `known_by_remote` or `known_by_basename` (MAJOR 2).
+        if base.worktree_name.is_none() {
+            self.register_known_root(&base.project_root, base.repo_remote.as_deref());
         }
+        let resolved = self.apply_override_to_resolved(&cleaned, base);
         self.cache.insert(cache_key, resolved.clone());
         resolved
     }
 
-    fn resolve_uncached(
+    /// Apply configured `projects` overrides against `raw_cwd` or `base_root`,
+    /// returning the target root when an override matches and differs from
+    /// `base_root`.
+    pub fn apply_override(&self, raw_cwd: &str, base_root: &str) -> Option<String> {
+        let clean_raw = clean_path_str(raw_cwd);
+        let clean_base = clean_path_str(base_root);
+        self.overrides
+            .iter()
+            .find(|(pattern, _)| {
+                matches_override(&clean_raw, pattern) || matches_override(&clean_base, pattern)
+            })
+            .map(|(_, target)| target.clone())
+            .filter(|target| target != &clean_base)
+    }
+
+    fn apply_override_to_resolved(
+        &self,
+        cleaned: &str,
+        mut base: ResolvedProject,
+    ) -> ResolvedProject {
+        if let Some(target) = self.apply_override(cleaned, &base.project_root) {
+            let orig = if base.project_root.is_empty() {
+                cleaned.to_string()
+            } else {
+                base.project_root
+            };
+            base.pre_override_root = (target != orig).then_some(orig);
+            base.project_root = target;
+            if base.worktree_name.is_none() {
+                base.worktree_name = extract_worktree_label(cleaned);
+            }
+        }
+        base
+    }
+
+    fn resolve_base_uncached(
         &mut self,
         cleaned: &str,
         normalized_hint: Option<String>,
@@ -297,19 +396,8 @@ impl ProjectResolver {
                 project_root: root,
                 worktree_name: None,
                 repo_remote: normalized_hint,
+                pre_override_root: None,
             };
-        }
-
-        // Layer 0: Explicit user overrides in config.json (supports trailing `*` glob).
-        for (pattern, target) in &self.overrides {
-            if matches_override(cleaned, pattern) {
-                return ResolvedProject {
-                    raw_cwd: cleaned.to_string(),
-                    project_root: target.clone(),
-                    worktree_name: extract_worktree_label(cleaned),
-                    repo_remote: normalized_hint,
-                };
-            }
         }
 
         // Layer 1: Live Git ground truth on disk (ONLY for local sessions when
@@ -329,6 +417,7 @@ impl ProjectResolver {
                 project_root: root,
                 worktree_name: git.worktree_name,
                 repo_remote: remote,
+                pre_override_root: None,
             };
         }
 
@@ -341,14 +430,14 @@ impl ProjectResolver {
                 project_root: known_root,
                 worktree_name: extract_worktree_label(cleaned),
                 repo_remote: Some(remote.clone()),
+                pre_override_root: None,
             };
         }
 
         // Layer 3: Multi-provider deleted-worktree & scratchpad path rules.
         if let Some((base, wt)) = resolve_deleted_worktree_pattern(cleaned, &self.known_by_basename)
         {
-            let base_git = Path::new(&base)
-                .exists()
+            let base_git = (self.allow_local_fs && Path::new(&base).exists())
                 .then(|| self.inspect_git_root(Path::new(&base)))
                 .flatten();
             let (project_root, repo_remote) = match base_git {
@@ -360,6 +449,7 @@ impl ProjectResolver {
                 project_root,
                 worktree_name: wt,
                 repo_remote,
+                pre_override_root: None,
             };
         }
 
@@ -368,6 +458,7 @@ impl ProjectResolver {
             project_root: cleaned.to_string(),
             worktree_name: None,
             repo_remote: normalized_hint,
+            pre_override_root: None,
         }
     }
 }

@@ -5,8 +5,13 @@ use std::process::Stdio;
 use anyhow::{Context, Result, bail};
 
 use super::config::{RemoteProbe, RemoteTarget};
-use super::specs::{REMOTE_PROVIDER_SPECS, RemoteOs, validate_remote_rel_path};
-use super::ssh::{build_ssh_command, sh_single_quote};
+use super::specs::{
+    REMOTE_PROVIDER_SPECS, RemoteOs, validate_remote_any_path, validate_remote_binary_path,
+    validate_remote_extra_dir, validate_remote_home_path,
+};
+use super::ssh::{
+    REMOTE_PROBE_PATH_LINE, build_remote_shell_arg, build_ssh_command, sh_single_quote,
+};
 use crate::filter::ProviderKind;
 
 pub(super) const PROBE_BEGIN: &str = "___SCRIBER_PROBE_BEGIN___";
@@ -18,12 +23,21 @@ pub(super) const MANIFEST_END: &str = "___SCRIBER_MANIFEST_END___";
 /// machine ID, `$HOME`, tool availability, and the exact NUL-delimited file
 /// manifest for every enabled provider.
 pub fn probe_remote(target: &RemoteTarget) -> Result<RemoteProbe> {
-    let script = build_probe_script(&target.providers, &target.extra_dirs)?;
+    let remote_home_override = match target.remote_home.as_deref() {
+        Some(h) => Some(validate_remote_home_path(h)?),
+        None => None,
+    };
+    let script = build_probe_script(
+        &target.providers,
+        &target.extra_dirs,
+        remote_home_override.as_deref(),
+    )?;
+    let shell_arg = build_remote_shell_arg(target)?;
 
     let mut cmd = build_ssh_command(target);
     cmd.arg("--")
         .arg(&target.ssh_target)
-        .arg("sh -s")
+        .arg(&shell_arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -55,8 +69,12 @@ pub fn probe_remote(target: &RemoteTarget) -> Result<RemoteProbe> {
 pub(super) fn build_probe_script(
     filter_providers: &[ProviderKind],
     extra_dirs: &BTreeMap<String, Vec<String>>,
+    remote_home_override: Option<&str>,
 ) -> Result<String> {
     let mut s = String::from("set +e\n");
+    if let Some(rh) = remote_home_override {
+        s.push_str(&format!("HOME={}\nexport HOME\n", sh_single_quote(rh)));
+    }
     s.push_str(&format!("printf '%s\\n' '{PROBE_BEGIN}'\n"));
     s.push_str("OS_NAME=$(uname -s 2>/dev/null || echo Unknown)\n");
     s.push_str("printf 'OS=%s\\n' \"$OS_NAME\"\n");
@@ -75,9 +93,15 @@ elif [ "$OS_NAME" = "Darwin" ] && command -v ioreg >/dev/null 2>&1; then
   MID=$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | awk -F'"' '/IOPlatformUUID/{print $4; exit}')
 fi
 printf 'MACHINE_ID=%s\n' "$MID"
-PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:$HOME/.cargo/bin:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:$PATH"
+# Probe rsync BEFORE augmenting PATH so HAS_RSYNC reflects the exact PATH that
+# `rsync` / `sudo -n -u <user> -H rsync` actually runs under (falls back cleanly
+# to the SSH stream when rsync lives only in a user-local profile).
 if command -v rsync >/dev/null 2>&1; then printf 'HAS_RSYNC=1\n'; else printf 'HAS_RSYNC=0\n'; fi
-if command -v sqlite3 >/dev/null 2>&1; then printf 'HAS_SQLITE3=1\n'; else printf 'HAS_SQLITE3=0\n'; fi
+"#,
+    );
+    s.push_str(REMOTE_PROBE_PATH_LINE);
+    s.push_str(
+        r#"if command -v sqlite3 >/dev/null 2>&1; then printf 'HAS_SQLITE3=1\n'; else printf 'HAS_SQLITE3=0\n'; fi
 SCRIBER_BIN=$(command -v scriber 2>/dev/null || true)
 printf 'SCRIBER_BIN=%s\n' "$SCRIBER_BIN"
 "#,
@@ -92,9 +116,16 @@ printf 'SCRIBER_BIN=%s\n' "$SCRIBER_BIN"
   prov="$1"
   root="$2"
   shift 2
-  [ -d "$root" ] || return 0
+  if [ ! -d "$root" ]; then
+    [ -e "$root" ] && printf 'ROOT_ERR\t%s\0' "$prov"
+    return 0
+  fi
+  if [ ! -r "$root" ] || [ ! -x "$root" ]; then
+    printf 'ROOT_ERR\t%s\0' "$prov"
+    return 0
+  fi
   tmp_out=$(mktemp)
-  find "$root" -type f "$@" -print >"$tmp_out" 2>/dev/null
+  find -H "$root" -type f "$@" -print >"$tmp_out" 2>/dev/null
   rc=$?
   while IFS= read -r f; do
     f="${f#./}"
@@ -119,7 +150,7 @@ emit_find_aider() {
   [ -d "$root" ] || return 0
   emit_file aider "$root/.aider.chat.history.md"
   tmp_out=$(mktemp)
-  find "$root" -mindepth 1 -maxdepth 6 '(' -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name dist -o -name build -o -name .next -o -name .cache -o -name vendor ')' -prune -o -type f -name '.aider.chat.history.md' -print >"$tmp_out" 2>/dev/null
+  find -H "$root" -mindepth 1 -maxdepth 6 '(' -name .git -o -name node_modules -o -name target -o -name .venv -o -name venv -o -name dist -o -name build -o -name .next -o -name .cache -o -name vendor ')' -prune -o -type f -name '.aider.chat.history.md' -print >"$tmp_out" 2>/dev/null
   rc=$?
   while IFS= read -r f; do
     f="${f#./}"
@@ -271,7 +302,18 @@ done
         s.push_str("emit_file aider '.aider.chat.history.md'\n");
     }
 
-    // Extra user-configured directories relative to remote `$HOME`.
+    append_extra_dir_probes(&mut s, filter_providers, extra_dirs)?;
+
+    s.push_str(&format!("printf '\\n%s\\n' '{MANIFEST_END}'\n"));
+    s.push_str(&format!("printf '%s\\n' '{PROBE_END}'\n"));
+    Ok(s)
+}
+
+fn append_extra_dir_probes(
+    s: &mut String,
+    filter_providers: &[ProviderKind],
+    extra_dirs: &BTreeMap<String, Vec<String>>,
+) -> Result<()> {
     for (prov_id, dirs) in extra_dirs {
         let Some(kind) = ProviderKind::ALL
             .iter()
@@ -280,25 +322,31 @@ done
         else {
             bail!("unknown provider {prov_id:?} in extra_dirs");
         };
-        if !want(kind) {
+        if !filter_providers.is_empty() && !filter_providers.contains(&kind) {
             continue;
         }
         for dir in dirs {
-            let clean = validate_remote_rel_path(dir)?;
+            let clean = validate_remote_extra_dir(dir)?;
             let escaped = sh_single_quote(&clean);
             if kind == ProviderKind::Aider {
                 s.push_str(&format!("emit_find_aider {escaped}\n"));
+            } else if kind == ProviderKind::Antigravity {
+                let db = sh_single_quote(&format!("{clean}/conversation_summaries.db"));
+                let wal = sh_single_quote(&format!("{clean}/conversation_summaries.db-wal"));
+                let brain = sh_single_quote(&format!("{clean}/brain"));
+                s.push_str(&format!("emit_file antigravity {db}\n"));
+                s.push_str(&format!("emit_file antigravity {wal}\n"));
+                s.push_str(&format!(
+                    "emit_find antigravity {brain} -path '*/.system_generated/logs/transcript.jsonl'\n"
+                ));
             } else {
                 s.push_str(&format!(
-                    "emit_find {prov_id} {escaped} '(' -name '*.jsonl' -o -name '*.jsonl.zst' -o -name '*.json' -o -name '*.db' -o -name '*.db-wal' ')'\n"
+                    "emit_find {prov_id} {escaped} '(' -name '*.jsonl' -o -name '*.jsonl.zst' -o -name '*.json' -o -name '*.db' -o -name '*.db-wal' -o -name '*.vscdb' -o -name '*.vscdb-wal' -o -name '*.sqlite3' -o -name '*.sqlite3-wal' ')'\n"
                 ));
             }
         }
     }
-
-    s.push_str(&format!("printf '\\n%s\\n' '{MANIFEST_END}'\n"));
-    s.push_str(&format!("printf '%s\\n' '{PROBE_END}'\n"));
-    Ok(s)
+    Ok(())
 }
 
 /// Parse the sentinel-delimited probe stdout into a validated [`RemoteProbe`].
@@ -351,7 +399,9 @@ pub fn parse_probe_output(
             "MACHINE_ID" if !v.is_empty() => machine_id = Some(v.to_ascii_lowercase()),
             "HAS_RSYNC" => has_rsync = v == "1",
             "HAS_SQLITE3" => has_sqlite3 = v == "1",
-            "SCRIBER_BIN" if !v.is_empty() => remote_scriber_bin = Some(v.to_string()),
+            "SCRIBER_BIN" if !v.is_empty() && validate_remote_binary_path(v).is_ok() => {
+                remote_scriber_bin = Some(v.to_string());
+            }
             _ => {}
         }
     }
@@ -373,7 +423,7 @@ pub fn parse_probe_output(
             .collect();
         if let Some(extras) = extra_dirs.get(spec.kind.id()) {
             for e in extras {
-                if let Ok(clean) = validate_remote_rel_path(e) {
+                if let Ok(clean) = validate_remote_extra_dir(e) {
                     roots.push(clean);
                 }
             }
@@ -381,6 +431,8 @@ pub fn parse_probe_output(
         allowed_roots.insert(spec.kind.id(), roots);
     }
 
+    let home_prefix = home.trim_end_matches('/');
+    let mut seen_canonical: BTreeSet<(String, String)> = BTreeSet::new();
     let mut files_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut errored_providers: BTreeSet<String> = BTreeSet::new();
     for entry in manifest_bytes.split(|&b| b == 0) {
@@ -402,13 +454,21 @@ pub fn parse_probe_output(
         let Some(roots) = allowed_roots.get(prov) else {
             continue;
         };
-        let Ok(rel) = validate_remote_rel_path(raw_rel) else {
+        let Ok(rel) = validate_remote_any_path(raw_rel) else {
             continue;
         };
         let under_allowed = roots
             .iter()
             .any(|root| rel == *root || rel.starts_with(&format!("{root}/")));
         if !under_allowed {
+            continue;
+        }
+        let canonical_abs = if rel.starts_with('/') {
+            rel.clone()
+        } else {
+            format!("{home_prefix}/{rel}")
+        };
+        if !seen_canonical.insert((prov.to_string(), canonical_abs)) {
             continue;
         }
         files_by_provider

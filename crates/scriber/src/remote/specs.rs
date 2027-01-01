@@ -379,13 +379,116 @@ pub(super) fn validate_remote_binary_path(bin: &str) -> Result<()> {
                 || b.is_ascii_whitespace()
                 || matches!(
                     b,
-                    b';' | b'|' | b'&' | b'`' | b'$' | b'\'' | b'"' | b'\\' | b'(' | b')'
+                    b';' | b'|'
+                        | b'&'
+                        | b'`'
+                        | b'$'
+                        | b'\''
+                        | b'"'
+                        | b'\\'
+                        | b'('
+                        | b')'
+                        | b'<'
+                        | b'>'
+                        | b'*'
+                        | b'#'
                 )
         })
     {
         bail!("invalid remote_scriber_bin {bin:?}");
     }
     Ok(())
+}
+
+/// Validate a POSIX username passed to `sudo -n -u <user>`.
+pub fn validate_remote_username(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        bail!("invalid sudo_user {raw:?}: must be non-empty without surrounding whitespace");
+    }
+    if trimmed.len() > 32 {
+        bail!("invalid sudo_user {raw:?}: exceeds 32 characters");
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0] == b'_') {
+        bail!("invalid sudo_user {raw:?}: must start with a lowercase letter or '_'");
+    }
+    if trimmed.ends_with('-') || trimmed.contains("..") {
+        bail!("invalid sudo_user {raw:?}: invalid username syntax");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!("invalid sudo_user {raw:?}: contains disallowed characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a remote `$HOME` override (strict: no whitespace, shell
+/// metacharacters, or rsync glob characters since `remote_home` is passed in
+/// `rsync host:<home>/`).
+pub fn validate_remote_home_path(raw: &str) -> Result<String> {
+    let clean = validate_remote_abs_path(raw)?;
+    if clean.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b';' | b'|'
+                    | b'&'
+                    | b'`'
+                    | b'$'
+                    | b'\''
+                    | b'"'
+                    | b'('
+                    | b')'
+                    | b'<'
+                    | b'>'
+                    | b'*'
+                    | b'?'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'~'
+                    | b'#'
+            )
+    }) {
+        bail!("remote_home {raw:?} contains forbidden whitespace, glob, or shell characters");
+    }
+    Ok(clean)
+}
+
+/// Validate a clean remote absolute path (starts with `/`, non-root, no `..`,
+/// no control characters or backslashes). Allows spaces and normal punctuation
+/// in directory/file names (paths are always transferred NUL-delimited via
+/// `rsync --files-from=- -0` or single-quoted in `sh`).
+pub fn validate_remote_abs_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        bail!("remote absolute path {raw:?} must be a non-root path starting with '/'");
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b == b'\\') {
+        bail!("remote absolute path {raw:?} contains forbidden characters");
+    }
+    let mut parts = Vec::new();
+    for (idx, comp) in Path::new(trimmed).components().enumerate() {
+        match (idx, comp) {
+            (0, Component::RootDir) => {}
+            (_, Component::Normal(s)) => {
+                let s = s.to_str().context("non-UTF-8 remote path")?;
+                if s == "." || s == ".." {
+                    bail!("remote absolute path {raw:?} must not contain traversal segments");
+                }
+                parts.push(s);
+            }
+            _ => bail!("remote absolute path {raw:?} must be a clean absolute path"),
+        }
+    }
+    if parts.is_empty() {
+        bail!("remote absolute path {raw:?} must not be filesystem root '/'");
+    }
+    Ok(format!("/{}", parts.join("/")))
 }
 
 /// Validate that a remote relative path contains only normal components (no
@@ -418,7 +521,51 @@ pub fn validate_remote_rel_path(raw: &str) -> Result<String> {
     if parts.is_empty() {
         bail!("remote path {raw:?} must not be empty");
     }
+    if parts[0].eq_ignore_ascii_case(".scriber-abs") {
+        bail!("remote relative path {raw:?} uses reserved prefix '.scriber-abs'");
+    }
     Ok(parts.join("/"))
+}
+
+/// Validate a configured `extra_dirs` entry: accepts `$HOME`-relative paths,
+/// `~/...` paths (normalized to `$HOME`-relative), or clean absolute paths
+/// (e.g. `/var/lib/omp-factory/.omp/agent/sessions-factory`).
+pub fn validate_remote_extra_dir(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return validate_remote_rel_path(rest);
+    }
+    if trimmed == "~" {
+        bail!("remote extra_dir '~' must specify a subdirectory");
+    }
+    if trimmed.starts_with('/') {
+        return validate_remote_abs_path(trimmed);
+    }
+    validate_remote_rel_path(trimmed)
+}
+
+/// Validate a remote path emitted by probe or configured in `extra_dirs`,
+/// accepting either a clean `$HOME`-relative path or a clean absolute path.
+pub(super) fn validate_remote_any_path(raw: &str) -> Result<String> {
+    if raw.trim().starts_with('/') {
+        validate_remote_abs_path(raw)
+    } else {
+        validate_remote_rel_path(raw)
+    }
+}
+
+/// Map a validated remote path (either `$HOME`-relative or absolute `/...`) to
+/// its safe relative path inside the local mirror directory. Absolute remote
+/// paths live under `.scriber-abs/<path>` so they can never escape or collide
+/// with `$HOME`-relative mirrors.
+pub(super) fn remote_path_to_mirror_rel(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') {
+        let abs = validate_remote_abs_path(trimmed)?;
+        Ok(format!(".scriber-abs/{}", abs.trim_start_matches('/')))
+    } else {
+        validate_remote_extra_dir(trimmed)
+    }
 }
 
 pub(super) fn is_sqlite_file(rel_path: &str) -> bool {

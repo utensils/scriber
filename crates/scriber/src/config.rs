@@ -97,6 +97,15 @@ impl SourceConfig {
             paths.session_dirs.sort();
             paths.session_dirs.dedup();
         }
+        if !self.projects.is_empty() {
+            let mut expanded = BTreeMap::new();
+            for (k, v) in std::mem::take(&mut self.projects) {
+                let ek = expand_home_prefix(&k)?;
+                let ev = expand_home_prefix(&v)?;
+                expanded.insert(ek, ev);
+            }
+            self.projects = expanded;
+        }
         if let Some(budget) = self.monthly_budget_usd
             && (!budget.is_finite() || budget <= 0.0)
         {
@@ -141,6 +150,29 @@ impl SourceConfig {
             .push(PathBuf::from(path));
         self.resolve(&std::env::current_dir()?)
     }
+}
+
+/// Stable deterministic fingerprint of the active `config.json` `projects`
+/// override map (`""` when empty). Stored in SQLite `meta('project_overrides_fp')`
+/// so adding or editing custom worktree/project rules automatically re-normalizes
+/// retained sessions on the next index open.
+pub(crate) fn active_project_overrides_fingerprint() -> String {
+    let Ok(cfg) = source_config() else {
+        return String::new();
+    };
+    if cfg.projects.is_empty() {
+        return String::new();
+    }
+    serde_json::to_string(&cfg.projects).unwrap_or_default()
+}
+
+fn expand_home_prefix(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = dirs::home_dir().context("could not find home directory")?;
+        return Ok(format!("{}/{rest}", home.display()));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Default configuration is `$SCRIBER_CONFIG` or `<state directory>/config.json`.

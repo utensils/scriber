@@ -1,6 +1,6 @@
 # Index schema
 
-The SQLite index at `~/.scriber/index.db`. **Schema version: 14.**
+The SQLite index at `~/.scriber/index.db`. **Schema version: 15.**
 
 ::: warning Not a stable surface
 Table and column names may change between releases. Use `scriber <cmd> --json`
@@ -54,9 +54,10 @@ Fork ancestry does not merge Codex billing identities.
 | `raw_cwd`                                                    | TEXT              | Original working directory recorded in the transcript before canonical repo resolution.                                                                                                                                                                                         |
 | `worktree_name`                                              | TEXT              | Linked or ephemeral git worktree name (NULL for main checkouts).                                                                                                                                                                                                                |
 | `repo_remote`                                                | TEXT              | Normalized git `origin` remote (`owner/repo`) when available.                                                                                                                                                                                                                   |
+| `base_project_name`                                          | TEXT              | Pre-override canonical project path when a `config.json` `projects` override is active (NULL otherwise), allowing overrides to be retargeted or removed losslessly.                                                                                                             |
 | `cache_write_backfill_fp`                                    | TEXT              | Last `(size, mtime)` fingerprint attempted for legacy cache-write coverage backfill.                                                                                                                                                                                            |
 | `host`                                                       | TEXT              | Host label (`''` sentinel for local machine, resolved to `local_host` at query time; remote host label such as `hal9000` or `plato`).                                                                                                                                           |
-| `superseded_by`                                              | INTEGER           | Points to the canonical `sessions.id` when an older/smaller copy of the same Codex rollout is superseded (NULL for active rows).                                                                                                                                                |
+| `superseded_by`                                              | INTEGER           | Points to the canonical `sessions.id` when an older/smaller copy of a Codex rollout or a cross-source/multi-host duplicate transcript is superseded (NULL for active rows).                                                                                                     |
 | `is_usage_primary`                                           | INTEGER           | `1` for every active non-Codex row and the primary copy of each Codex rollout; `0` for superseded or duplicate-rank copies.                                                                                                                                                     |
 | `logical_session_key`                                        | TEXT              | Precomputed provider-scoped logical key (`provider\x1f<parent_or_session_or_path>`), trigger-maintained (`trg_sessions_lsk_*`).                                                                                                                                                 |
 | `total_cost_usd`, `total_*_tokens`, `cw_*`, `models_summary` | REAL / INT / TEXT | Trigger-maintained per-session rollups (`trg_tu_ai`/`au`/`ad`) backed by `token_usage`, verifiable with `sync --status --deep` and repairable non-destructively with `sync --repair-rollups`.                                                                                   |
@@ -209,7 +210,7 @@ the `porter` stemmer (`migrat` matches `migration`, `migrated`, `migrates`).
 
 ### Read vs. write trade-off
 
-Schema v14 is intentionally read-optimized: targeted covering and composite
+Schema v15 is intentionally read-optimized: targeted covering and composite
 indexes plus trigger-maintained per-session rollups (`trg_tu_ai` incremental
 insert, `trg_tu_au`/`trg_tu_ad` update/delete) add ~32%–45% bulk cold-ingest
 overhead (52 ms → 69 ms on 500 3-model sessions) and ~1.6% live-page growth on

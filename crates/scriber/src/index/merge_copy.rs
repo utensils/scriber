@@ -12,6 +12,7 @@ use super::types::MergeReport;
 pub(super) struct SrcSession {
     pub(super) id: i64,
     pub(super) project_name: String,
+    pub(super) base_project_name: Option<String>,
     pub(super) file_path: String,
     pub(super) file_size: i64,
     pub(super) file_mtime: i64,
@@ -134,7 +135,7 @@ pub(super) fn inspect_merge_source(
         "SELECT id, project_name, file_path, file_size, file_mtime,
                 session_id, {}, first_timestamp, last_timestamp,
                 duration_ms, message_count, model, indexed_at,
-                {provider_expr}, {}, {}, {}, {}, {}, {}, {host_expr}, {present_expr}
+                {provider_expr}, {}, {}, {}, {}, {}, {}, {host_expr}, {present_expr}, {}
          FROM sessions {superseded_where}
          ORDER BY id ASC",
         col_or_null("parent_session_id"),
@@ -144,6 +145,7 @@ pub(super) fn inspect_merge_source(
         col_or_null("source_key"),
         col_or_null("raw_cwd"),
         col_or_null("worktree_name"),
+        col_or_null("base_project_name"),
     );
     let src_has_cost_source = src_tu_cols.contains("cost_source");
     let tu_cost_source_expr = if src_has_cost_source {
@@ -247,6 +249,7 @@ pub(super) fn load_source_sessions(
                 repo_remote: src_remotes.get(&id).cloned().flatten(),
                 host: r.get::<_, String>(20)?,
                 present_on_disk: r.get::<_, i64>(21)? != 0,
+                base_project_name: r.get(22)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

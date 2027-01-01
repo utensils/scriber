@@ -519,10 +519,48 @@ fn summary_json_plan_api_is_byte_compatible_with_default() {
     // Explicitly passing `--plan api` must not change the JSON shape — that's
     // the backward-compat contract for users who never set the flag.
     let home = fixture_home();
+    // Prime the index first so both reads see the exact same checkpointed DB
+    // footprint in `database.{size_bytes,wal_bytes}`.
+    let prime = run(home.path(), &["sync"]);
+    assert!(prime.status.success(), "stderr: {}", stderr_of(&prime));
     let default = run(home.path(), &["stats", "--json"]);
     let explicit = run(home.path(), &["stats", "--json", "--plan", "api"]);
     assert!(default.status.success() && explicit.status.success());
     assert_eq!(stdout_of(&default), stdout_of(&explicit));
+
+    // Verify `database` metadata appears in both `stats` and `sync --status`.
+    let stats_json = json_of(&default);
+    assert!(
+        stats_json["database"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("index.db"))
+    );
+    assert!(stats_json["database"]["size_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(stats_json["database"]["schema_version"].as_i64(), Some(15));
+
+    let stats_human = run(home.path(), &["stats"]);
+    assert!(stats_human.status.success());
+    let stats_out = stdout_of(&stats_human);
+    assert!(
+        stats_out.contains("Index:") && stats_out.contains("index.db"),
+        "expected Index path/size footer in `scriber stats`:\n{stats_out}"
+    );
+
+    let status_json_out = run(home.path(), &["sync", "--status", "--json"]);
+    assert!(status_json_out.status.success());
+    let status_json = json_of(&status_json_out);
+    assert!(
+        status_json["database"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("index.db"))
+    );
+    let status_human = run(home.path(), &["sync", "--status"]);
+    assert!(status_human.status.success());
+    let status_out = stdout_of(&status_human);
+    assert!(
+        status_out.contains("Database:") && status_out.contains("index.db"),
+        "expected Database path/size line in `scriber sync --status`:\n{status_out}"
+    );
 }
 
 #[test]

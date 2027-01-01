@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::store::decode_project_name;
 
-pub(super) fn matches_override(path: &str, pattern: &str) -> bool {
+pub(crate) fn matches_override(path: &str, pattern: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix('*') {
         path.starts_with(prefix)
     } else {
@@ -10,16 +10,25 @@ pub(super) fn matches_override(path: &str, pattern: &str) -> bool {
     }
 }
 
+fn is_container_work_wt(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/work/")?;
+    let mut parts = rest.split('/').filter(|s| !s.is_empty());
+    let seg = parts.next()?;
+    let wt = parts.next()?;
+    (seg != "wt" && wt == "wt").then_some(seg)
+}
+
 pub fn looks_like_ephemeral_worktree_path(path: &str) -> bool {
     path.contains("/.claude/worktrees/")
         || path.contains("/.codex/worktrees/")
         || path.contains("/.omp/wt/")
         || path.contains("/worktrees/")
+        || is_container_work_wt(path).is_some()
         || path.starts_with("/private/tmp/claude-")
         || path.starts_with("/tmp/claude-")
 }
 
-pub(super) fn extract_worktree_label(path: &str) -> Option<String> {
+pub(crate) fn extract_worktree_label(path: &str) -> Option<String> {
     if let Some((_, rest)) = path.split_once("/.claude/worktrees/") {
         return rest
             .split('/')
@@ -50,6 +59,9 @@ pub(super) fn extract_worktree_label(path: &str) -> Option<String> {
             [wt] => Some((*wt).to_string()),
             _ => None,
         };
+    }
+    if let Some(seg) = is_container_work_wt(path) {
+        return Some(seg.to_string());
     }
     None
 }

@@ -1,6 +1,6 @@
 # `scriber stats`
 
-Activity summary and engineering telemetry — consolidating overall summary, tool call frequencies, hot modified files, linked GitHub PRs, per-turn timing percentiles, usage timelines, and recent activity into one command.
+Activity summary and engineering telemetry — consolidating overall summary (including index database path, on-disk size, and schema version), tool call frequencies, hot modified files, linked GitHub PRs, per-turn timing percentiles, usage timelines, and recent activity into one command.
 
 ## Usage
 

@@ -430,7 +430,7 @@ fn cost_json_has_no_totals_object() {
 #[test]
 fn sync_repair_rollups_fixes_drift_non_destructively_via_cli() {
     let home = fixture_home();
-    // Initial sync populates the v14 index.
+    // Initial sync populates the v15 index.
     let init = run(home.path(), &["sync", "--local-only"]);
     assert!(init.status.success());
 

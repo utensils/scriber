@@ -208,7 +208,7 @@ fn probe_script_executes_end_to_end_for_multiple_aider_repos_and_omp() {
     );
     extras.insert("omp".to_string(), vec!["extra-omp".to_string()]);
 
-    let script = probe::build_probe_script(&[], &extras).unwrap();
+    let script = probe::build_probe_script(&[], &extras, None).unwrap();
     assert!(script.contains(".aws/amazonq/data.sqlite3-wal"));
     assert!(script.contains(".local/share/amazon-q/data.sqlite3-wal"));
     assert!(script.contains("Library/Application Support/amazon-q/data.sqlite3-wal"));
@@ -257,4 +257,236 @@ fn probe_script_executes_end_to_end_for_multiple_aider_repos_and_omp() {
     assert!(projects.contains(&"~/Projects/repo-a"), "{projects:?}");
     assert!(projects.contains(&"~/Projects/repo-b"), "{projects:?}");
     assert!(projects.contains(&"~/build"), "{projects:?}");
+}
+
+#[test]
+fn validate_remote_username_blocks_injection() {
+    assert_eq!(
+        validate_remote_username("omp-factory").unwrap(),
+        "omp-factory"
+    );
+    assert_eq!(validate_remote_username("_svc.1").unwrap(), "_svc.1");
+    assert!(validate_remote_username("").is_err());
+    assert!(validate_remote_username("-root").is_err());
+    assert!(validate_remote_username("omp-").is_err());
+    assert!(validate_remote_username("root;id").is_err());
+    assert!(validate_remote_username("user name").is_err());
+    assert!(validate_remote_username("a..b").is_err());
+    assert!(validate_remote_username("Upper").is_err());
+    assert!(validate_remote_username(&"a".repeat(33)).is_err());
+}
+
+#[test]
+fn validate_remote_extra_dir_supports_relative_tilde_and_absolute() {
+    assert_eq!(
+        validate_remote_extra_dir("./.omp/agent/sessions-factory/").unwrap(),
+        ".omp/agent/sessions-factory"
+    );
+    assert_eq!(
+        validate_remote_extra_dir("~/.omp/agent/sessions-factory/").unwrap(),
+        ".omp/agent/sessions-factory"
+    );
+    assert_eq!(
+        validate_remote_extra_dir("/var/lib/omp-factory/.omp/agent/sessions-factory/").unwrap(),
+        "/var/lib/omp-factory/.omp/agent/sessions-factory"
+    );
+    assert!(validate_remote_extra_dir("/").is_err());
+    assert!(validate_remote_extra_dir("~").is_err());
+    assert!(validate_remote_extra_dir("/var/lib/../etc").is_err());
+    assert!(validate_remote_extra_dir(".scriber-abs/foo").is_err());
+    assert!(validate_remote_extra_dir(".Scriber-Abs/foo").is_err());
+    // Absolute extra_dirs / discovered files allow spaces (transferred via NUL-delimited files-from / single quotes).
+    assert_eq!(
+        validate_remote_abs_path("/srv/omp/--My Project--/a.jsonl").unwrap(),
+        "/srv/omp/--My Project--/a.jsonl"
+    );
+    // `remote_home` is strictly validated against whitespace and shell metacharacters.
+    assert!(validate_remote_home_path("/var/lib/omp factory").is_err());
+    assert!(validate_remote_home_path("/var/lib/$(id)").is_err());
+    assert!(validate_remote_home_path("/var/lib/a;id").is_err());
+    assert_eq!(
+        validate_remote_home_path("/var/lib/omp-factory/").unwrap(),
+        "/var/lib/omp-factory"
+    );
+}
+
+#[test]
+fn parse_probe_output_rejects_malicious_scriber_bin_and_dedups_overlapping_abs_paths() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(format!("{PROBE_BEGIN}\n").as_bytes());
+    raw.extend_from_slice(
+        b"OS=Linux\nHOSTNAME=loader-dev\nUSER=omp-factory\nHOME=/var/lib/omp-factory\nMACHINE_ID=abc123\nHAS_RSYNC=1\nHAS_SQLITE3=1\nSCRIBER_BIN=/usr/bin/scriber;rm -rf /\n",
+    );
+    raw.extend_from_slice(format!("{MANIFEST_BEGIN}\n").as_bytes());
+    raw.extend_from_slice(b"omp\t.omp/agent/sessions/s1.jsonl\0");
+    raw.extend_from_slice(b"omp\t/var/lib/omp-factory/.omp/agent/sessions/s1.jsonl\0");
+    raw.extend_from_slice(format!("\n{MANIFEST_END}\n{PROBE_END}\n").as_bytes());
+
+    let mut extras = BTreeMap::new();
+    extras.insert(
+        "omp".to_string(),
+        vec!["/var/lib/omp-factory/.omp/agent/sessions".to_string()],
+    );
+    let parsed = parse_probe_output(&raw, &[], &extras).unwrap();
+    assert!(
+        parsed.remote_scriber_bin.is_none(),
+        "malicious SCRIBER_BIN from remote probe must be discarded"
+    );
+    assert_eq!(
+        parsed.files_by_provider.get("omp").unwrap(),
+        &vec![".omp/agent/sessions/s1.jsonl".to_string()],
+        "overlapping absolute extra_dir path under $HOME must not be mirrored twice"
+    );
+}
+
+#[test]
+fn remotes_config_validates_sudo_user_remote_home_and_extra_dirs() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("remotes.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{
+          "local_host": "halcyon",
+          "remotes": {
+            "loader-dev": {
+              "ssh": "loader-dev",
+              "sudo_user": "omp-factory",
+              "remote_home": "/var/lib/omp-factory/",
+              "extra_dirs": {
+                "omp": ["~/.omp/agent/sessions-factory/", "/srv/extra-omp/"],
+                "antigravity": [".omp/antigravity-cli/gemini/hash/antigravity-cli"]
+              },
+              "auto_sync": true
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let cfg = RemotesConfig::load(&cfg_path).unwrap();
+    let host = cfg.remotes.get("loader-dev").unwrap();
+    assert_eq!(host.sudo_user.as_deref(), Some("omp-factory"));
+    assert_eq!(host.remote_home.as_deref(), Some("/var/lib/omp-factory"));
+    assert_eq!(
+        host.extra_dirs.get("omp").unwrap(),
+        &vec![
+            ".omp/agent/sessions-factory".to_string(),
+            "/srv/extra-omp".to_string()
+        ]
+    );
+    let target = cfg.resolve_target("loader-dev").unwrap();
+    assert_eq!(target.sudo_user.as_deref(), Some("omp-factory"));
+    assert_eq!(target.remote_home.as_deref(), Some("/var/lib/omp-factory"));
+    assert_eq!(
+        ssh::build_remote_shell_arg(&target).unwrap(),
+        "sudo -n -u omp-factory -H sh -s"
+    );
+    assert_eq!(
+        ssh::build_rsync_path_arg(&target).unwrap().as_deref(),
+        Some("sudo -n -u omp-factory -H rsync")
+    );
+}
+
+#[test]
+fn probe_and_mirror_support_remote_home_absolute_extra_dirs_and_custom_antigravity() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let fake_home = tmp.path().join("service-home");
+    let abs_omp = tmp.path().join("external-omp");
+    let ag_extra = fake_home.join(".omp/antigravity-cli/custom");
+    let ag_logs =
+        ag_extra.join("brain/11111111-2222-3333-4444-555555555555/.system_generated/logs");
+    let ag_cfg = ag_extra.join("config");
+    std::fs::create_dir_all(&abs_omp).unwrap();
+    std::fs::create_dir_all(&ag_logs).unwrap();
+    std::fs::create_dir_all(&ag_cfg).unwrap();
+    std::fs::write(abs_omp.join("sess.jsonl"), "{}\n").unwrap();
+    let custom_cursor = tmp.path().join("custom-cursor");
+    std::fs::create_dir_all(&custom_cursor).unwrap();
+    std::fs::write(custom_cursor.join("state.vscdb"), b"sqlite").unwrap();
+    std::fs::write(custom_cursor.join("state.vscdb-wal"), b"wal").unwrap();
+    std::fs::write(custom_cursor.join("data.sqlite3"), b"sqlite").unwrap();
+    std::fs::write(custom_cursor.join("data.sqlite3-wal"), b"wal").unwrap();
+    std::fs::write(ag_extra.join("conversation_summaries.db"), b"sqlite").unwrap();
+    std::fs::write(ag_logs.join("transcript.jsonl"), "{}\n").unwrap();
+    // Must be skipped by the narrow antigravity extra_dir filter:
+    std::fs::write(ag_logs.join("transcript_full.jsonl"), "{}\n").unwrap();
+    std::fs::write(ag_cfg.join("config.json"), "{}\n").unwrap();
+
+    let abs_omp_str = abs_omp.to_string_lossy().into_owned();
+    let custom_cursor_str = custom_cursor.to_string_lossy().into_owned();
+    let mut extras = BTreeMap::new();
+    extras.insert("omp".to_string(), vec![abs_omp_str.clone()]);
+    extras.insert("cursor".to_string(), vec![custom_cursor_str.clone()]);
+    extras.insert(
+        "antigravity".to_string(),
+        vec![".omp/antigravity-cli/custom".to_string()],
+    );
+
+    let fake_home_str = fake_home.to_string_lossy().into_owned();
+    let script = probe::build_probe_script(&[], &extras, Some(&fake_home_str)).unwrap();
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .env("HOME", "/nonexistent-default-home")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "probe failed: {:?}", out);
+    let parsed = parse_probe_output(&out.stdout, &[], &extras).unwrap();
+    assert_eq!(parsed.home, fake_home_str);
+    assert_eq!(
+        parsed.files_by_provider.get("omp").unwrap(),
+        &vec![format!("{abs_omp_str}/sess.jsonl")]
+    );
+    let cursor_files = parsed.files_by_provider.get("cursor").unwrap();
+    for suffix in [
+        "state.vscdb",
+        "state.vscdb-wal",
+        "data.sqlite3",
+        "data.sqlite3-wal",
+    ] {
+        assert!(
+            cursor_files.iter().any(|p| p.ends_with(suffix)),
+            "expected {suffix} in {cursor_files:?}"
+        );
+    }
+    let ag_files = parsed.files_by_provider.get("antigravity").unwrap();
+    assert!(
+        ag_files
+            .iter()
+            .any(|p| p.ends_with("conversation_summaries.db")),
+        "{ag_files:?}"
+    );
+    assert!(
+        ag_files.iter().any(|p| p.ends_with("transcript.jsonl")),
+        "{ag_files:?}"
+    );
+    assert!(
+        !ag_files
+            .iter()
+            .any(|p| p.ends_with("transcript_full.jsonl") || p.ends_with("config.json")),
+        "antigravity extra_dir must ignore transcript_full.jsonl and config.json: {ag_files:?}"
+    );
+
+    // Mirror builder must instantiate BOTH omp (from .scriber-abs/...) and
+    // antigravity (from extra_dir even when default .gemini/antigravity-cli is absent).
+    let mirror = tmp.path().join("mirror");
+    let mirrored_abs_omp = mirror
+        .join(".scriber-abs")
+        .join(abs_omp_str.trim_start_matches('/'));
+    std::fs::create_dir_all(&mirrored_abs_omp).unwrap();
+    std::fs::write(mirrored_abs_omp.join("sess.jsonl"), "{}\n").unwrap();
+    let mirrored_ag = mirror.join(".omp/antigravity-cli/custom/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs");
+    std::fs::create_dir_all(&mirrored_ag).unwrap();
+    std::fs::write(mirrored_ag.join("transcript.jsonl"), "{}\n").unwrap();
+
+    let providers = build_mirror_providers(&mirror, RemoteOs::Linux, &extras, &[]).unwrap();
+    let omp = providers
+        .iter()
+        .find(|p| p.id() == "omp")
+        .expect("omp from absolute extra_dir must be enabled");
+    assert_eq!(omp.enumerate().unwrap().len(), 1);
+    let ag = providers
+        .iter()
+        .find(|p| p.id() == "antigravity")
+        .expect("antigravity from extra_dir must be enabled even without default root");
+    assert_eq!(ag.enumerate().unwrap().len(), 1);
 }

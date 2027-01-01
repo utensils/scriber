@@ -7,8 +7,14 @@ use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 
 use super::config::RemoteTarget;
-use super::specs::{REMOTE_PROVIDER_SPECS, RemoteOs, validate_remote_rel_path};
-use super::ssh::{build_rsync_ssh_rsh, build_ssh_command, sh_single_quote};
+use super::specs::{
+    REMOTE_PROVIDER_SPECS, RemoteOs, remote_path_to_mirror_rel, validate_remote_abs_path,
+    validate_remote_rel_path,
+};
+use super::ssh::{
+    REMOTE_PROBE_PATH_LINE, build_remote_shell_arg, build_rsync_path_arg, build_rsync_ssh_rsh,
+    build_ssh_command, sh_single_quote,
+};
 use crate::filter::ProviderKind;
 
 pub(super) struct TransferResult {
@@ -26,24 +32,74 @@ fn local_has_rsync() -> bool {
         .unwrap_or(false)
 }
 
-/// Transfer a validated list of relative file paths from `remote_home` on
-/// `target` into `mirror_dir`. Uses `rsync -tz --files-from=- -0` when both
+/// Partition a mixed list of `$HOME`-relative and absolute remote paths into
+/// `(home_rel_paths, abs_without_leading_slash_paths)`.
+fn partition_remote_paths(paths: &[String]) -> Result<(Vec<String>, Vec<String>)> {
+    let mut rel_paths = Vec::new();
+    let mut abs_rel_paths = Vec::new();
+    for p in paths {
+        if p.starts_with('/') {
+            let clean = validate_remote_abs_path(p)?;
+            abs_rel_paths.push(clean.trim_start_matches('/').to_string());
+        } else {
+            rel_paths.push(validate_remote_rel_path(p)?);
+        }
+    }
+    Ok((rel_paths, abs_rel_paths))
+}
+
+/// Transfer a validated list of remote file paths (`$HOME`-relative and/or
+/// absolute `/...`) from `target` into `mirror_dir` (absolute paths land under
+/// `mirror_dir/.scriber-abs/...`). Uses `rsync -tz --files-from=- -0` when both
 /// sides have `rsync`, falling back to a pure-Rust length-prefixed SSH stream.
 pub(super) fn transfer_files(
     target: &RemoteTarget,
     remote_home: &str,
     remote_has_rsync: bool,
-    rel_paths: &[String],
+    paths: &[String],
     mirror_dir: &Path,
+) -> Result<TransferResult> {
+    let (rel_paths, abs_rel_paths) = partition_remote_paths(paths)?;
+    let mut partial = false;
+    let mut exit_code = Some(0);
+
+    if !rel_paths.is_empty() {
+        let res = transfer_files_batch(
+            target,
+            remote_home,
+            remote_has_rsync,
+            &rel_paths,
+            mirror_dir,
+        )?;
+        if res.partial {
+            partial = true;
+            exit_code = res.exit_code;
+        }
+    }
+    if !abs_rel_paths.is_empty() {
+        let abs_dest = mirror_dir.join(".scriber-abs");
+        std::fs::create_dir_all(&abs_dest)?;
+        let res = transfer_files_batch(target, "/", remote_has_rsync, &abs_rel_paths, &abs_dest)?;
+        if res.partial {
+            partial = true;
+            exit_code = res.exit_code;
+        }
+    }
+    Ok(TransferResult { partial, exit_code })
+}
+
+fn transfer_files_batch(
+    target: &RemoteTarget,
+    remote_base: &str,
+    remote_has_rsync: bool,
+    rel_paths: &[String],
+    dest_dir: &Path,
 ) -> Result<TransferResult> {
     if rel_paths.is_empty() {
         return Ok(TransferResult {
             partial: false,
             exit_code: Some(0),
         });
-    }
-    for rel in rel_paths {
-        validate_remote_rel_path(rel)?;
     }
 
     if remote_has_rsync && local_has_rsync() {
@@ -55,17 +111,21 @@ pub(super) fn transfer_files(
         let remote_spec = format!(
             "{}:{}/",
             target.ssh_target,
-            remote_home.trim_end_matches('/')
+            remote_base.trim_end_matches('/')
         );
-        let mut child = Command::new("rsync")
-            .arg("-tz")
+        let mut cmd = Command::new("rsync");
+        cmd.arg("-tz")
             .arg("--files-from=-")
             .arg("-0")
             .arg("-e")
-            .arg(build_rsync_ssh_rsh(target))
+            .arg(build_rsync_ssh_rsh(target));
+        if let Some(rpath) = build_rsync_path_arg(target)? {
+            cmd.arg("--rsync-path").arg(rpath);
+        }
+        let mut child = cmd
             .arg("--")
             .arg(&remote_spec)
-            .arg(mirror_dir)
+            .arg(dest_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -126,7 +186,7 @@ pub(super) fn transfer_files(
             }
         }
     } else {
-        let partial = transfer_files_ssh_stream(target, remote_home, rel_paths, mirror_dir)?;
+        let partial = transfer_files_ssh_stream(target, remote_base, rel_paths, dest_dir)?;
         Ok(TransferResult {
             partial,
             exit_code: Some(if partial { 23 } else { 0 }),
@@ -180,10 +240,11 @@ fn transfer_files_ssh_stream(
     }
     script.push_str("printf 'END\\n'\n");
 
+    let shell_arg = build_remote_shell_arg(target)?;
     let mut cmd = build_ssh_command(target);
     cmd.arg("--")
         .arg(&target.ssh_target)
-        .arg("sh -s")
+        .arg(&shell_arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -302,18 +363,49 @@ fn transfer_files_ssh_stream(
 pub(super) fn transfer_sqlite_snapshots(
     target: &RemoteTarget,
     remote_home: &str,
-    db_rel_paths: &[String],
+    db_paths: &[String],
     mirror_dir: &Path,
+) -> Result<Vec<String>> {
+    let (rel_paths, abs_rel_paths) = partition_remote_paths(db_paths)?;
+    let mut failed = Vec::new();
+    if !rel_paths.is_empty() {
+        failed.extend(transfer_sqlite_snapshots_batch(
+            target,
+            remote_home,
+            &rel_paths,
+            mirror_dir,
+        )?);
+    }
+    if !abs_rel_paths.is_empty() {
+        let abs_dest = mirror_dir.join(".scriber-abs");
+        std::fs::create_dir_all(&abs_dest)?;
+        for f in transfer_sqlite_snapshots_batch(target, "/", &abs_rel_paths, &abs_dest)? {
+            failed.push(format!("/{f}"));
+        }
+    }
+    Ok(failed)
+}
+
+fn transfer_sqlite_snapshots_batch(
+    target: &RemoteTarget,
+    remote_base: &str,
+    db_rel_paths: &[String],
+    dest_dir: &Path,
 ) -> Result<Vec<String>> {
     if db_rel_paths.is_empty() {
         return Ok(Vec::new());
     }
     let mut script = String::new();
     script.push_str("set +e\n");
-    script.push_str(
-        "PATH=\"$HOME/.local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin:$PATH\"\n",
-    );
-    script.push_str(&format!("cd {} || exit 1\n", sh_single_quote(remote_home)));
+    if let Some(ref custom_home) = target.remote_home {
+        let clean_home = super::specs::validate_remote_home_path(custom_home)?;
+        script.push_str(&format!(
+            "HOME={}; export HOME\n",
+            sh_single_quote(&clean_home)
+        ));
+    }
+    script.push_str(REMOTE_PROBE_PATH_LINE);
+    script.push_str(&format!("cd {} || exit 1\n", sh_single_quote(remote_base)));
     script.push_str("TMPDIR_SNAP=$(mktemp -d)\n");
     script.push_str("trap 'rm -rf \"$TMPDIR_SNAP\"' EXIT\n");
     script.push_str(
@@ -342,10 +434,11 @@ pub(super) fn transfer_sqlite_snapshots(
     }
     script.push_str("printf 'END\\n'\n");
 
+    let shell_arg = build_remote_shell_arg(target)?;
     let mut cmd = build_ssh_command(target);
     cmd.arg("--")
         .arg(&target.ssh_target)
-        .arg("sh -s")
+        .arg(&shell_arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -415,7 +508,7 @@ pub(super) fn transfer_sqlite_snapshots(
                 if !allowed.contains(rel.as_str()) {
                     bail!("remote sent unexpected sqlite path {rel:?}");
                 }
-                let dest = mirror_dir.join(&rel);
+                let dest = dest_dir.join(&rel);
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -506,7 +599,7 @@ pub(super) fn managed_relative_roots(
         }
         if let Some(extras) = extra_dirs.get(spec.kind.id()) {
             for e in extras {
-                if let Ok(clean) = validate_remote_rel_path(e) {
+                if let Ok(clean) = remote_path_to_mirror_rel(e) {
                     roots.push((spec.kind.id().to_string(), clean));
                 }
             }

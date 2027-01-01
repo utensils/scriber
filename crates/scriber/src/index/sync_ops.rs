@@ -5,7 +5,8 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use super::IndexStore;
-use super::helpers::{delete_session_derived, reconcile_codex_copies};
+use super::dedup::reconcile_all_session_copies;
+use super::helpers::delete_session_derived;
 use super::merge::paths_overlap;
 use crate::providers::Provider;
 
@@ -144,7 +145,7 @@ impl IndexStore {
                AND superseded_by NOT IN (SELECT id FROM sessions)",
             [],
         )?;
-        reconcile_codex_copies(&tx)?;
+        reconcile_all_session_copies(&tx)?;
         tx.commit()?;
         Ok(ids.len())
     }
@@ -187,7 +188,7 @@ impl IndexStore {
                AND superseded_by NOT IN (SELECT id FROM sessions)",
             [],
         )?;
-        reconcile_codex_copies(&tx)?;
+        reconcile_all_session_copies(&tx)?;
         tx.commit()?;
         Ok(ids.len())
     }
@@ -341,7 +342,7 @@ impl IndexStore {
                 params![target_host, prefix, slash_prefix],
             )?;
         }
-        reconcile_codex_copies(&tx)?;
+        reconcile_all_session_copies(&tx)?;
         tx.commit()?;
         Ok(updated)
     }

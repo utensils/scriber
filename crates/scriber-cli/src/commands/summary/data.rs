@@ -31,6 +31,7 @@ pub(super) fn run_indexed(
     // `sessions` only ONCE instead of twice.
     let effective_canonical = canonical || !json;
     let data = idx.query_summary_with_options(filter, effective_canonical, json)?;
+    let db_info = idx.db_info()?;
 
     if json {
         let mut out = serde_json::json!({
@@ -72,6 +73,7 @@ pub(super) fn run_indexed(
                     "message_count": r.message_count,
                 })
             }),
+            "database": db_info,
         });
         out.as_object_mut()
             .expect("json! macro produces a JSON object")
@@ -163,6 +165,7 @@ pub(super) fn run_indexed(
             model: r.model,
             message_count: r.message_count as u64,
         }),
+        database: Some(db_info),
     };
     render_summary(&render, plan, effective_canonical, filter);
     Ok(())
@@ -418,6 +421,7 @@ pub(super) fn run_from_files(
             model: r.model,
             message_count: r.message_count as u64,
         }),
+        database: None,
     };
     render_summary(&render, plan, canonical, filter);
     Ok(())

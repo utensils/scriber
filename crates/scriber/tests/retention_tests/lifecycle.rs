@@ -68,7 +68,7 @@ fn migration_from_v4_preserves_data() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "14", "schema version should be migrated to 14");
+    assert_eq!(version, "15", "schema version should be migrated to 15");
 
     // The retained row survives, with the new columns defaulted.
     let row = retention(&db, "sess-old").expect("legacy session must survive migration");

@@ -19,7 +19,7 @@ mod text;
 mod widgets;
 
 pub use format::{
-    fmt_cost, fmt_count, fmt_date_local, fmt_datetime_local, fmt_duration, fmt_list,
+    fmt_bytes, fmt_cost, fmt_count, fmt_date_local, fmt_datetime_local, fmt_duration, fmt_list,
     fmt_model_short, fmt_model_with_family, fmt_percent, fmt_pr, fmt_relative_age,
     fmt_rfc3339_compact, fmt_short_id, fmt_timestamp_compact, fmt_tokens, fmt_tokens_compact,
     plural,

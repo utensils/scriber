@@ -2,6 +2,7 @@ use anyhow::Result;
 
 use crate::cli::ResolvedFilter;
 use crate::ui::{self, Col, SmartCell, SmartTable};
+use scriber::index::DatabaseInfo;
 use scriber::plan::Plan;
 use scriber::stats::canonical_tool_name;
 
@@ -41,6 +42,7 @@ pub(super) struct SummaryRenderData {
     pub(super) pr_count: u64,
     pub(super) files_modified_count: u64,
     pub(super) most_recent: Option<MostRecentRender>,
+    pub(super) database: Option<DatabaseInfo>,
 }
 
 pub(super) struct MostRecentRender {
@@ -187,6 +189,9 @@ pub(super) fn render_summary(
 
     if let Some(r) = &data.most_recent {
         render_most_recent_section(r, width);
+    }
+    if let Some(db) = &data.database {
+        render_database_footer(db);
     }
 }
 
@@ -445,6 +450,29 @@ fn render_most_recent_section(r: &MostRecentRender, width: usize) {
         ui::print_kv("Model:", 12, &ui::model_name(&model));
         ui::print_kv("Messages:", 12, &ui::fmt_count(r.message_count));
     }
+}
+
+fn render_database_footer(db: &DatabaseInfo) {
+    let display_path = ui::shorten_home(&db.path);
+    let mut details = vec![format!("schema v{}", db.schema_version)];
+    if db.wal_bytes >= 1_048_576 {
+        details.push(format!("+ {} WAL", ui::fmt_bytes(db.wal_bytes)));
+    }
+    if db.reclaimable_bytes >= 10_485_760
+        && db.reclaimable_bytes.saturating_mul(10) >= db.size_bytes
+    {
+        details.push(format!(
+            "{} reclaimable via scriber sync --vacuum",
+            ui::fmt_bytes(db.reclaimable_bytes)
+        ));
+    }
+    println!(
+        "{}  {}  {}  {}",
+        ui::section_title("Index:"),
+        ui::note(&display_path),
+        ui::emphasis(&ui::fmt_bytes(db.total_bytes)),
+        ui::note(&format!("({})", details.join(" · "))),
+    );
 }
 
 fn has_tool_aliases(tools: &[(String, u64)]) -> bool {

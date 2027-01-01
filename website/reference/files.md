@@ -90,11 +90,11 @@ Scriber writes exclusively under `~/.scriber/` (or `$SCRIBER_DIR`):
 
 ### `~/.scriber/index.db`
 
-The SQLite index (schema v14). See [Index schema](/reference/schema). Don't edit manually.
+The SQLite index (schema v15). Run `scriber stats` or `scriber sync --status` to inspect its path, on-disk size (including WAL/SHM), and reclaimable freelist space. See [Index schema](/reference/schema). Don't edit manually.
 
 ### `~/.scriber/remotes.json` & `~/.scriber/remotes/<host>/` (optional)
 
-Multi-host SSH remote configuration and narrow local transcript mirrors populated by `scriber sync --remote`.
+Multi-host SSH remote configuration (including `sudo_user`, `remote_home`, and relative or absolute `extra_dirs`) and narrow local transcript mirrors populated by `scriber sync --remote`.
 
 ### `~/.scriber/debug/latest.log` (optional)
 

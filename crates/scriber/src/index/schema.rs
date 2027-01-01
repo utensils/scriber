@@ -3,6 +3,7 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
+use super::dedup::{SESSION_DEDUP_REVISION, reconcile_duplicate_sessions};
 use super::helpers::{
     CLAUDEX_TWIN_DEDUP_REVISION, CODEX_FORK_MODEL_REVISION, CORRUPT_EPOCH_DURATION_THRESHOLD_MS,
     CURSOR_CORRUPT_TURN_CLEANUP_REVISION, PRICING_REVISION, PROJECT_NORMALIZATION_REVISION,
@@ -47,19 +48,28 @@ fn is_schema_current_on(conn: &Connection) -> bool {
         .ok()
     };
     let get_i64 = |k: &str| get(k).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-    let has_logical_key = conn
+    let (has_logical_key, has_base_project_name) = conn
         .prepare("PRAGMA table_info(sessions)")
         .and_then(|mut s| {
-            let found = s
+            let mut lsk = false;
+            let mut base_proj = false;
+            for name in s
                 .query_map([], |row| row.get::<_, String>(1))?
                 .filter_map(|r| r.ok())
-                .any(|name| name == "logical_session_key");
-            Ok(found)
+            {
+                if name == "logical_session_key" {
+                    lsk = true;
+                } else if name == "base_project_name" {
+                    base_proj = true;
+                }
+            }
+            Ok((lsk, base_proj))
         })
-        .unwrap_or(false);
+        .unwrap_or((false, false));
 
     get_i64("schema_version") == SCHEMA_VERSION
         && has_logical_key
+        && has_base_project_name
         && all_v14_covering_indexes_present(conn)
         && count_expected_triggers(conn) == EXPECTED_TRIGGERS.len() as i64
         && get_i64("trigger_revision") >= TRIGGER_REVISION
@@ -69,8 +79,12 @@ fn is_schema_current_on(conn: &Connection) -> bool {
         && get("codex_identity_revision").as_deref() == Some("1")
         && get_i64("codex_fork_model_revision") >= CODEX_FORK_MODEL_REVISION
         && get_i64("project_normalization_revision") >= PROJECT_NORMALIZATION_REVISION
+        && get("v15_base_backfill_pending").as_deref() != Some("1")
+        && get("project_overrides_fp").unwrap_or_default()
+            == crate::config::active_project_overrides_fingerprint()
         && get("claudex_path_migration").as_deref() == Some("1")
         && get_i64("claudex_twin_dedup_revision") >= CLAUDEX_TWIN_DEDUP_REVISION
+        && get_i64("session_dedup_revision") >= SESSION_DEDUP_REVISION
         && get_i64("cursor_corrupt_turn_cleanup_revision") >= CURSOR_CORRUPT_TURN_CLEANUP_REVISION
         && get_i64("retained_provider_cost_revision") >= RETAINED_PROVIDER_COST_REVISION
 }
@@ -201,6 +215,7 @@ impl IndexStore {
         self.maybe_normalize_projects()?;
         self.migrate_legacy_claudex_paths()?;
         self.dedup_legacy_claudex_twins()?;
+        self.maybe_reconcile_duplicate_sessions()?;
         self.maybe_cleanup_corrupt_cursor_turns()?;
         self.maybe_repair_retained_provider_costs()?;
         if self.meta_get("local_host").is_none() {
@@ -218,6 +233,24 @@ impl IndexStore {
                 .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
         }
 
+        Ok(())
+    }
+
+    pub(super) fn maybe_reconcile_duplicate_sessions(&self) -> Result<()> {
+        let stored = self
+            .meta_get("session_dedup_revision")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if stored >= SESSION_DEDUP_REVISION {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let _ = reconcile_duplicate_sessions(&tx, None)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('session_dedup_revision', ?)",
+            params![SESSION_DEDUP_REVISION.to_string()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -395,7 +428,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     cw_unreported   INTEGER NOT NULL DEFAULT 0,
     cw_unknown      INTEGER NOT NULL DEFAULT 0,
     models_summary  TEXT,
-    logical_session_key TEXT NOT NULL DEFAULT ''
+    logical_session_key TEXT NOT NULL DEFAULT '',
+    base_project_name TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_project   ON sessions(project_name);
 CREATE INDEX IF NOT EXISTS idx_sessions_timestamp ON sessions(first_timestamp DESC);

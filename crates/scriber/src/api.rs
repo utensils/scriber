@@ -12,10 +12,10 @@ use anyhow::Result;
 
 use crate::filter::{ProviderKind, QueryFilter, ResolvedFilter};
 use crate::index::{
-    ActivityData, CostSummary, FileModRow, HostCostRow, HostStatusRow, IndexStore, IndexedSession,
-    MergeReport, ModelUsageRow, PrLinkRow, ProjectSummaryRow, ProviderCostRow, ProviderStatusRow,
-    RetentionStats, SearchFtsOptions, SearchHit, SearchIter, SessionCostRow, SessionDetail,
-    SessionIter, SessionToolRow, SummaryData, TimelineRow, ToolRow, TurnStatsRow,
+    ActivityData, CostSummary, DatabaseInfo, FileModRow, HostCostRow, HostStatusRow, IndexStore,
+    IndexedSession, MergeReport, ModelUsageRow, PrLinkRow, ProjectSummaryRow, ProviderCostRow,
+    ProviderStatusRow, RetentionStats, SearchFtsOptions, SearchHit, SearchIter, SessionCostRow,
+    SessionDetail, SessionIter, SessionToolRow, SummaryData, TimelineRow, ToolRow, TurnStatsRow,
 };
 use crate::providers::Provider as ProviderImpl;
 use crate::remote::{
@@ -118,6 +118,11 @@ impl Scriber {
     /// Display label for the local machine (local rows store `host = ''` in SQLite).
     pub fn local_host(&self) -> &str {
         self.index.local_host()
+    }
+
+    /// Return the index SQLite database path, on-disk size, and schema metadata.
+    pub fn db_info(&self) -> Result<DatabaseInfo> {
+        self.index.db_info()
     }
 
     pub fn ensure_fresh(&mut self) -> Result<()> {

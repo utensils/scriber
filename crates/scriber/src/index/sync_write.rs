@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use rusqlite::params;
 
+use super::dedup::reconcile_duplicate_sessions;
 use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_TOKEN_USAGE_REVISION,
     CORRUPT_EPOCH_DURATION_THRESHOLD_MS, CURSOR_TURN_DURATION_REVISION, PROVIDER_COST_REVISION,
@@ -123,6 +124,10 @@ pub(super) fn stamp_provider_sync_meta(
                 PROVIDER_TELEMETRY_REVISION.to_string()
             ],
         )?;
+    }
+
+    if provider_id != "codex" {
+        let _ = reconcile_duplicate_sessions(tx, Some(provider_id))?;
     }
 
     if host.is_empty() {

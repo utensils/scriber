@@ -2,7 +2,9 @@ use anyhow::Result;
 use chrono::DateTime;
 
 use crate::ui::{self, Col, SmartCell, SmartTable};
-use scriber::index::{HostStatusRow, IndexStore, MergeReport, ProviderStatusRow, RetentionStats};
+use scriber::index::{
+    DatabaseInfo, HostStatusRow, IndexStore, MergeReport, ProviderStatusRow, RetentionStats,
+};
 use scriber::providers::Provider;
 use scriber::remote::{RemoteSyncOutcome, RemoteSyncReport};
 
@@ -43,6 +45,7 @@ pub(super) fn finish_sync(
 }
 
 struct StatusSnapshot<'a> {
+    database: &'a DatabaseInfo,
     retention: &'a RetentionStats,
     host_rows: &'a [HostStatusRow],
     provider_rows: &'a [ProviderStatusRow],
@@ -55,6 +58,7 @@ fn finish_sync_status(
     data: &FinishPayload<'_>,
     count_key: &str,
 ) -> Result<()> {
+    let database = idx.db_info()?;
     let retention = idx.retention_stats(opts.filter)?;
     let host_rows = idx.host_status(opts.filter)?;
     // L3: When `--host` explicitly selects only remote host(s), skip the
@@ -69,6 +73,7 @@ fn finish_sync_status(
 
     if opts.json {
         let snapshot = StatusSnapshot {
+            database: &database,
             retention: &retention,
             host_rows: &host_rows,
             provider_rows: &provider_rows,
@@ -76,7 +81,7 @@ fn finish_sync_status(
         return print_status_json(idx, scoped_providers, opts, data, count_key, &snapshot);
     }
 
-    print_retention_table(&retention);
+    print_retention_table(&retention, &database);
 
     if retention.total_sessions == 0 && provider_rows.is_empty() && host_rows.is_empty() {
         println!();
@@ -94,7 +99,18 @@ fn finish_sync_status(
     }
 
     if !provider_rows.is_empty() {
-        print_local_providers_section(idx, &provider_rows, &retention, opts)?;
+        print_local_providers_section(&provider_rows, &retention, opts);
+    }
+    if opts.deep {
+        let drifted = idx.check_rollup_drift()?;
+        if drifted == 0 {
+            ui::print_advisory_note("Rollup integrity: OK (0 drifted sessions).");
+        } else {
+            ui::print_advisory_note(&format!(
+                "Rollup integrity: {drifted} drifted {} detected — run `scriber sync --repair-rollups` to recompute non-destructively (preserves retained history).",
+                ui::plural(drifted as u64, "session", "sessions"),
+            ));
+        }
     }
     Ok(())
 }
@@ -152,6 +168,7 @@ fn print_status_json(
         })
         .collect();
     let mut payload = serde_json::json!({
+        "database": snapshot.database,
         "retention": {
             "total_sessions": snapshot.retention.total_sessions,
             "live_sessions": snapshot.retention.live_sessions,
@@ -218,8 +235,28 @@ fn print_write_only_json(count_key: &str, data: &FinishPayload<'_>) -> Result<()
     Ok(())
 }
 
-fn print_retention_table(retention: &RetentionStats) {
+fn print_retention_table(retention: &RetentionStats, db: &DatabaseInfo) {
     ui::print_section_header("Index Summary", true);
+    let display_path = ui::shorten_home(&db.path);
+    let mut meta_parts = vec![format!("schema v{}", db.schema_version)];
+    if db.wal_bytes > 0 {
+        meta_parts.push(format!("WAL {}", ui::fmt_bytes(db.wal_bytes)));
+    }
+    if db.reclaimable_bytes >= 10_485_760
+        && db.reclaimable_bytes.saturating_mul(10) >= db.size_bytes
+    {
+        meta_parts.push(format!(
+            "{} reclaimable (--vacuum)",
+            ui::fmt_bytes(db.reclaimable_bytes)
+        ));
+    }
+    println!(
+        "  {} {} · {} {}",
+        ui::note("Database:"),
+        ui::emphasis(&display_path),
+        ui::emphasis(&ui::fmt_bytes(db.total_bytes)),
+        ui::note(&format!("({})", meta_parts.join(", "))),
+    );
     let on_disk_archived = retention
         .archived_sessions
         .saturating_sub(retention.retained_sessions);
@@ -291,11 +328,10 @@ fn print_hosts_table(host_rows: &[HostStatusRow]) {
 }
 
 fn print_local_providers_section(
-    idx: &IndexStore,
     provider_rows: &[ProviderStatusRow],
     retention: &RetentionStats,
     opts: &SyncOptions<'_>,
-) -> Result<()> {
+) {
     let show_failures = opts.deep
         || provider_rows
             .iter()
@@ -363,18 +399,7 @@ fn print_local_providers_section(
                 ui::plural(hidden_total as u64, "provider", "providers"),
             ));
         }
-    } else {
-        let drifted = idx.check_rollup_drift()?;
-        if drifted == 0 {
-            ui::print_advisory_note("Rollup integrity: OK (0 drifted sessions).");
-        } else {
-            ui::print_advisory_note(&format!(
-                "Rollup integrity: {drifted} drifted {} detected — run `scriber sync --repair-rollups` to recompute non-destructively (preserves retained history).",
-                ui::plural(drifted as u64, "session", "sessions"),
-            ));
-        }
     }
-    Ok(())
 }
 
 fn build_provider_columns(empty_deep_view: bool, deep: bool, show_failures: bool) -> Vec<Col> {

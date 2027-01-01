@@ -33,7 +33,7 @@ fn sqlite_objects(conn: &Connection, kind: &str) -> BTreeSet<(String, String)> {
 }
 
 #[test]
-fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
+fn schema_v15_covering_indexes_triggers_and_cleanup_exist() {
     let (_tmp, db_path, store) = seed_store_with_sessions(5);
     assert_eq!(store.check_rollup_drift().unwrap(), 0);
     let conn = Connection::open(&db_path).unwrap();
@@ -45,7 +45,7 @@ fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "14");
+    assert_eq!(version, "15");
     let trig_rev: String = conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'trigger_revision'",
@@ -71,7 +71,7 @@ fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
         "idx_thinking_session_covering",
         "idx_turn_durations_session_covering",
     ] {
-        assert!(indexes.contains(idx), "missing Schema v14 index `{idx}`");
+        assert!(indexes.contains(idx), "missing Schema v15 index `{idx}`");
     }
 
     for dropped in [
@@ -105,7 +105,7 @@ fn schema_v14_covering_indexes_triggers_and_cleanup_exist() {
     ] {
         assert!(
             triggers_map.contains_key(trg),
-            "missing Schema v14 trigger `{trg}`"
+            "missing Schema v15 trigger `{trg}`"
         );
     }
     // Fingerprint ALL 6 trigger bodies with FNV-1a and pin against TRIGGER_REVISION=2
@@ -308,7 +308,7 @@ fn drift_check_catches_every_materialized_column_and_repair_preserves_retained()
 }
 
 #[test]
-fn v13_migration_preserves_retained_rows_and_matches_fresh_v14_schema() {
+fn v13_migration_preserves_retained_rows_and_matches_fresh_v15_schema() {
     let tmp = TempDir::new().unwrap();
     let v13_path = tmp.path().join("v13.db");
     {
@@ -408,8 +408,8 @@ fn v13_migration_preserves_retained_rows_and_matches_fresh_v14_schema() {
     assert_eq!(sum.cache_read_tokens, 300);
     assert!((sum.cost_usd - 1.75).abs() < 1e-9);
 
-    // Migrated v13->v14 database must have the EXACT same indexes and triggers
-    // as a freshly initialized v14 database (catches schema.rs vs migrate.rs drift).
+    // Migrated v13->v15 database must have the EXACT same indexes, triggers, and
+    // sessions columns as a freshly initialized v15 database (catches schema.rs vs migrate.rs drift).
     let fresh_path = tmp.path().join("fresh.db");
     let _fresh = IndexStore::open_at(&fresh_path).unwrap();
     let v13_conn = Connection::open(&v13_path).unwrap();
@@ -417,12 +417,24 @@ fn v13_migration_preserves_retained_rows_and_matches_fresh_v14_schema() {
     assert_eq!(
         sqlite_objects(&v13_conn, "index"),
         sqlite_objects(&fresh_conn, "index"),
-        "migrated v13->v14 indexes diverged from fresh v14 schema"
+        "migrated v13->v15 indexes diverged from fresh v15 schema"
     );
     assert_eq!(
         sqlite_objects(&v13_conn, "trigger"),
         sqlite_objects(&fresh_conn, "trigger"),
-        "migrated v13->v14 triggers diverged from fresh v14 schema"
+        "migrated v13->v15 triggers diverged from fresh v15 schema"
+    );
+    let cols = |c: &Connection| -> BTreeSet<String> {
+        let mut st = c.prepare("PRAGMA table_info(sessions)").unwrap();
+        st.query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<BTreeSet<_>>>()
+            .unwrap()
+    };
+    assert_eq!(
+        cols(&v13_conn),
+        cols(&fresh_conn),
+        "migrated v13->v15 sessions columns diverged from fresh v15 schema"
     );
 }
 

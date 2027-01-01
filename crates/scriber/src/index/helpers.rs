@@ -289,7 +289,7 @@ pub(super) const CURSOR_CORRUPT_TURN_CLEANUP_REVISION: i64 = 1;
 /// machines where `~/.local/share/opencode` was removed still receive accurate
 /// historical costs; merged sessions are reconciled separately via
 /// `reconcile_opencode_costs_for_sessions` during `merge_from`.
-pub(super) const RETAINED_PROVIDER_COST_REVISION: i64 = 1;
+pub(super) const RETAINED_PROVIDER_COST_REVISION: i64 = 2;
 
 pub(super) const CODEX_INHERIT_WRAPPER_MODEL_SQL: &str = r#"
 UPDATE sessions

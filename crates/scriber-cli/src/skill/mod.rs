@@ -65,7 +65,7 @@ pub(super) enum WriteOutcome {
 #[derive(Default)]
 struct RunState {
     seen_physical: BTreeMap<PathBuf, bool>,
-    written_paths: Vec<PathBuf>,
+    attempted_paths: Vec<PathBuf>,
     created: Vec<String>,
     updated: Vec<String>,
     unchanged: Vec<String>,
@@ -168,6 +168,7 @@ fn process_target(
     let target_artifacts = targets::plan_target(target, mode, args, command_list)?;
     let mut target_ok = true;
     for artifact in &target_artifacts {
+        state.attempted_paths.push(artifact.path.clone());
         if let Err(err) = check_dangling_symlinks(&artifact.path) {
             state.errors.push(format!("{err:#}"));
             target_ok = false;
@@ -175,9 +176,7 @@ fn process_target(
         }
         let phys = canonical_or_lexical(&artifact.path);
         if let Some(&prev_ok) = state.seen_physical.get(&phys) {
-            if prev_ok {
-                state.written_paths.push(artifact.path.clone());
-            } else {
+            if !prev_ok {
                 target_ok = false;
             }
             continue;
@@ -206,9 +205,7 @@ fn process_target(
             }
         };
         state.seen_physical.insert(phys, ok);
-        if ok {
-            state.written_paths.push(artifact.path.clone());
-        } else {
+        if !ok {
             target_ok = false;
         }
     }
@@ -223,12 +220,9 @@ fn process_target(
 }
 
 fn run_cleanups(args: &SkillArgs, state: &mut RunState) {
-    let ok_physical: BTreeSet<PathBuf> = state
-        .seen_physical
-        .iter()
-        .filter(|&(_, &ok)| ok)
-        .map(|(p, _)| p.clone())
-        .collect();
+    // Protect EVERY attempted artifact (including conflicted/failed targets)
+    // from being deleted by another target's legacy `claudex` cleanup.
+    let all_physical: BTreeSet<PathBuf> = state.seen_physical.keys().cloned().collect();
     let codex_legacy_dir = targets::codex_legacy_claudex_dir(args).ok();
     for (owner, cleanups) in &state.target_cleanups {
         for cleanup in cleanups {
@@ -241,7 +235,8 @@ fn run_cleanups(args: &SkillArgs, state: &mut RunState) {
             {
                 continue;
             }
-            match apply_legacy_cleanup(cleanup, &ok_physical, &state.written_paths, args.dry_run) {
+            match apply_legacy_cleanup(cleanup, &all_physical, &state.attempted_paths, args.dry_run)
+            {
                 Ok(Some(path)) => {
                     let rendered = path.display().to_string();
                     if !state.removed.contains(&rendered) {

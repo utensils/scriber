@@ -16,7 +16,7 @@ scriber skills [OPTIONS]
   - In a project directory, installs the portable core targets plus any additional harness directory already present in the repo (for Copilot, checks `.github/copilot-instructions.md`, `.github/skills`, or `.github/instructions` rather than bare `.github`).
 - **No `--force` needed for updates**: Generated `SKILL.md` files embed a managed SHA-256 comment (`<!-- scriber:managed sha256:... -->`) and `plugin.json` embeds a `"_scriber_managed"` field. Future runs update unmodified scriber-managed files automatically without `--force`, while refusing to overwrite locally customized files unless `--force` is passed.
 - **Symlink deduplication**: If two harness skill directories point to the same physical path (for example `~/.codex/skills/scriber` symlinked to `~/.agents/skills/scriber`), scriber writes it once.
-- **Legacy cleanup**: Automatically removes legacy `claudex` skill directories (only for targets whose `scriber` skill succeeded) and replaces `<!-- claudex:start -->` blocks in `AGENTS.md`.
+- **Legacy cleanup**: Automatically removes legacy `claudex` skill directories (only for targets whose `scriber` skill succeeded; `--global --target agents` also cleans `~/.codex/skills/claudex` unless `codex` failed, and any `claudex` symlink still referenced by an active `scriber` skill is preserved) and replaces `<!-- claudex:start -->` blocks in `AGENTS.md`.
 - **Compatibility aliases**: Hidden `scriber skills install` and deprecated `scriber skills generate` subcommands remain accepted for existing scripts.
 
 ## Targets (`--target`)

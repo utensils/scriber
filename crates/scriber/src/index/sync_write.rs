@@ -206,48 +206,19 @@ fn repair_retained_opencode_zero_costs(
     Ok(())
 }
 
-/// Global variant of `repair_retained_opencode_zero_costs` across all hosts
-/// and both `opencode` / OpenCode-format `kilo` sessions. Invoked once on index
-/// open (via `RETAINED_PROVIDER_COST_REVISION`) so retained sessions on machines
-/// without an active OpenCode directory receive accurate costs (both promoting
-/// eligible `$0 provider` cloud rows and reverting ineligible `computed` rows
-/// such as legacy costless `github-copilot/*` entries).
+/// Global one-time repair of OpenCode and OpenCode-format Kilo DB rows across
+/// ALL hosts and disk states (invoked on index open via
+/// `RETAINED_PROVIDER_COST_REVISION`). Covering `present_on_disk = 1` as well
+/// as `0` ensures machines where `~/.local/share/opencode` was removed (so the
+/// provider is no longer enabled and never syncs) still get both eligible
+/// `$0 provider` cloud rows promoted and legacy ineligible `computed` rows
+/// (such as costless `github-copilot/*` entries) reverted.
 pub(super) fn repair_retained_opencode_zero_costs_all_hosts(
     tx: &rusqlite::Transaction<'_>,
 ) -> Result<usize> {
-    let rows: Vec<RetainedZeroCostRow> = {
-        let mut stmt = tx.prepare(
-            "SELECT tu.rowid, tu.model, tu.input_tokens, tu.output_tokens,
-                    tu.cache_creation_tokens, tu.cache_read_tokens, s.first_timestamp
-             FROM token_usage tu
-             JOIN sessions s ON s.id = tu.session_id
-             WHERE s.provider IN ('opencode', 'kilo')
-               AND (s.present_on_disk = 0 OR s.host <> '')
-               AND (s.provider = 'opencode' OR s.file_path LIKE '%.db/%')
-               AND tu.model IS NOT NULL
-               AND tu.model <> ''
-               AND tu.cost_source = 'provider'
-               AND tu.cost_usd = 0.0
-               AND (tu.input_tokens + tu.output_tokens + tu.cache_creation_tokens + tu.cache_read_tokens) > 0",
-        )?;
-        stmt.query_map([], |r| {
-            Ok(RetainedZeroCostRow {
-                rowid: r.get(0)?,
-                model: r.get(1)?,
-                inp: r.get(2)?,
-                out: r.get(3)?,
-                cw: r.get(4)?,
-                cr: r.get(5)?,
-                first_ts: r.get(6)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let rows = select_zero_cost_opencode_rows(tx, None)?;
     let mut changed = apply_retained_opencode_zero_cost_repairs(tx, rows)?;
-    changed += revert_ineligible_opencode_computed_rows(
-        tx,
-        Some("(s.present_on_disk = 0 OR s.host <> '')"),
-    )?;
+    changed += revert_ineligible_opencode_computed_rows(tx, None)?;
     Ok(changed)
 }
 

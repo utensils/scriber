@@ -2,7 +2,8 @@
 //! protection, `AGENTS.md` splicing, and legacy `claudex` cleanup for
 //! `scriber skills`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -122,45 +123,66 @@ fn dir_contains_written_artifact(dir: &Path, seen_physical: &BTreeSet<PathBuf>) 
     seen_physical.iter().any(|p| p.starts_with(&canon))
 }
 
-/// Return `true` if resolving `artifact_path` (or any of its ancestors) passes
-/// through a symlink chain that touches `candidate` (e.g. `scriber -> claudex
-/// -> ~/dotfiles/skill`). Prevents legacy cleanup from breaking chained symlinks.
+/// Return `true` if resolving `artifact_path` component-by-component traverses
+/// the symlink `candidate` at any position (terminal or intermediate, e.g.
+/// `scriber -> claudex -> dotfiles`, `scriber/SKILL.md -> ../claudex/SKILL.md`,
+/// or `scriber -> claudex/scriber`). Prevents legacy cleanup from breaking
+/// chained or intermediate symlinks.
 fn symlink_chain_passes_through(artifact_path: &Path, candidate: &Path) -> bool {
     let abs_candidate = lexical_abs_parent_canon(candidate);
-    let mut cur = Some(artifact_path);
-    while let Some(p) = cur {
-        if p.as_os_str().is_empty() {
-            break;
+    let abs_start = if artifact_path.is_absolute() {
+        artifact_path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(artifact_path)
+    } else {
+        artifact_path.to_path_buf()
+    };
+
+    let mut queue: VecDeque<OsString> = abs_start
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut current = PathBuf::new();
+    let mut hops = 0usize;
+
+    while let Some(raw_comp) = queue.pop_front() {
+        let s = raw_comp.to_string_lossy();
+        if s == "." {
+            continue;
         }
-        if fs::symlink_metadata(p)
+        if s == ".." {
+            current.pop();
+            continue;
+        }
+        current.push(&raw_comp);
+
+        let is_sym = fs::symlink_metadata(&current)
             .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            let mut hop = p.to_path_buf();
-            for _ in 0..16 {
-                if lexical_abs_parent_canon(&hop) == abs_candidate {
-                    return true;
-                }
-                let Ok(target) = fs::read_link(&hop) else {
-                    break;
-                };
-                hop = if target.is_absolute() {
-                    target
-                } else {
-                    hop.parent().unwrap_or_else(|| Path::new("")).join(target)
-                };
-                if lexical_abs_parent_canon(&hop) == abs_candidate {
-                    return true;
-                }
-                if !fs::symlink_metadata(&hop)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    break;
-                }
+            .unwrap_or(false);
+        if is_sym {
+            if lexical_abs_parent_canon(&current) == abs_candidate {
+                return true;
+            }
+            hops += 1;
+            if hops > 32 {
+                return false;
+            }
+            let Ok(target) = fs::read_link(&current) else {
+                return false;
+            };
+            if target.is_absolute() {
+                current.clear();
+            } else {
+                current.pop();
+            }
+            let parts: Vec<OsString> = target
+                .components()
+                .map(|c| c.as_os_str().to_os_string())
+                .collect();
+            for part in parts.into_iter().rev() {
+                queue.push_front(part);
             }
         }
-        cur = p.parent();
     }
     false
 }

@@ -196,10 +196,25 @@ impl IndexStore {
         project_filter: Option<&str>,
         filter: &ResolvedFilter,
     ) -> Result<Vec<(String, i64)>> {
+        Ok(self
+            .query_turn_durations_with_remote(project_filter, filter)?
+            .into_iter()
+            .map(|(project, _, duration_ms)| (project, duration_ms))
+            .collect())
+    }
+
+    /// Fetch raw `(project_name, repo_remote, duration_ms)` tuples so callers
+    /// can roll up cross-host checkouts and worktrees via canonical `owner/repo`
+    /// identity BEFORE computing exact P50/P95 percentiles.
+    pub fn query_turn_durations_with_remote(
+        &self,
+        project_filter: Option<&str>,
+        filter: &ResolvedFilter,
+    ) -> Result<Vec<(String, Option<String>, i64)>> {
         let fp = opt_like(project_filter);
         let (pred, pred_params) = filter.sql_predicates_for_local_host("s", &self.local_host);
         let sql = format!(
-            r#"SELECT s.project_name, td.duration_ms
+            r#"SELECT s.project_name, s.repo_remote, td.duration_ms
                FROM turn_durations td
                JOIN sessions s ON s.id = td.session_rowid
                WHERE s.superseded_by IS NULL
@@ -209,7 +224,11 @@ impl IndexStore {
         binds.extend(pred_params);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(binds), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)

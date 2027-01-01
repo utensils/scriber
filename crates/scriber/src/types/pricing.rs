@@ -22,20 +22,12 @@ impl ModelPricing {
         Self::for_model_at(model, None)
     }
 
-    /// Date-aware variant of [`Self::for_model`] that honors effective-date
-    /// promotional rate transitions when a session timestamp is known.
-    pub fn for_model_at(model: Option<&str>, timestamp_ms: Option<i64>) -> Self {
-        let raw = model.unwrap_or("").trim().to_ascii_lowercase();
-        if !raw.is_empty()
-            && let Some(overridden) = lookup_pricing_override(&raw)
-        {
-            return overridden;
-        }
-        if raw.is_empty() {
-            return sonnet_pricing();
-        }
-        // Explicitly free OpenRouter variants or local/self-hosted model namespaces.
-        if raw.ends_with(":free")
+    /// Return `true` when `model` belongs to an explicitly free OpenRouter
+    /// variant (`:free`) or a local/self-hosted inference namespace (`ollama/`,
+    /// `lmstudio/`, `vllm/`, `mlx/`, `llama.cpp/`, `local/`, etc.).
+    pub fn is_explicitly_free(model: &str) -> bool {
+        let raw = model.trim().to_ascii_lowercase();
+        raw.ends_with(":free")
             || raw.starts_with("ollama/")
             || raw.starts_with("ollama-")
             || raw.starts_with("ollama_chat/")
@@ -53,7 +45,22 @@ impl ModelPricing {
             || raw.starts_with("bonsai2-")
             || raw.starts_with("plato/")
             || raw.starts_with("hal9000/")
+    }
+
+    /// Date-aware variant of [`Self::for_model`] that honors effective-date
+    /// promotional rate transitions when a session timestamp is known.
+    pub fn for_model_at(model: Option<&str>, timestamp_ms: Option<i64>) -> Self {
+        let raw = model.unwrap_or("").trim().to_ascii_lowercase();
+        if !raw.is_empty()
+            && let Some(overridden) = lookup_pricing_override(&raw)
         {
+            return overridden;
+        }
+        if raw.is_empty() {
+            return sonnet_pricing();
+        }
+        // Explicitly free OpenRouter variants or local/self-hosted model namespaces.
+        if Self::is_explicitly_free(&raw) {
             return free_pricing();
         }
         // Strip OpenRouter routing suffixes (`:nitro`, `:floor`, `:online`, `:exacto`).

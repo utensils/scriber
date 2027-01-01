@@ -72,6 +72,17 @@ turn a completed session into Markdown.
   a remote host, either mount the log file over SSHFS or run `scriber watch`
   on the remote host.
 
+## Headless background sync for multi-host setups
+
+If you configure SSH remotes in `~/.scriber/remotes.json`, you can run
+`scriber watch` in headless `--sync-only` mode to refresh local providers and
+all enabled remotes on a steady cadence (optionally paired with monthly budget
+alerts):
+
+```bash
+scriber watch --sync-only --remotes --remote-interval 900
+```
+
 ## Shell ergonomics
 
 A common pattern: spawn `claude` into a log and tail it in a split pane.

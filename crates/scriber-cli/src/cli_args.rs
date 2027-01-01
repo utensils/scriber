@@ -349,6 +349,15 @@ pub(crate) enum Commands {
         /// Seconds between background budget checks while tailing (default: 300)
         #[arg(long, default_value = "300", value_name = "SECS")]
         alert_interval: u64,
+        /// Periodically sync enabled SSH remotes from remotes.json while watching (or before --check-alerts)
+        #[arg(long)]
+        remotes: bool,
+        /// Seconds between background remote SSH sync runs when --remotes is set (default: 900, min: 30)
+        #[arg(long, default_value = "900", value_name = "SECS")]
+        remote_interval: u64,
+        /// Run headless periodic local/remote sync and budget checks without tailing a debug log
+        #[arg(long)]
+        sync_only: bool,
         /// Emit --check-alerts output as JSON
         #[arg(long)]
         json: bool,

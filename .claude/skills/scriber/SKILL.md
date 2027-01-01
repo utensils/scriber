@@ -41,7 +41,7 @@ deleted or archived on disk are **retained** in the index (`present_on_disk=0`).
 | "Check provider health / root dirs (read-only)" | `scriber sync --status --json` (add `--deep` to count parse failures) |
 | "Sync sessions from a remote SSH host (or all configured remotes)" | `scriber sync --remote <ssh-host\|all> --json` |
 | "Merge another machine's index into this one" | `scriber sync --merge <other-index.db> --merge-host <host> --json` |
-| "Evaluate monthly budget alerts once (cron/CI)" | `scriber watch --check-alerts --budget 250 --json` |
+| "Evaluate monthly budget alerts once (cron/CI)" | `scriber watch --check-alerts --remotes --budget 250 --json` |
 | "Run scriber as an MCP server for coding agents" | `scriber mcp` (stdio JSON-RPC 2.0 server; configure in harness MCP settings) |
 
 ## Commands

@@ -128,7 +128,8 @@ Examples:
   scriber watch
   scriber watch --follow /tmp/my-claude.log
   scriber watch --budget 250 --notify
-  scriber watch --check-alerts --budget 250 --alert-cmd 'echo \"$SCRIBER_ALERT_USED_PCT%\"'
+  scriber watch --sync-only --remotes --remote-interval 900
+  scriber watch --check-alerts --remotes --budget 250 --alert-cmd 'echo \"$SCRIBER_ALERT_USED_PCT%\"'
   scriber watch --check-alerts --json";
 
 pub const UPDATE_HELP: &str = "\

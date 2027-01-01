@@ -151,7 +151,7 @@ Source builds require Rust 1.95+. Prebuilt binaries have no runtime dependencies
 | [`export <selector>`](https://utensils.io/scriber/commands/export)        | Export live or retained transcripts as Markdown or JSON (`--json`)                                         |
 | [`sync`](https://utensils.io/scriber/commands/sync)                       | Incremental sync, read-only `--status` / `--deep`, `--merge <db>`, `--prune`, `--vacuum`, `--rebuild`      |
 | [`mcp`](https://utensils.io/scriber/commands/mcp)                         | Read-only stdio MCP server exposing scriber tools to coding agents                                         |
-| [`watch`](https://utensils.io/scriber/commands/watch)                     | Tail Claude Code's debug log in real time and evaluate monthly budget alert hooks                          |
+| [`watch`](https://utensils.io/scriber/commands/watch)                     | Tail Claude Code's debug log, run headless local/remote background sync, and evaluate monthly budget alerts |
 | [`skills`](https://utensils.io/scriber/commands/skills)                   | Generate or install the agent skill (Claude Code, Agents/Codex, Antigravity, Cursor, …)   |
 | [`completions <shell>`](https://utensils.io/scriber/commands/completions) | Generate shell completions (bash, zsh, fish, elvish, powershell)                          |
 | [`update`](https://utensils.io/scriber/commands/update)                   | Self-update scriber (`--check --json`), or print the upgrade recipe for Nix/cargo/brew    |

@@ -5,22 +5,25 @@ Tail Claude Code's debug log in real time with formatted output.
 ## Usage
 
 ```bash
-scriber watch [--follow <path>] [--raw] [--budget <USD>] [--alert-threshold <PCT,...>] [--alert-cmd <CMD>] [--notify] [--check-alerts] [--alert-interval <SECS>] [--json]
+scriber watch [--follow <path>] [--raw] [--budget <USD>] [--alert-threshold <PCT,...>] [--alert-cmd <CMD>] [--notify] [--check-alerts] [--alert-interval <SECS>] [--remotes] [--remote-interval <SECS>] [--sync-only] [--json]
 ```
 
 ## Flags
 
-| Flag                          | Default                       | Description                                                                                      |
-| ----------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------ |
-| `--follow <path>`             | `~/.scriber/debug/latest.log` | Tail this file instead.                                                                          |
-| `--raw`                       | off                           | Disable formatting; emit raw log lines.                                                          |
-| `--budget <USD>`              | `config.json`                 | Monthly budget target in USD for spend threshold alerts.                                         |
-| `--alert-threshold <PCT,...>` | `75,90,100`                   | Comma-separated or repeatable budget percentage thresholds (each fires once per calendar month). |
-| `--alert-cmd <CMD>`           | off                           | Shell command run on threshold crossing (`SCRIBER_ALERT_*` environment variables populated).     |
-| `--notify`                    | off                           | Send native desktop notifications (`osascript` on macOS, `notify-send` on Linux).                |
-| `--check-alerts`              | off                           | Evaluate monthly budget thresholds once and exit (ideal for cron/CI).                            |
-| `--alert-interval <SECS>`     | `300`                         | Seconds between background budget checks while tailing.                                          |
-| `--json`                      | off                           | Emit `--check-alerts` triggered/evaluated events as JSON.                                        |
+| Flag                          | Default                       | Description                                                                                            |
+| ----------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `--follow <path>`             | `~/.scriber/debug/latest.log` | Tail this file instead.                                                                                |
+| `--raw`                       | off                           | Disable formatting; emit raw log lines.                                                                |
+| `--budget <USD>`              | `config.json`                 | Monthly budget target in USD for spend threshold alerts.                                               |
+| `--alert-threshold <PCT,...>` | `75,90,100`                   | Comma-separated or repeatable budget percentage thresholds (each fires once per calendar month).       |
+| `--alert-cmd <CMD>`           | off                           | Shell command run on threshold crossing (`SCRIBER_ALERT_*` environment variables populated).           |
+| `--notify`                    | off                           | Send native desktop notifications (`osascript` on macOS, `notify-send` on Linux).                      |
+| `--check-alerts`              | off                           | Evaluate monthly budget thresholds once and exit (ideal for cron/CI).                                  |
+| `--alert-interval <SECS>`     | `300`                         | Seconds between background budget checks while tailing.                                                |
+| `--remotes`                   | off                           | Periodically sync enabled SSH remotes from `remotes.json` while watching (or before `--check-alerts`). |
+| `--remote-interval <SECS>`    | `900`                         | Seconds between background remote SSH sync runs when `--remotes` is set (minimum `30`).                |
+| `--sync-only`                 | off                           | Run headless periodic local/remote sync and budget checks without tailing a debug log.                 |
+| `--json`                      | off                           | Emit `--check-alerts` triggered/evaluated events as JSON.                                              |
 
 ## The two-terminal pattern
 
@@ -70,10 +73,23 @@ Watch reads the log _file_ directly; it does not update
 you run a read command (summary, cost, sessions, …) and staleness has
 elapsed.
 
+## Headless multi-host sync daemon
+
+```bash
+# Keep local providers and configured SSH remotes fresh automatically
+scriber watch --sync-only --remotes --remote-interval 900
+
+# Combine with monthly budget alerts (syncs remotes before evaluating alerts)
+scriber watch --sync-only --remotes --budget 250 --notify
+```
+
+Ideal for a macOS `LaunchAgent` or Linux `systemd --user` service so remote
+hosts stay fresh in `~/.scriber/index.db` without manual `scriber sync` runs.
+
 ## Notes
 
 - **Budget alert hooks:** Scriber populates `SCRIBER_ALERT_MONTH`, `SCRIBER_ALERT_THRESHOLD_PCT`, `SCRIBER_ALERT_USED_PCT`, `SCRIBER_ALERT_SPENT_USD`, `SCRIBER_ALERT_BUDGET_USD`, and `SCRIBER_ALERT_PROJECTED_USD` in the environment of `--alert-cmd` (or configure `watch_alerts` in `config.json`).
-- **One-shot mode:** Use `scriber watch --check-alerts --json` in cron jobs or shell prompts.
+- **One-shot mode:** Use `scriber watch --check-alerts --remotes --json` in cron jobs or shell prompts.
 - **No network transport.** If `claude` is running on a remote host, either
   mount the log over SSHFS/NFS or run `scriber watch` on the remote host.
 - **Terminal width.** The formatter adapts to `COLUMNS`; long tool args wrap.

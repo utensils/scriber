@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use anyhow::Result;
 use chrono::DateTime;
 
@@ -63,29 +65,53 @@ pub fn run(
             .max_width(30)
             .priority(1),
     ]);
-    for r in &rows {
-        let last_touched = r
-            .last_touched_timestamp_ms
-            .map(ui::fmt_date_local)
-            .unwrap_or_else(|| "-".to_string());
-        let top_proj = r
-            .top_project
-            .as_deref()
-            .map(ui::display_project)
-            .unwrap_or_else(|| "-".to_string());
-        let display_file = shorten_file_for_project(&r.file_path, r.top_project.as_deref());
+    let mut prepared: Vec<PreparedFileRow<'_>> = rows
+        .iter()
+        .map(|r| {
+            let last_touched = r
+                .last_touched_timestamp_ms
+                .map(ui::fmt_date_local)
+                .unwrap_or_else(|| "-".to_string());
+            let top_proj = r
+                .top_project
+                .as_deref()
+                .map(ui::display_project)
+                .unwrap_or_else(|| "-".to_string());
+            let display_file = shorten_file_for_project(&r.file_path, r.top_project.as_deref());
+            PreparedFileRow {
+                display_file,
+                top_proj,
+                raw_proj: r.top_project.as_deref(),
+                mod_count: r.modification_count,
+                sess_count: r.distinct_session_count,
+                last_touched,
+            }
+        })
+        .collect();
+    disambiguate_colliding_files(&mut prepared);
+
+    for row in prepared {
         table.add_row(vec![
-            SmartCell::project(display_file),
-            SmartCell::count(r.modification_count as u64),
-            SmartCell::count(r.distinct_session_count as u64),
-            SmartCell::dim(last_touched),
-            SmartCell::dim(top_proj),
+            SmartCell::project(row.display_file),
+            SmartCell::count(row.mod_count as u64),
+            SmartCell::count(row.sess_count as u64),
+            SmartCell::dim(row.last_touched),
+            SmartCell::dim(row.top_proj),
         ]);
     }
     println!("{table}");
     table.print_hidden_hint();
     ui::print_top_count_footer(rows.len(), total_files, "files");
     Ok(())
+}
+
+struct PreparedFileRow<'a> {
+    display_file: String,
+    top_proj: String,
+    raw_proj: Option<&'a str>,
+    mod_count: i64,
+    sess_count: i64,
+    last_touched: String,
 }
 
 /// Trim a redundant leading project root from absolute file paths so sibling
@@ -107,4 +133,82 @@ pub(crate) fn shorten_file_for_project(file_path: &str, top_project: Option<&str
         }
     }
     ui::shorten_home(file_path)
+}
+
+/// When two or more rows render to the exact same `(display_file, top_proj)`
+/// pair (e.g., repo-relative `src/main/resources/application.yaml` across
+/// distinct sibling checkouts `.../template/eval`, `.../template/eval-w2`,
+/// `.../template/eval-w4`), prefix `display_file` with the distinguishing leaf
+/// directory from `raw_top_project` so every row is immediately recognizable.
+fn disambiguate_colliding_files(rows: &mut [PreparedFileRow<'_>]) {
+    let mut counts: HashMap<(String, String), usize> = HashMap::new();
+    for row in rows.iter() {
+        *counts
+            .entry((row.display_file.clone(), row.top_proj.clone()))
+            .or_insert(0) += 1;
+    }
+    for row in rows.iter_mut() {
+        if counts
+            .get(&(row.display_file.clone(), row.top_proj.clone()))
+            .copied()
+            .unwrap_or(0)
+            <= 1
+        {
+            continue;
+        }
+        if let Some(leaf) = row
+            .raw_proj
+            .map(|p| p.trim_end_matches('/'))
+            .and_then(|p| p.rsplit('/').next())
+            .filter(|leaf| !leaf.is_empty())
+            && !row.display_file.starts_with(&format!("{leaf}/"))
+        {
+            row.display_file = format!("{leaf}/{}", row.display_file);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disambiguate_colliding_files_prefixes_leaf_only_on_collisions() {
+        let mut rows = vec![
+            PreparedFileRow {
+                display_file: "src/main/resources/application.yaml".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/eval-w4"),
+                mod_count: 97,
+                sess_count: 97,
+                last_touched: "2026-06-25".to_string(),
+            },
+            PreparedFileRow {
+                display_file: "src/main/resources/application.yaml".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/eval"),
+                mod_count: 89,
+                sess_count: 89,
+                last_touched: "2026-06-25".to_string(),
+            },
+            PreparedFileRow {
+                display_file: "CHANGELOG.md".to_string(),
+                top_proj: "quantierra/nyc-real-estate".to_string(),
+                raw_proj: Some("/Users/dev/Projects/quantierra/nyc-real-estate"),
+                mod_count: 100,
+                sess_count: 100,
+                last_touched: "2026-09-22".to_string(),
+            },
+        ];
+        disambiguate_colliding_files(&mut rows);
+        assert_eq!(
+            rows[0].display_file,
+            "eval-w4/src/main/resources/application.yaml"
+        );
+        assert_eq!(
+            rows[1].display_file,
+            "eval/src/main/resources/application.yaml"
+        );
+        assert_eq!(rows[2].display_file, "CHANGELOG.md");
+    }
 }

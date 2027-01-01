@@ -363,21 +363,37 @@ fn accumulate(
             format!("{provider}/{model}")
         };
         record.model = Some(key.clone());
+        let msg_in = msg["tokens"]["input"].as_u64().unwrap_or(0);
+        let msg_out = msg["tokens"]["output"].as_u64().unwrap_or(0)
+            + msg["tokens"]["reasoning"].as_u64().unwrap_or(0);
+        let msg_cr = msg["tokens"]["cache"]["read"].as_u64().unwrap_or(0);
+        let writes = msg["tokens"]["cache"]["write"].as_u64();
+        let msg_cw = writes.unwrap_or(0);
+        let msg_has_tokens = msg_in > 0 || msg_out > 0 || msg_cr > 0 || msg_cw > 0;
+        let is_copilot = key.to_ascii_lowercase().starts_with("github-copilot/");
+        let model_is_priced = !is_copilot && {
+            let p = crate::types::ModelPricing::for_model(Some(&key));
+            p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
+        };
+
         let stats = record.model_usage.entry(key).or_default();
         stats.assistant_message_count += 1;
-        stats.usage.input_tokens += msg["tokens"]["input"].as_u64().unwrap_or(0);
-        stats.usage.output_tokens += msg["tokens"]["output"].as_u64().unwrap_or(0)
-            + msg["tokens"]["reasoning"].as_u64().unwrap_or(0);
-        stats.usage.cache_read_tokens += msg["tokens"]["cache"]["read"].as_u64().unwrap_or(0);
-        let writes = msg["tokens"]["cache"]["write"].as_u64();
+        stats.usage.input_tokens += msg_in;
+        stats.usage.output_tokens += msg_out;
+        stats.usage.cache_read_tokens += msg_cr;
         if msg["tokens"].is_object() {
             stats.cache_write_coverage.observe(writes);
             record.cache_write_coverage.observe(writes);
         }
-        stats.usage.cache_creation_tokens += writes.unwrap_or(0);
+        stats.usage.cache_creation_tokens += msg_cw;
         if let Some(cost) = msg["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
-            stats.embedded_cost = Some(stats.embedded_cost.unwrap_or(0.0) + cost);
-            record.embedded_cost = Some(record.embedded_cost.unwrap_or(0.0) + cost);
+            // OpenCode logs `cost: 0` on subscription/OAuth runs or when its
+            // internal price table lacks a cloud model. Fall back to scriber's
+            // rate card for known priced cloud models with tokens while keeping
+            // positive costs, local/free models, and GitHub Copilot verbatim.
+            if cost > 0.0 || !model_is_priced || !msg_has_tokens {
+                stats.embedded_cost = Some(stats.embedded_cost.unwrap_or(0.0) + cost);
+            }
         }
         if let Some(reason) = msg["finish"].as_str() {
             *record
@@ -452,6 +468,20 @@ fn accumulate(
 fn finish(record: &mut ProviderRecord) {
     if let (Some(start), Some(end)) = (record.first_timestamp, record.last_timestamp) {
         record.duration_ms = (end - start).num_milliseconds().max(0) as u64;
+    }
+    if !record.model_usage.is_empty()
+        && record
+            .model_usage
+            .values()
+            .all(|stats| stats.embedded_cost.is_some())
+    {
+        record.embedded_cost = Some(
+            record
+                .model_usage
+                .values()
+                .filter_map(|stats| stats.embedded_cost)
+                .sum(),
+        );
     }
 }
 

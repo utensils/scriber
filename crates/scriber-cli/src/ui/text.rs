@@ -457,6 +457,14 @@ pub fn canonical_repo_key(path: &str, repo_remote: Option<&str>) -> String {
             return format!("basename:{}", parts[3].to_ascii_lowercase());
         }
     }
+    // Two-level external worktree dir (`.../worktrees/<repo>/<wt>`, e.g.
+    // `~/.gemini/antigravity/worktrees/<repo>/<branch>`) -> match by repo basename.
+    if let Some((_, rest)) = trimmed.split_once("/worktrees/") {
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 && !trimmed.contains("/.claude/worktrees/") {
+            return format!("basename:{}", parts[0].to_ascii_lowercase());
+        }
+    }
     smart_project(path, repo_remote).to_ascii_lowercase()
 }
 

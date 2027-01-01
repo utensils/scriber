@@ -291,3 +291,139 @@ fn opencode_additional_legacy_root_is_self_describing_for_export() {
     );
     assert!(default.source_fingerprint(&files[0]).unwrap().0 > 0);
 }
+
+#[test]
+fn opencode_zero_cost_priced_cloud_model_falls_back_to_rate_card() {
+    let tmp = TempDir::new().unwrap();
+    let storage = tmp.path().join("storage");
+    write(
+        &storage.join("session/project/s1.json"),
+        &json!({"id":"s1","directory":"/work/example","time":{"created":1000000,"updated":1060000}}),
+    );
+    // Priced cloud model reporting `cost: 0` with real tokens should fall back
+    // to scriber's rate card (`computed`), whereas `github-copilot/*` stays $0.
+    write(
+        &storage.join("message/s1/m1.json"),
+        &json!({"id":"m1","role":"assistant","modelID":"claude-opus-4-1","providerID":"anthropic","cost":0,"tokens":{"input":1000000,"output":100000,"cache":{"read":0,"write":0}}}),
+    );
+    write(
+        &storage.join("message/s1/m2.json"),
+        &json!({"id":"m2","role":"assistant","modelID":"gpt-5.5","providerID":"github-copilot","cost":0,"tokens":{"input":500000,"output":50000,"cache":{"read":0,"write":0}}}),
+    );
+    write(
+        &storage.join("part/m1/p1.json"),
+        &json!({"type":"text","text":"opus reply"}),
+    );
+
+    let provider = OpenCodeProvider::at(tmp.path().to_path_buf());
+    let db_path = tmp.path().join("index.db");
+    let mut index = IndexStore::open_at(&db_path).unwrap();
+    assert_eq!(index.sync_now(&[Provider::OpenCode(provider)]).unwrap(), 1);
+
+    let models = index
+        .query_model_usage(None, &ResolvedFilter::default())
+        .unwrap();
+    let opus = models
+        .iter()
+        .find(|m| m.model.contains("claude-opus-4-1"))
+        .expect("opus model row");
+    assert!(
+        opus.cost_usd > 20.0,
+        "expected rate-card cost for anthropic/claude-opus-4-1, got {}",
+        opus.cost_usd
+    );
+    let copilot = models
+        .iter()
+        .find(|m| m.model.contains("github-copilot"))
+        .expect("copilot model row");
+    assert_eq!(copilot.cost_usd, 0.0);
+}
+
+#[test]
+fn continue_mixed_session_free_model_and_tokenless_cost_edge_cases() {
+    use scriber::providers::ContinueProvider;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("continue");
+    let sess = root.join("sessions");
+    fs::create_dir_all(&sess).unwrap();
+
+    // 1. Local/Ollama `:free` model with bogus totalCost must remain $0.
+    write(
+        &sess.join("free-local.json"),
+        &json!({
+            "sessionId": "free-local",
+            "workspaceDirectory": "/work/local",
+            "usage": { "totalCost": 9.99 },
+            "history": [
+                { "message": { "role": "user", "content": "hi" } },
+                { "message": { "role": "assistant", "model": "ollama/llama3:8b", "content": "hello", "usage": { "promptTokens": 1000, "completionTokens": 200, "totalCost": 9.99 } } }
+            ]
+        }),
+    );
+
+    // 2. Priced model with 1 tokenized turn + 1 tokenless turn with cost must
+    //    keep the computed rate card rather than clobbering with the tokenless cost.
+    write(
+        &sess.join("priced-plus-tokenless.json"),
+        &json!({
+            "sessionId": "priced-plus-tokenless",
+            "workspaceDirectory": "/work/priced",
+            "history": [
+                { "message": { "role": "user", "content": "go" } },
+                { "message": { "role": "assistant", "model": "claude-sonnet-5-6", "content": "a", "usage": { "promptTokens": 1000000, "completionTokens": 100000 } } },
+                { "message": { "role": "assistant", "model": "claude-sonnet-5-6", "content": "b", "usage": { "cost": 0.01 } } }
+            ]
+        }),
+    );
+
+    // 3. Mixed priced + unpriced session with session-level totalCost ($5.00):
+    //    claude-sonnet-5-6 (1M in @ $2 + 100K out @ $1 = $3.00) leaves $2.00 for custom/unpriced.
+    write(
+        &sess.join("mixed-models.json"),
+        &json!({
+            "sessionId": "mixed-models",
+            "workspaceDirectory": "/work/mixed",
+            "usage": { "totalCost": 5.0 },
+            "history": [
+                { "message": { "role": "user", "content": "mix" } },
+                { "message": { "role": "assistant", "model": "claude-sonnet-5-6", "content": "p", "usage": { "promptTokens": 1000000, "completionTokens": 100000 } } },
+                { "message": { "role": "assistant", "model": "custom/vendor-x", "content": "u", "usage": { "promptTokens": 500000, "completionTokens": 50000 } } }
+            ]
+        }),
+    );
+
+    let db_path = tmp.path().join("index.db");
+    let mut index = IndexStore::open_at(&db_path).unwrap();
+    let provider = Provider::Continue(ContinueProvider::at(sess));
+    assert_eq!(index.sync_now(&[provider]).unwrap(), 3);
+
+    let models = index
+        .query_model_usage(None, &ResolvedFilter::default())
+        .unwrap();
+    let ollama = models
+        .iter()
+        .find(|m| m.model == "ollama/llama3:8b")
+        .expect("ollama row");
+    assert_eq!(ollama.cost_usd, 0.0);
+
+    let custom = models
+        .iter()
+        .find(|m| m.model == "custom/vendor-x")
+        .expect("custom row");
+    assert!(
+        (custom.cost_usd - 2.0).abs() < 0.01,
+        "expected $2.00 remainder for unpriced model, got {}",
+        custom.cost_usd
+    );
+
+    let sonnet = models
+        .iter()
+        .find(|m| m.model == "claude-sonnet-5-6")
+        .expect("sonnet row");
+    assert!(
+        (sonnet.cost_usd - 6.0).abs() < 0.02,
+        "expected $3.00 + $3.00 = $6.00 across both priced sessions, got {}",
+        sonnet.cost_usd
+    );
+}

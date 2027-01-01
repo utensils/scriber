@@ -256,6 +256,11 @@ pub(super) const CLAUDE_USAGE_REVISION: i64 = 1;
 /// provider.
 pub(super) const PROVIDER_TELEMETRY_REVISION: i64 = 2;
 
+/// Revision for OpenCode cost-fallback derivation (`cost: 0` on known priced
+/// cloud models falls back to scriber's rate card while keeping positive costs,
+/// local/free models, and GitHub Copilot verbatim).
+pub(super) const OPENCODE_COST_REVISION: i64 = 1;
+
 /// Revision for Cursor turn-duration derivation. Earlier builds subtracted
 /// `performance.now()` (`clientStartTime`) from epoch milliseconds
 /// (`clientEndTime`), producing ~55-year turn durations. A bump reparses

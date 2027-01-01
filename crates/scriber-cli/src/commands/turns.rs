@@ -9,22 +9,64 @@ use scriber::providers::enabled_default;
 use scriber::stats::percentile_sorted;
 
 /// Compute canonical per-project turn duration statistics from raw turn rows
-/// so cross-host checkouts merge BEFORE percentile computation (exact P50/P95,
-/// never weighted averages of quantiles) and `stats --turns` agrees 100% with
+/// so cross-host checkouts and worktrees merge via canonical `owner/repo`
+/// identity BEFORE percentile computation (exact P50/P95, never weighted
+/// averages of quantiles) and `stats --turns` agrees with `projects` and
 /// `stats --activity` regardless of `-l`.
 pub fn canonical_turn_stats(
     idx: &IndexStore,
     project: Option<&str>,
     filter: &ResolvedFilter,
 ) -> Result<Vec<TurnStatsRow>> {
-    let raw = idx.query_turn_durations(project, filter)?;
-    let mut by_name: HashMap<String, Vec<i64>> = HashMap::new();
-    for (proj, dur) in raw {
-        let name = ui::display_project(&proj);
-        by_name.entry(name).or_default().push(dur);
+    let raw = idx.query_turn_durations_with_remote(project, filter)?;
+
+    // Pass 1: map unambiguous repo basenames to their canonical `owner/repo`
+    // key so bare worktree paths (`.../worktrees/<id>/downrange`,
+    // `~/.gemini/antigravity/worktrees/downrange/<wt>`) fold into `owner/repo`.
+    let mut basename_to_canonical: HashMap<String, Option<String>> = HashMap::new();
+    for (proj, remote, _) in &raw {
+        let key = ui::canonical_repo_key(proj, remote.as_deref());
+        if key.starts_with("basename:") {
+            continue;
+        }
+        if let Some((_, repo)) = key.rsplit_once('/') {
+            let repo_key = repo.to_string();
+            match basename_to_canonical.get(&repo_key) {
+                None => {
+                    basename_to_canonical.insert(repo_key, Some(key));
+                }
+                Some(Some(existing)) if existing != &key => {
+                    basename_to_canonical.insert(repo_key, None);
+                }
+                _ => {}
+            }
+        }
     }
-    let mut merged: Vec<TurnStatsRow> = by_name
-        .into_iter()
+
+    let mut by_key: HashMap<String, (String, Vec<i64>)> = HashMap::new();
+    for (proj, remote, dur) in raw {
+        let raw_key = ui::canonical_repo_key(&proj, remote.as_deref());
+        let (group_key, is_extra_wt) = if let Some(base) = raw_key.strip_prefix("basename:") {
+            if let Some(Some(canon)) = basename_to_canonical.get(base) {
+                (canon.clone(), true)
+            } else {
+                (raw_key, true)
+            }
+        } else {
+            (raw_key, false)
+        };
+        let nice_name = ui::smart_project(&proj, remote.as_deref());
+        let slot = by_key
+            .entry(group_key)
+            .or_insert_with(|| (nice_name.clone(), Vec::new()));
+        if !is_extra_wt && (slot.0.contains("(wt:") || slot.0.contains("/worktrees/")) {
+            slot.0 = nice_name;
+        }
+        slot.1.push(dur);
+    }
+
+    let mut merged: Vec<TurnStatsRow> = by_key
+        .into_values()
         .map(|(project, mut durations)| {
             durations.sort_unstable();
             let n = durations.len() as i64;
@@ -126,4 +168,56 @@ pub fn run(project: Option<&str>, limit: usize, json: bool, filter: &ResolvedFil
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_turn_stats_rolls_up_worktrees_and_remotes_before_percentiles() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let _store = IndexStore::open_at(&db_path).unwrap();
+        drop(_store);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for (id, proj, remote, dur) in [
+            (
+                1,
+                "/Users/dev/Projects/jamesbrink/downrange",
+                Some("github.com/jamesbrink/downrange"),
+                1_000,
+            ),
+            (2, "/Users/dev/.codex/worktrees/ea4e/downrange", None, 3_000),
+            (
+                3,
+                "/Users/dev/.gemini/antigravity/worktrees/downrange/west_coast",
+                None,
+                5_000,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, indexed_at, provider, host, present_on_disk, repo_remote)
+                 VALUES (?1, ?2, ?3, 10, 1000, ?4, 1000, 'codex', '', 1, ?5)",
+                rusqlite::params![id, proj, format!("/tmp/t{id}.jsonl"), format!("t{id}"), remote],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turn_durations (session_rowid, turn_number, duration_ms, timestamp)
+                 VALUES (?1, 1, ?2, '2026-12-31T00:00:00Z')",
+                rusqlite::params![id, dur],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = IndexStore::open_at(&db_path).unwrap();
+        let rows = canonical_turn_stats(&store, None, &ResolvedFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1, "all worktrees must fold into one repo");
+        assert_eq!(rows[0].project, "jamesbrink/downrange");
+        assert_eq!(rows[0].turn_count, 3);
+        assert_eq!(rows[0].p50_duration_ms, 3_000.0);
+        assert_eq!(rows[0].max_duration_ms, 5_000);
+    }
 }

@@ -138,41 +138,27 @@ impl SessionProvider for ContinueProvider {
             }
         }
 
+        // For any priced model that accumulated tokenized turns, clear any
+        // embedded cost from an isolated tokenless turn so the priced rate
+        // card applies to the full tokenized usage instead of getting clobbered.
+        for (model, stats) in &mut record.model_usage {
+            let p = crate::types::ModelPricing::for_model(Some(model));
+            let is_priced = p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0;
+            if is_priced && stats.usage.total_tokens() > 0 {
+                stats.embedded_cost = None;
+            }
+        }
+
         // Use Continue's session-level `usage.totalCost` ONLY as a fallback
-        // for tokenless sessions or models that scriber does not price on its
-        // own rate card. Continue CLI's internal estimator falls back to a flat
-        // $1/$2 rate (ignoring cache tokens) for Claude 5.x and slash-routed
-        // IDs, so priced models with tokens must stay `'computed'` for accurate
-        // caching math and future `PRICING_REVISION` upgrades.
+        // for tokenless sessions or unpriced, non-free models. Continue CLI's
+        // internal estimator falls back to a flat $1/$2 rate (ignoring cache
+        // tokens) for Claude 5.x and slash-routed IDs, so priced models with
+        // tokens stay `'computed'` and local/`:free` models stay `$0`.
         if let Some(total_cost) = val["usage"]["totalCost"]
             .as_f64()
-            .filter(|c| c.is_finite() && *c >= 0.0)
+            .filter(|c| c.is_finite() && *c > 0.0)
         {
-            if record.model_usage.is_empty() {
-                record.embedded_cost = Some(total_cost);
-            } else {
-                let all_need_fallback = record.model_usage.iter().all(|(m, s)| {
-                    let p = crate::types::ModelPricing::for_model(Some(m));
-                    s.usage.total_tokens() == 0
-                        || (p.input_per_mtok == 0.0 && p.output_per_mtok == 0.0)
-                });
-                if all_need_fallback {
-                    let total_tok: u64 = record
-                        .model_usage
-                        .values()
-                        .map(|s| s.usage.total_tokens())
-                        .sum();
-                    let n = record.model_usage.len() as f64;
-                    for stats in record.model_usage.values_mut() {
-                        let share = if total_tok > 0 {
-                            stats.usage.total_tokens() as f64 / total_tok as f64
-                        } else {
-                            1.0 / n
-                        };
-                        stats.embedded_cost = Some(total_cost * share);
-                    }
-                }
-            }
+            apply_session_total_cost(&mut record, total_cost);
         }
 
         if record.duration_ms == 0
@@ -391,13 +377,15 @@ fn apply_continue_usage(
         .or_else(|| usage["completion_tokens"].as_u64())
         .unwrap_or(0);
     // Preserve unrounded per-message `totalCost`/`cost` only when tokens are
-    // absent or the model has no built-in scriber rate card.
+    // absent or the model has no built-in scriber rate card, and never for
+    // explicitly free/local models (Ollama, `:free`, MLX, etc.).
+    let is_explicitly_free = model.is_some_and(crate::types::ModelPricing::is_explicitly_free);
     let model_is_priced = model.is_some_and(|m| {
         let p = crate::types::ModelPricing::for_model(Some(m));
         p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
     });
     let has_tokens = inp > 0 || out > 0 || cr > 0 || cw > 0;
-    let msg_cost = if has_tokens && model_is_priced {
+    let msg_cost = if is_explicitly_free || (has_tokens && model_is_priced) {
         None
     } else {
         usage["totalCost"]
@@ -422,6 +410,64 @@ fn apply_continue_usage(
     record.usage.output_tokens += out;
     record.usage.cache_read_tokens += cr;
     record.usage.cache_creation_tokens += cw;
+}
+
+/// Allocate session-level `totalCost` across unpriced, non-free models that
+/// lack per-message embedded costs, subtracting already-accounted costs from
+/// priced models and per-message embedded costs so mixed sessions never
+/// double-count or fabricate charges for local/Ollama/`:free` models.
+fn apply_session_total_cost(record: &mut ProviderRecord, total_cost: f64) {
+    if record.model_usage.is_empty() {
+        if !record
+            .model
+            .as_deref()
+            .is_some_and(crate::types::ModelPricing::is_explicitly_free)
+        {
+            record.embedded_cost = Some(total_cost);
+        }
+        return;
+    }
+
+    let ts_ms = record.first_timestamp.map(|d| d.timestamp_millis());
+    let mut accounted_usd = 0.0f64;
+    let mut fallback_keys = Vec::new();
+    for (model, stats) in &record.model_usage {
+        if crate::types::ModelPricing::is_explicitly_free(model) {
+            continue;
+        }
+        if let Some(c) = stats.embedded_cost {
+            accounted_usd += c;
+            continue;
+        }
+        let p = crate::types::ModelPricing::for_model_at(Some(model), ts_ms);
+        let is_priced = p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0;
+        if is_priced && stats.usage.total_tokens() > 0 {
+            accounted_usd += stats.cost_usd(Some(model), ts_ms);
+        } else {
+            fallback_keys.push(model.clone());
+        }
+    }
+
+    let remainder = (total_cost - accounted_usd).max(0.0);
+    if fallback_keys.is_empty() || remainder <= 0.0 {
+        return;
+    }
+    let total_tok: u64 = fallback_keys
+        .iter()
+        .filter_map(|k| record.model_usage.get(k))
+        .map(|s| s.usage.total_tokens())
+        .sum();
+    let n = fallback_keys.len() as f64;
+    for key in fallback_keys {
+        if let Some(stats) = record.model_usage.get_mut(&key) {
+            let share = if total_tok > 0 {
+                stats.usage.total_tokens() as f64 / total_tok as f64
+            } else {
+                1.0 / n
+            };
+            stats.embedded_cost = Some(remainder * share);
+        }
+    }
 }
 
 fn parse_continue_ts(v: &Value) -> Option<DateTime<Utc>> {

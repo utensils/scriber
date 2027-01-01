@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use super::IndexStore;
 use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_TOKEN_USAGE_REVISION,
-    CURSOR_TURN_DURATION_REVISION, OPENCODE_COST_REVISION, PROVIDER_TELEMETRY_REVISION,
+    CURSOR_TURN_DURATION_REVISION, PROVIDER_COST_REVISION, PROVIDER_TELEMETRY_REVISION,
     backfill_cache_writes, compress_message, compute_logical_session_key, delete_session_derived,
     encode_msg_type, now_unix_secs, session_model_label,
 };
@@ -164,7 +164,7 @@ impl IndexStore {
         let claude_rev_key = rev_key("claude_project_path_revision");
         let claude_usage_rev_key = rev_key("claude_usage_revision");
         let cursor_rev_key = rev_key("cursor_turn_duration_revision");
-        let opencode_cost_rev_key = rev_key("opencode_cost_revision");
+        let provider_cost_rev_key = rev_key(&format!("provider_cost_revision:{provider_id}"));
         let telemetry_rev_key = rev_key(&format!("provider_telemetry_revision:{provider_id}"));
         let meta_ver = |key: &str| {
             self.meta_get(key)
@@ -179,8 +179,8 @@ impl IndexStore {
             provider_id == "claude" && meta_ver(&claude_usage_rev_key) < CLAUDE_USAGE_REVISION;
         let rederive_cursor =
             provider_id == "cursor" && meta_ver(&cursor_rev_key) < CURSOR_TURN_DURATION_REVISION;
-        let rederive_opencode_cost =
-            provider_id == "opencode" && meta_ver(&opencode_cost_rev_key) < OPENCODE_COST_REVISION;
+        let rederive_provider_cost = matches!(provider_id, "opencode" | "kilo" | "continue")
+            && meta_ver(&provider_cost_rev_key) < PROVIDER_COST_REVISION;
         let rederive_telemetry =
             provider_id != "claude" && meta_ver(&telemetry_rev_key) < PROVIDER_TELEMETRY_REVISION;
         RederiveState {
@@ -188,7 +188,7 @@ impl IndexStore {
             claude_rev_key,
             claude_usage_rev_key,
             cursor_rev_key,
-            opencode_cost_rev_key,
+            provider_cost_rev_key,
             telemetry_rev_key,
             rederive_claude_project_paths: rederive_claude,
             rederive_cursor_turn_durations: rederive_cursor,
@@ -196,7 +196,7 @@ impl IndexStore {
                 || rederive_claude
                 || rederive_claude_usage
                 || rederive_cursor
-                || rederive_opencode_cost
+                || rederive_provider_cost
                 || rederive_telemetry,
         }
     }

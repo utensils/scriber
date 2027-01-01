@@ -6,7 +6,7 @@ use rusqlite::params;
 
 use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_TOKEN_USAGE_REVISION,
-    CORRUPT_EPOCH_DURATION_THRESHOLD_MS, CURSOR_TURN_DURATION_REVISION, OPENCODE_COST_REVISION,
+    CORRUPT_EPOCH_DURATION_THRESHOLD_MS, CURSOR_TURN_DURATION_REVISION, PROVIDER_COST_REVISION,
     PROVIDER_TELEMETRY_REVISION, claude_project_from_stored_path, encode_usage_modifiers_json,
     inherit_codex_exec_wrapper_models_tx, join_strings, now_unix_secs, reconcile_codex_copies,
 };
@@ -18,7 +18,7 @@ pub(super) struct RederiveState {
     pub(super) claude_rev_key: String,
     pub(super) claude_usage_rev_key: String,
     pub(super) cursor_rev_key: String,
-    pub(super) opencode_cost_rev_key: String,
+    pub(super) provider_cost_rev_key: String,
     pub(super) telemetry_rev_key: String,
     pub(super) rederive_claude_project_paths: bool,
     pub(super) rederive_cursor_turn_durations: bool,
@@ -101,12 +101,12 @@ pub(super) fn stamp_provider_sync_meta(
                 CURSOR_TURN_DURATION_REVISION.to_string()
             ],
         )?;
-    } else if provider_id == "opencode" {
+    } else if matches!(provider_id, "opencode" | "kilo" | "continue") {
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             params![
-                rederive.opencode_cost_rev_key,
-                OPENCODE_COST_REVISION.to_string()
+                rederive.provider_cost_rev_key,
+                PROVIDER_COST_REVISION.to_string()
             ],
         )?;
     }

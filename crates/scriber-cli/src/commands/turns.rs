@@ -220,4 +220,51 @@ mod tests {
         assert_eq!(rows[0].p50_duration_ms, 3_000.0);
         assert_eq!(rows[0].max_duration_ms, 5_000);
     }
+
+    #[test]
+    fn canonical_turn_stats_does_not_merge_unrelated_repo_internal_worktrees() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let _store = IndexStore::open_at(&db_path).unwrap();
+        drop(_store);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for (id, proj, dur) in [
+            (
+                1,
+                "/Users/dev/Projects/acme/app/worktrees/feat/login",
+                2_000,
+            ),
+            (
+                2,
+                "/Users/dev/Projects/other/svc/worktrees/feat/search",
+                4_000,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, indexed_at, provider, host, present_on_disk)
+                 VALUES (?1, ?2, ?3, 10, 1000, ?4, 1000, 'codex', '', 1)",
+                rusqlite::params![id, proj, format!("/tmp/u{id}.jsonl"), format!("u{id}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO turn_durations (session_rowid, turn_number, duration_ms, timestamp)
+                 VALUES (?1, 1, ?2, '2026-12-31T00:00:00Z')",
+                rusqlite::params![id, dur],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = IndexStore::open_at(&db_path).unwrap();
+        let rows = canonical_turn_stats(&store, None, &ResolvedFilter::default()).unwrap();
+        let names: Vec<&str> = rows.iter().map(|r| r.project.as_str()).collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "unrelated repos must stay separate: {names:?}"
+        );
+        assert!(names.contains(&"acme/app"));
+        assert!(names.contains(&"other/svc"));
+    }
 }

@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,16 +50,16 @@ fn validate_watch_options(opts: &WatchOptions<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn poll_watch_remotes_on(idx: &mut IndexStore, quiet: bool) {
+pub(super) fn poll_watch_remotes_on(idx: &mut IndexStore, quiet_info: bool) {
+    let ts = Local::now().format("%H:%M:%S").to_string();
     let cfg = match remotes_config() {
         Ok(c) => c,
         Err(err) => {
-            if !quiet {
-                eprintln!(
-                    "{} failed to load remotes.json: {err:#}",
-                    ui::level_warn("[remote sync]")
-                );
-            }
+            eprintln!(
+                "{} {} failed to load remotes.json: {err:#}",
+                ui::timestamp(&ts),
+                ui::level_warn("[remote sync]")
+            );
             return;
         }
     };
@@ -66,39 +68,97 @@ pub(super) fn poll_watch_remotes_on(idx: &mut IndexStore, quiet: bool) {
         return;
     }
     let outcomes = sync_remote_targets_best_effort(idx, &targets);
-    if quiet {
-        return;
-    }
-    let ts = Local::now().format("%H:%M:%S").to_string();
-    let mut parts = Vec::with_capacity(outcomes.len());
+    let mut info_parts = Vec::new();
     for outcome in &outcomes {
         if let Some(ref rep) = outcome.report {
-            parts.push(format!("{}: {} updated", rep.host, rep.updated_sessions));
+            for warn in &rep.warnings {
+                eprintln!(
+                    "{} {} {}: {warn}",
+                    ui::timestamp(&ts),
+                    ui::level_warn("[remote sync]"),
+                    rep.host
+                );
+            }
+            if !quiet_info {
+                info_parts.push(format!("{}: {} updated", rep.host, rep.updated_sessions));
+            }
         } else if let Some(ref err) = outcome.error {
-            parts.push(format!("{}: error ({err})", outcome.host));
+            eprintln!(
+                "{} {} {} failed: {err}",
+                ui::timestamp(&ts),
+                ui::level_warn("[remote sync]"),
+                outcome.host
+            );
         }
     }
-    if !parts.is_empty() {
+    if !quiet_info && !info_parts.is_empty() {
         eprintln!(
             "{} {} {}",
             ui::timestamp(&ts),
             ui::level_debug("[remote sync]"),
-            parts.join(", ")
+            info_parts.join(", ")
         );
     }
 }
 
 fn poll_watch_remotes() {
-    if let Ok(mut idx) = IndexStore::open() {
-        poll_watch_remotes_on(&mut idx, false);
+    match IndexStore::open() {
+        Ok(mut idx) => poll_watch_remotes_on(&mut idx, false),
+        Err(err) => {
+            let ts = Local::now().format("%H:%M:%S").to_string();
+            eprintln!(
+                "{} {} failed to open index: {err:#}",
+                ui::timestamp(&ts),
+                ui::level_warn("[remote sync]")
+            );
+        }
     }
 }
 
-fn poll_local_sync() {
-    if let Ok(providers) = enabled_default()
-        && let Ok(mut idx) = IndexStore::open()
+fn spawn_remote_sync_if_idle(in_flight: &Arc<AtomicBool>) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
     {
-        let _ = idx.ensure_fresh(&providers);
+        return;
+    }
+    let flag = Arc::clone(in_flight);
+    thread::spawn(move || {
+        poll_watch_remotes();
+        flag.store(false, Ordering::Release);
+    });
+}
+
+fn poll_local_sync() {
+    let ts = Local::now().format("%H:%M:%S").to_string();
+    let providers = match enabled_default() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!(
+                "{} {} failed to discover providers: {err:#}",
+                ui::timestamp(&ts),
+                ui::level_warn("[sync]")
+            );
+            return;
+        }
+    };
+    match IndexStore::open() {
+        Ok(mut idx) => {
+            if let Err(err) = idx.ensure_fresh(&providers) {
+                eprintln!(
+                    "{} {} local refresh failed: {err:#}",
+                    ui::timestamp(&ts),
+                    ui::level_warn("[sync]")
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "{} {} failed to open index: {err:#}",
+                ui::timestamp(&ts),
+                ui::level_warn("[sync]")
+            );
+        }
     }
 }
 
@@ -135,8 +195,13 @@ fn run_sync_only_loop(
     alert_interval: Duration,
     remote_interval: Duration,
 ) -> Result<()> {
+    // Fail fast on a corrupt/unreadable index or broken provider config
+    // instead of looping silently.
+    let _ = enabled_default()?;
+    let _ = IndexStore::open()?;
+
     eprintln!(
-        "Running background sync loop (local every {}s; Ctrl-C to exit)",
+        "Running background sync loop (checking local freshness every {}s; Ctrl-C to exit)",
         alert_interval.as_secs()
     );
     print_watch_banners(opts, alerts, remote_interval);
@@ -145,6 +210,17 @@ fn run_sync_only_loop(
     let mut last_remote_sync: Option<Instant> = None;
 
     loop {
+        // Sync remotes BEFORE evaluating budget alerts so thresholds always
+        // reflect fresh multi-host spend.
+        if opts.remotes
+            && last_remote_sync
+                .map(|t| t.elapsed() >= remote_interval)
+                .unwrap_or(true)
+        {
+            poll_watch_remotes();
+            last_remote_sync = Some(Instant::now());
+        }
+
         if last_local_check
             .map(|t| t.elapsed() >= alert_interval)
             .unwrap_or(true)
@@ -157,15 +233,6 @@ fn run_sync_only_loop(
                 poll_local_sync();
             }
             last_local_check = Some(Instant::now());
-        }
-
-        if opts.remotes
-            && last_remote_sync
-                .map(|t| t.elapsed() >= remote_interval)
-                .unwrap_or(true)
-        {
-            poll_watch_remotes();
-            last_remote_sync = Some(Instant::now());
         }
 
         thread::sleep(Duration::from_secs(1));
@@ -212,8 +279,20 @@ pub fn run(opts: WatchOptions<'_>) -> Result<()> {
     let mut leftover: Vec<u8> = Vec::new();
     let mut last_alert_check: Option<Instant> = None;
     let mut last_remote_sync: Option<Instant> = None;
+    let remote_in_flight = Arc::new(AtomicBool::new(false));
 
     loop {
+        // Trigger background remote sync off the tailing thread so SSH/rsync
+        // never blocks log streaming or misses file truncations.
+        if opts.remotes
+            && last_remote_sync
+                .map(|t| t.elapsed() >= remote_interval)
+                .unwrap_or(true)
+        {
+            spawn_remote_sync_if_idle(&remote_in_flight);
+            last_remote_sync = Some(Instant::now());
+        }
+
         if alerts.alerts_active
             && let Some(budget) = alerts.budget_usd
             && last_alert_check
@@ -222,15 +301,6 @@ pub fn run(opts: WatchOptions<'_>) -> Result<()> {
         {
             poll_watch_alerts(budget, &alerts);
             last_alert_check = Some(Instant::now());
-        }
-
-        if opts.remotes
-            && last_remote_sync
-                .map(|t| t.elapsed() >= remote_interval)
-                .unwrap_or(true)
-        {
-            poll_watch_remotes();
-            last_remote_sync = Some(Instant::now());
         }
 
         let len = file_len(&path);

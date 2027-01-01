@@ -127,6 +127,7 @@ impl SessionProvider for ContinueProvider {
         }
 
         let mut seen_files = BTreeSet::new();
+        let mut incomplete_cost_models = BTreeSet::new();
         if let Some(history) = val["history"].as_array() {
             for item in history {
                 apply_continue_history_item(
@@ -134,6 +135,7 @@ impl SessionProvider for ContinueProvider {
                     item,
                     default_model.as_deref(),
                     &mut seen_files,
+                    &mut incomplete_cost_models,
                 );
             }
         }
@@ -141,8 +143,9 @@ impl SessionProvider for ContinueProvider {
         // For any priced model that accumulated tokenized turns, clear any
         // embedded cost from an isolated tokenless turn so the priced rate
         // card applies to the full tokenized usage instead of getting clobbered.
+        let ts_ms = record.first_timestamp.map(|d| d.timestamp_millis());
         for (model, stats) in &mut record.model_usage {
-            let p = crate::types::ModelPricing::for_model(Some(model));
+            let p = crate::types::ModelPricing::for_model_at(Some(model), ts_ms);
             let is_priced = p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0;
             if is_priced && stats.usage.total_tokens() > 0 {
                 stats.embedded_cost = None;
@@ -150,7 +153,7 @@ impl SessionProvider for ContinueProvider {
         }
 
         // Use Continue's session-level `usage.totalCost` ONLY as a fallback
-        // for tokenless sessions or unpriced, non-free models. Continue CLI's
+        // for tokenless sessions or unpriced, non-local models. Continue CLI's
         // internal estimator falls back to a flat $1/$2 rate (ignoring cache
         // tokens) for Claude 5.x and slash-routed IDs, so priced models with
         // tokens stay `'computed'` and local/`:free` models stay `$0`.
@@ -158,7 +161,7 @@ impl SessionProvider for ContinueProvider {
             .as_f64()
             .filter(|c| c.is_finite() && *c > 0.0)
         {
-            apply_session_total_cost(&mut record, total_cost);
+            apply_session_total_cost(&mut record, total_cost, &incomplete_cost_models);
         }
 
         if record.duration_ms == 0
@@ -237,6 +240,7 @@ fn apply_continue_history_item(
     item: &Value,
     default_model: Option<&str>,
     seen_files: &mut BTreeSet<String>,
+    incomplete_cost_models: &mut BTreeSet<String>,
 ) {
     let msg = if item["message"].is_object() {
         &item["message"]
@@ -283,7 +287,7 @@ fn apply_continue_history_item(
         if let Some(m) = model {
             record.model = Some(m.to_string());
         }
-        apply_continue_usage(record, msg, item, model);
+        apply_continue_usage(record, msg, item, model, incomplete_cost_models);
         if let Some(calls) = msg["toolCalls"]
             .as_array()
             .or_else(|| item["toolCallStates"].as_array())
@@ -315,11 +319,41 @@ fn apply_continue_history_item(
     }
 }
 
+/// Return `true` when `model` is a local self-hosted runtime or `:free`
+/// endpoint whose reported `totalCost` should be ignored (unless the user
+/// configured an explicit pricing override). Cloud-routed hubs like
+/// `huggingface/` / `hf.co/` are excluded here so paid Inference API costs
+/// reported by Continue are preserved.
+fn is_local_or_free_continue_model(model: &str) -> bool {
+    let raw = model.trim().to_ascii_lowercase();
+    let p = crate::types::ModelPricing::for_model(Some(&raw));
+    if p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0 {
+        return false;
+    }
+    raw.ends_with(":free")
+        || raw.starts_with("ollama/")
+        || raw.starts_with("ollama-")
+        || raw.starts_with("ollama_chat/")
+        || raw.starts_with("local/")
+        || raw.starts_with("lmstudio/")
+        || raw.starts_with("lmstudio-")
+        || raw.starts_with("vllm/")
+        || raw.starts_with("mlx/")
+        || raw.starts_with("mlx-")
+        || raw.starts_with("mlx-community/")
+        || raw.starts_with("gguf/")
+        || raw.starts_with("llama.cpp/")
+        || raw.starts_with("bonsai2-")
+        || raw.starts_with("plato/")
+        || raw.starts_with("hal9000/")
+}
+
 fn apply_continue_usage(
     record: &mut ProviderRecord,
     msg: &Value,
     item: &Value,
     model: Option<&str>,
+    incomplete_cost_models: &mut BTreeSet<String>,
 ) {
     let usage = if msg["usage"].is_object() {
         &msg["usage"]
@@ -376,34 +410,38 @@ fn apply_continue_usage(
         .or_else(|| usage["output_tokens"].as_u64())
         .or_else(|| usage["completion_tokens"].as_u64())
         .unwrap_or(0);
-    // Preserve unrounded per-message `totalCost`/`cost` only when tokens are
+    // Preserve positive per-message `totalCost`/`cost` only when tokens are
     // absent or the model has no built-in scriber rate card, and never for
-    // explicitly free/local models (Ollama, `:free`, MLX, etc.).
-    let is_explicitly_free = model.is_some_and(crate::types::ModelPricing::is_explicitly_free);
+    // local/Ollama/`:free` models. Do not pin `0.0` on unpriced models so a
+    // session-level `usage.totalCost` can still backfill the session.
+    let is_local_free = model.is_some_and(is_local_or_free_continue_model);
     let model_is_priced = model.is_some_and(|m| {
         let p = crate::types::ModelPricing::for_model(Some(m));
         p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
     });
     let has_tokens = inp > 0 || out > 0 || cr > 0 || cw > 0;
-    let msg_cost = if is_explicitly_free || (has_tokens && model_is_priced) {
+    let positive_msg_cost = if is_local_free || (has_tokens && model_is_priced) {
         None
     } else {
         usage["totalCost"]
             .as_f64()
             .or_else(|| usage["cost"].as_f64())
-            .filter(|c| c.is_finite() && *c >= 0.0)
+            .filter(|c| c.is_finite() && *c > 0.0)
     };
-    if !has_tokens && msg_cost.is_none() {
+    if !has_tokens && positive_msg_cost.is_none() {
         return;
     }
     let key = model.unwrap_or("unknown").to_string();
+    if positive_msg_cost.is_none() {
+        incomplete_cost_models.insert(key.clone());
+    }
     let stats = record.model_usage.entry(key).or_default();
     stats.usage.input_tokens += inp;
     stats.usage.output_tokens += out;
     stats.usage.cache_read_tokens += cr;
     stats.usage.cache_creation_tokens += cw;
     stats.assistant_message_count += 1;
-    if let Some(c) = msg_cost {
+    if let Some(c) = positive_msg_cost {
         stats.embedded_cost = Some(stats.embedded_cost.unwrap_or(0.0) + c);
     }
     record.usage.input_tokens += inp;
@@ -412,16 +450,21 @@ fn apply_continue_usage(
     record.usage.cache_creation_tokens += cw;
 }
 
-/// Allocate session-level `totalCost` across unpriced, non-free models that
-/// lack per-message embedded costs, subtracting already-accounted costs from
-/// priced models and per-message embedded costs so mixed sessions never
-/// double-count or fabricate charges for local/Ollama/`:free` models.
-fn apply_session_total_cost(record: &mut ProviderRecord, total_cost: f64) {
+/// Allocate session-level `totalCost` across unpriced, non-local models that
+/// lack complete per-message embedded costs, subtracting already-accounted
+/// costs from priced models and partial per-message embedded costs so mixed
+/// sessions never double-count or fabricate charges for local/Ollama/`:free`
+/// models.
+fn apply_session_total_cost(
+    record: &mut ProviderRecord,
+    total_cost: f64,
+    incomplete_cost_models: &BTreeSet<String>,
+) {
     if record.model_usage.is_empty() {
         if !record
             .model
             .as_deref()
-            .is_some_and(crate::types::ModelPricing::is_explicitly_free)
+            .is_some_and(is_local_or_free_continue_model)
         {
             record.embedded_cost = Some(total_cost);
         }
@@ -432,17 +475,20 @@ fn apply_session_total_cost(record: &mut ProviderRecord, total_cost: f64) {
     let mut accounted_usd = 0.0f64;
     let mut fallback_keys = Vec::new();
     for (model, stats) in &record.model_usage {
-        if crate::types::ModelPricing::is_explicitly_free(model) {
-            continue;
-        }
-        if let Some(c) = stats.embedded_cost {
-            accounted_usd += c;
+        if is_local_or_free_continue_model(model) {
             continue;
         }
         let p = crate::types::ModelPricing::for_model_at(Some(model), ts_ms);
         let is_priced = p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0;
         if is_priced && stats.usage.total_tokens() > 0 {
             accounted_usd += stats.cost_usd(Some(model), ts_ms);
+            continue;
+        }
+        if let Some(c) = stats.embedded_cost {
+            accounted_usd += c;
+            if incomplete_cost_models.contains(model) {
+                fallback_keys.push(model.clone());
+            }
         } else {
             fallback_keys.push(model.clone());
         }
@@ -465,7 +511,7 @@ fn apply_session_total_cost(record: &mut ProviderRecord, total_cost: f64) {
             } else {
                 1.0 / n
             };
-            stats.embedded_cost = Some(remainder * share);
+            stats.embedded_cost = Some(stats.embedded_cost.unwrap_or(0.0) + remainder * share);
         }
     }
 }

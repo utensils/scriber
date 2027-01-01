@@ -137,33 +137,50 @@ pub(crate) fn shorten_file_for_project(file_path: &str, top_project: Option<&str
 
 /// When two or more rows render to the exact same `(display_file, top_proj)`
 /// pair (e.g., repo-relative `src/main/resources/application.yaml` across
-/// distinct sibling checkouts `.../template/eval`, `.../template/eval-w2`,
-/// `.../template/eval-w4`), prefix `display_file` with the distinguishing leaf
-/// directory from `raw_top_project` so every row is immediately recognizable.
+/// distinct sibling checkouts `.../template/eval`, `.../template/eval-w2`, or
+/// nested `.../svc-a/eval` vs `.../svc-b/eval`), prefix `display_file` with as
+/// many trailing segments from `raw_proj` as needed (up to 4) until the rows
+/// become distinguishable.
 fn disambiguate_colliding_files(rows: &mut [PreparedFileRow<'_>]) {
-    let mut counts: HashMap<(String, String), usize> = HashMap::new();
-    for row in rows.iter() {
-        *counts
-            .entry((row.display_file.clone(), row.top_proj.clone()))
-            .or_insert(0) += 1;
-    }
-    for row in rows.iter_mut() {
-        if counts
-            .get(&(row.display_file.clone(), row.top_proj.clone()))
-            .copied()
-            .unwrap_or(0)
-            <= 1
-        {
-            continue;
+    let base_display: Vec<String> = rows.iter().map(|r| r.display_file.clone()).collect();
+    for depth in 1..=4 {
+        let mut counts: HashMap<(String, String), usize> = HashMap::new();
+        for row in rows.iter() {
+            *counts
+                .entry((row.display_file.clone(), row.top_proj.clone()))
+                .or_insert(0) += 1;
         }
-        if let Some(leaf) = row
-            .raw_proj
-            .map(|p| p.trim_end_matches('/'))
-            .and_then(|p| p.rsplit('/').next())
-            .filter(|leaf| !leaf.is_empty())
-            && !row.display_file.starts_with(&format!("{leaf}/"))
-        {
-            row.display_file = format!("{leaf}/{}", row.display_file);
+        let mut changed = false;
+        for (idx, row) in rows.iter_mut().enumerate() {
+            if counts
+                .get(&(row.display_file.clone(), row.top_proj.clone()))
+                .copied()
+                .unwrap_or(0)
+                <= 1
+            {
+                continue;
+            }
+            let Some(raw) = row.raw_proj.map(|p| p.trim_end_matches('/')) else {
+                continue;
+            };
+            let segs: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.len() < depth {
+                continue;
+            }
+            let prefix = segs[segs.len() - depth..].join("/");
+            let base = &base_display[idx];
+            let candidate = if base.starts_with(&format!("{prefix}/")) {
+                base.clone()
+            } else {
+                format!("{prefix}/{base}")
+            };
+            if candidate != row.display_file {
+                row.display_file = candidate;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 }
@@ -210,5 +227,36 @@ mod tests {
             "eval/src/main/resources/application.yaml"
         );
         assert_eq!(rows[2].display_file, "CHANGELOG.md");
+    }
+
+    #[test]
+    fn disambiguate_colliding_files_walks_up_when_leaf_folders_also_collide() {
+        let mut rows = vec![
+            PreparedFileRow {
+                display_file: "src/main/resources/application.yaml".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/svc-a/eval"),
+                mod_count: 20,
+                sess_count: 10,
+                last_touched: "2026-06-25".to_string(),
+            },
+            PreparedFileRow {
+                display_file: "src/main/resources/application.yaml".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/svc-b/eval"),
+                mod_count: 15,
+                sess_count: 8,
+                last_touched: "2026-06-25".to_string(),
+            },
+        ];
+        disambiguate_colliding_files(&mut rows);
+        assert_eq!(
+            rows[0].display_file,
+            "svc-a/eval/src/main/resources/application.yaml"
+        );
+        assert_eq!(
+            rows[1].display_file,
+            "svc-b/eval/src/main/resources/application.yaml"
+        );
     }
 }

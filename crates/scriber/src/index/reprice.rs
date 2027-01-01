@@ -7,7 +7,7 @@ use super::IndexStore;
 use super::helpers::{
     CLAUDE_PROJECT_PATH_REVISION, CLAUDE_USAGE_REVISION, CODEX_FORK_MODEL_REVISION,
     CODEX_INHERIT_WRAPPER_MODEL_SQL, CODEX_TOKEN_USAGE_REVISION, CURSOR_TURN_DURATION_REVISION,
-    OPENCODE_COST_REVISION, PR_LINK_DERIVATION_REVISION, PRICING_REVISION,
+    PR_LINK_DERIVATION_REVISION, PRICING_REVISION, PROVIDER_COST_REVISION,
     PROVIDER_TELEMETRY_REVISION, STALE_SECS, codex_forked_from_id_from_file, now_unix_secs,
     parse_usage_modifiers_json,
 };
@@ -87,11 +87,11 @@ impl IndexStore {
                         .unwrap_or(0)
                         < CURSOR_TURN_DURATION_REVISION
                 }
-                "opencode" => {
-                    self.meta_get("opencode_cost_revision")
+                "opencode" | "kilo" | "continue" => {
+                    self.meta_get(&format!("provider_cost_revision:{id}"))
                         .and_then(|s| s.parse::<i64>().ok())
                         .unwrap_or(0)
-                        < OPENCODE_COST_REVISION
+                        < PROVIDER_COST_REVISION
                 }
                 _ => false,
             };

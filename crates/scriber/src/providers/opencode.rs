@@ -274,13 +274,15 @@ fn parse_database(file: &DiscoveredFile) -> Result<ProviderRecord> {
             row.get::<_, i64>(2)?,
         ))
     })?;
+    let mut cost_acc: std::collections::HashMap<String, OpenCodeCostAcc> =
+        std::collections::HashMap::new();
     for row in rows {
         let (message_id, data, ts) = row?;
         let msg: Value = serde_json::from_str(&data)?;
         let parts = parts_by_msg.remove(&message_id).unwrap_or_default();
-        accumulate(&mut record, &msg, &parts, Some(ts));
+        accumulate(&mut record, &mut cost_acc, &msg, &parts, Some(ts));
     }
-    finish(&mut record);
+    finish(&mut record, &cost_acc);
     Ok(record)
 }
 
@@ -312,6 +314,8 @@ fn parse_legacy(file: &DiscoveredFile, storage: &Path) -> Result<ProviderRecord>
         last_timestamp: millis(&session["time"]["updated"]),
         ..Default::default()
     };
+    let mut cost_acc: std::collections::HashMap<String, OpenCodeCostAcc> =
+        std::collections::HashMap::new();
     for path in json_files(&storage.join("message").join(id))? {
         let msg: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         let msg_id = msg["id"]
@@ -322,9 +326,15 @@ fn parse_legacy(file: &DiscoveredFile, storage: &Path) -> Result<ProviderRecord>
         for part in json_files(&storage.join("part").join(msg_id))? {
             parts.push(serde_json::from_slice::<Value>(&std::fs::read(part)?)?);
         }
-        accumulate(&mut record, &msg, &parts, msg["time"]["created"].as_i64());
+        accumulate(
+            &mut record,
+            &mut cost_acc,
+            &msg,
+            &parts,
+            msg["time"]["created"].as_i64(),
+        );
     }
-    finish(&mut record);
+    finish(&mut record, &cost_acc);
     Ok(record)
 }
 
@@ -332,8 +342,16 @@ fn millis(v: &Value) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis(v.as_i64()?)
 }
 
+#[derive(Default)]
+struct OpenCodeCostAcc {
+    positive_cost: Option<f64>,
+    zero_cost_usage: crate::types::TokenUsage,
+    saw_zero_cost_field: bool,
+}
+
 fn accumulate(
     record: &mut ProviderRecord,
+    cost_acc: &mut std::collections::HashMap<String, OpenCodeCostAcc>,
     msg: &Value,
     parts: &[Value],
     timestamp_ms: Option<i64>,
@@ -369,14 +387,8 @@ fn accumulate(
         let msg_cr = msg["tokens"]["cache"]["read"].as_u64().unwrap_or(0);
         let writes = msg["tokens"]["cache"]["write"].as_u64();
         let msg_cw = writes.unwrap_or(0);
-        let msg_has_tokens = msg_in > 0 || msg_out > 0 || msg_cr > 0 || msg_cw > 0;
-        let is_copilot = key.to_ascii_lowercase().starts_with("github-copilot/");
-        let model_is_priced = !is_copilot && {
-            let p = crate::types::ModelPricing::for_model(Some(&key));
-            p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
-        };
 
-        let stats = record.model_usage.entry(key).or_default();
+        let stats = record.model_usage.entry(key.clone()).or_default();
         stats.assistant_message_count += 1;
         stats.usage.input_tokens += msg_in;
         stats.usage.output_tokens += msg_out;
@@ -386,13 +398,24 @@ fn accumulate(
             record.cache_write_coverage.observe(writes);
         }
         stats.usage.cache_creation_tokens += msg_cw;
-        if let Some(cost) = msg["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
-            // OpenCode logs `cost: 0` on subscription/OAuth runs or when its
-            // internal price table lacks a cloud model. Fall back to scriber's
-            // rate card for known priced cloud models with tokens while keeping
-            // positive costs, local/free models, and GitHub Copilot verbatim.
-            if cost > 0.0 || !model_is_priced || !msg_has_tokens {
-                stats.embedded_cost = Some(stats.embedded_cost.unwrap_or(0.0) + cost);
+
+        let acc = cost_acc.entry(key).or_default();
+        match msg["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
+            Some(cost) if cost > 0.0 => {
+                acc.positive_cost = Some(acc.positive_cost.unwrap_or(0.0) + cost);
+            }
+            Some(_) => {
+                acc.saw_zero_cost_field = true;
+                acc.zero_cost_usage.input_tokens += msg_in;
+                acc.zero_cost_usage.output_tokens += msg_out;
+                acc.zero_cost_usage.cache_read_tokens += msg_cr;
+                acc.zero_cost_usage.cache_creation_tokens += msg_cw;
+            }
+            None => {
+                acc.zero_cost_usage.input_tokens += msg_in;
+                acc.zero_cost_usage.output_tokens += msg_out;
+                acc.zero_cost_usage.cache_read_tokens += msg_cr;
+                acc.zero_cost_usage.cache_creation_tokens += msg_cw;
             }
         }
         if let Some(reason) = msg["finish"].as_str() {
@@ -465,9 +488,45 @@ fn accumulate(
     }
 }
 
-fn finish(record: &mut ProviderRecord) {
+fn finish(
+    record: &mut ProviderRecord,
+    cost_acc: &std::collections::HashMap<String, OpenCodeCostAcc>,
+) {
     if let (Some(start), Some(end)) = (record.first_timestamp, record.last_timestamp) {
         record.duration_ms = (end - start).num_milliseconds().max(0) as u64;
+    }
+    let ts_ms = record.first_timestamp.map(|dt| dt.timestamp_millis());
+    for (key, stats) in &mut record.model_usage {
+        let Some(acc) = cost_acc.get(key) else {
+            continue;
+        };
+        let is_copilot = key.to_ascii_lowercase().starts_with("github-copilot/");
+        let is_priced_cloud = !is_copilot && {
+            let p = crate::types::ModelPricing::for_model_at(Some(key), ts_ms);
+            p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
+        };
+        if is_priced_cloud {
+            // OpenCode logs `cost: 0` on subscription/OAuth runs or missing
+            // internal price entries. When all messages reported zero/missing
+            // cost, leave `embedded_cost = None` so `cost_source = 'computed'`
+            // and future pricing revisions reprice cleanly. When a model mixes
+            // positive-cost messages with zero-cost tokenized messages, price
+            // the zero-cost token subset separately so no tokens are lost.
+            if let Some(pos) = acc.positive_cost {
+                let extra = if acc.zero_cost_usage.total_tokens() > 0 {
+                    acc.zero_cost_usage.cost_for_model_at(Some(key), ts_ms)
+                } else {
+                    0.0
+                };
+                stats.embedded_cost = Some(pos + extra);
+            } else if stats.usage.total_tokens() == 0 && acc.saw_zero_cost_field {
+                stats.embedded_cost = Some(0.0);
+            }
+        } else if let Some(pos) = acc.positive_cost {
+            stats.embedded_cost = Some(pos);
+        } else if acc.saw_zero_cost_field {
+            stats.embedded_cost = Some(0.0);
+        }
     }
     if !record.model_usage.is_empty()
         && record

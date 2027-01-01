@@ -136,17 +136,44 @@ pub(super) fn run_check_alerts(
 }
 
 pub(super) fn poll_watch_alerts(budget: f64, alerts: &ResolvedAlertConfig) {
-    if let Ok(providers) = enabled_default()
-        && let Ok(mut idx) = IndexStore::open()
-    {
-        let _ = idx.ensure_fresh(&providers);
-        if let Ok(events) = evaluate_budget_alerts(
-            &mut idx,
-            budget,
-            &alerts.thresholds,
-            alerts.alert_cmd.as_deref(),
-            alerts.notify,
-        ) {
+    let ts = Local::now().format("%H:%M:%S").to_string();
+    let providers = match enabled_default() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!(
+                "{} {} failed to discover providers: {err:#}",
+                ui::timestamp(&ts),
+                ui::level_warn("[budget alert]")
+            );
+            return;
+        }
+    };
+    let mut idx = match IndexStore::open() {
+        Ok(i) => i,
+        Err(err) => {
+            eprintln!(
+                "{} {} failed to open index: {err:#}",
+                ui::timestamp(&ts),
+                ui::level_warn("[budget alert]")
+            );
+            return;
+        }
+    };
+    if let Err(err) = idx.ensure_fresh(&providers) {
+        eprintln!(
+            "{} {} local refresh failed: {err:#}",
+            ui::timestamp(&ts),
+            ui::level_warn("[budget alert]")
+        );
+    }
+    match evaluate_budget_alerts(
+        &mut idx,
+        budget,
+        &alerts.thresholds,
+        alerts.alert_cmd.as_deref(),
+        alerts.notify,
+    ) {
+        Ok(events) => {
             for ev in events.into_iter().filter(|e| e.newly_triggered) {
                 eprintln!(
                     "{} {} crossed {:.0}% ({:.1}% used: {} / {}, projected {})",
@@ -159,6 +186,13 @@ pub(super) fn poll_watch_alerts(budget: f64, alerts: &ResolvedAlertConfig) {
                     ui::fmt_cost(ev.projected_month_end_usd),
                 );
             }
+        }
+        Err(err) => {
+            eprintln!(
+                "{} {} evaluation failed: {err:#}",
+                ui::timestamp(&ts),
+                ui::level_warn("[budget alert]")
+            );
         }
     }
 }

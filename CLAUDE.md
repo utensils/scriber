@@ -289,7 +289,7 @@ scriber-cli::commands::<name>::run(&ResolvedFilter)  →  stdout (tables + palet
   `--budget`, `--plan`), `stats` (`summary/`/`tools`/`--canonical`/`files`/`prs`/
   `turns`/`timeline`/`activity`), `export`, `sync/` (with read-only `--status`/
   `--deep`, `--remote`, `--merge <db>`, `--prune`, `--vacuum`, `--rebuild`), plus System
-  commands `mcp/` (`mod`, `tools`), `watch` (with `--check-alerts`/`--alert-cmd`/`--notify`),
+  commands `mcp/` (`mod`, `tools`), `watch/` (`mod`, `alerts`; with `--check-alerts`/`--alert-cmd`/`--notify`/`--remotes`/`--remote-interval`/`--sync-only`),
   `skills`, `completions`, and `update/`.
 - `crates/scriber/tests/` — library, index, provider, retention, multi-host, and
   `architecture_guardrails_tests/` integration suites (large suites use `tests/<suite>/main.rs`

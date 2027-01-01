@@ -68,10 +68,10 @@ something you need to debug.
 
 ## Relationship to the index
 
-Watch reads the log _file_ directly; it does not update
-`~/.scriber/index.db`. The index picks up the completed session the next time
-you run a read command (summary, cost, sessions, …) and staleness has
-elapsed.
+When tailing a log file without `--remotes` or budget alerts, `watch` reads the
+log _file_ directly without updating `~/.scriber/index.db`. When `--remotes`,
+`--sync-only`, or budget alerts are enabled, `watch` periodically refreshes
+local providers and/or configured SSH remotes in `~/.scriber/index.db`.
 
 ## Headless multi-host sync daemon
 
@@ -90,7 +90,9 @@ hosts stay fresh in `~/.scriber/index.db` without manual `scriber sync` runs.
 
 - **Budget alert hooks:** Scriber populates `SCRIBER_ALERT_MONTH`, `SCRIBER_ALERT_THRESHOLD_PCT`, `SCRIBER_ALERT_USED_PCT`, `SCRIBER_ALERT_SPENT_USD`, `SCRIBER_ALERT_BUDGET_USD`, and `SCRIBER_ALERT_PROJECTED_USD` in the environment of `--alert-cmd` (or configure `watch_alerts` in `config.json`).
 - **One-shot mode:** Use `scriber watch --check-alerts --remotes --json` in cron jobs or shell prompts.
-- **No network transport.** If `claude` is running on a remote host, either
-  mount the log over SSHFS/NFS or run `scriber watch` on the remote host.
+- **Remote logs vs. remote index sync:** Log tailing (`--follow`) reads a local
+  file (mount over SSHFS/NFS or run `scriber watch` on the remote host to tail a
+  remote debug log). Pass `--remotes` to sync remote _sessions_ into
+  `~/.scriber/index.db` over SSH from `remotes.json`.
 - **Terminal width.** The formatter adapts to `COLUMNS`; long tool args wrap.
 - **See also:** [Watch mode guide](/guide/watch) for the broader ergonomics.

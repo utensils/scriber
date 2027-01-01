@@ -427,3 +427,142 @@ fn continue_mixed_session_free_model_and_tokenless_cost_edge_cases() {
         sonnet.cost_usd
     );
 }
+
+#[test]
+fn opencode_empty_and_mixed_cost_messages_and_continue_partial_cost_and_upgrade_revisions() {
+    use scriber::providers::{ContinueProvider, KiloProvider};
+
+    let tmp = TempDir::new().unwrap();
+    let oc_root = tmp.path().join("opencode");
+    let storage = oc_root.join("storage");
+
+    // OpenCode session 1: one empty aborted message with `cost: 0` PLUS a
+    // tokenized Opus 4.1 turn with `cost: 0` -> must still fall back to $22.50.
+    write(
+        &storage.join("session/project/oc-aborted.json"),
+        &json!({"id":"oc-aborted","directory":"/work/oc","time":{"created":1000000,"updated":1060000}}),
+    );
+    write(
+        &storage.join("message/oc-aborted/m0.json"),
+        &json!({"id":"m0","role":"assistant","modelID":"claude-opus-4-1","providerID":"anthropic","cost":0,"tokens":{"input":0,"output":0}}),
+    );
+    write(
+        &storage.join("message/oc-aborted/m1.json"),
+        &json!({"id":"m1","role":"assistant","modelID":"claude-opus-4-1","providerID":"anthropic","cost":0,"tokens":{"input":1000000,"output":100000}}),
+    );
+
+    // OpenCode session 2: mixed positive $0.05 turn + zero-cost 1M/100K turn
+    // on Opus 4.1 -> must total $22.55 (never drop the zero-cost tokens).
+    write(
+        &storage.join("session/project/oc-mixed.json"),
+        &json!({"id":"oc-mixed","directory":"/work/oc","time":{"created":1000000,"updated":1060000}}),
+    );
+    write(
+        &storage.join("message/oc-mixed/m0.json"),
+        &json!({"id":"m0","role":"assistant","modelID":"claude-opus-4-1","providerID":"anthropic","cost":0.05,"tokens":{"input":100,"output":50}}),
+    );
+    write(
+        &storage.join("message/oc-mixed/m1.json"),
+        &json!({"id":"m1","role":"assistant","modelID":"claude-opus-4-1","providerID":"anthropic","cost":0,"tokens":{"input":1000000,"output":100000}}),
+    );
+
+    // Continue sessions: unpriced model with (a) `cost: 0` message + session $5.00
+    // and (b) one $0.01 message + one missing-cost message + session $5.00.
+    let cont_sess = tmp.path().join("continue/sessions");
+    fs::create_dir_all(&cont_sess).unwrap();
+    write(
+        &cont_sess.join("unpriced-zero-msg.json"),
+        &json!({
+            "sessionId": "unpriced-zero-msg",
+            "workspaceDirectory": "/work/c1",
+            "usage": { "totalCost": 5.0 },
+            "history": [
+                { "message": { "role": "assistant", "model": "custom/zero-msg", "content": "a", "usage": { "promptTokens": 1000, "completionTokens": 200, "cost": 0.0 } } }
+            ]
+        }),
+    );
+    write(
+        &cont_sess.join("unpriced-partial-msg.json"),
+        &json!({
+            "sessionId": "unpriced-partial-msg",
+            "workspaceDirectory": "/work/c2",
+            "usage": { "totalCost": 5.0 },
+            "history": [
+                { "message": { "role": "assistant", "model": "custom/partial-msg", "content": "a", "usage": { "promptTokens": 1000, "completionTokens": 200, "cost": 0.01 } } },
+                { "message": { "role": "assistant", "model": "custom/partial-msg", "content": "b", "usage": { "promptTokens": 1000, "completionTokens": 200 } } }
+            ]
+        }),
+    );
+
+    // Kilo DB using OpenCode parser with Opus 4.1 `cost: 0`.
+    let kilo_root = tmp.path().join("kilo");
+    fs::create_dir_all(&kilo_root).unwrap();
+    let kconn = Connection::open(kilo_root.join("kilo.db")).unwrap();
+    kconn
+        .execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,parent_id TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER);
+             CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);
+             CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,time_created INTEGER,data TEXT);
+             INSERT INTO session VALUES ('ks1','/work/kilo',NULL,1000000,1060000,NULL);",
+        )
+        .unwrap();
+    let kmsg = json!({"role":"assistant","modelID":"claude-opus-4-1","providerID":"anthropic","tokens":{"input":1000000,"output":100000},"cost":0});
+    kconn
+        .execute(
+            "INSERT INTO message VALUES ('km1','ks1',1000000,?1)",
+            params![kmsg.to_string()],
+        )
+        .unwrap();
+    drop(kconn);
+
+    let db_path = tmp.path().join("index.db");
+    let mut index = IndexStore::open_at(&db_path).unwrap();
+    let providers = [
+        Provider::OpenCode(OpenCodeProvider::at(oc_root)),
+        Provider::Continue(ContinueProvider::at(cont_sess)),
+        Provider::Kilo(KiloProvider::at(kilo_root)),
+    ];
+    assert_eq!(index.sync_now(&providers).unwrap(), 5);
+
+    // Simulate pre-upgrade stale cost rows (revision missing, cost_usd=0.0)
+    // and verify `ensure_fresh` automatically reparses opencode, kilo, and continue.
+    for key in [
+        "provider_cost_revision:opencode",
+        "provider_cost_revision:kilo",
+        "provider_cost_revision:continue",
+    ] {
+        index.meta_set_value(key, "0").unwrap();
+    }
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute("UPDATE token_usage SET cost_usd = 0.0", [])
+        .unwrap();
+    drop(conn);
+
+    index.ensure_fresh(&providers).unwrap();
+
+    let models = index
+        .query_model_usage(None, &ResolvedFilter::default())
+        .unwrap();
+    let opus = models
+        .iter()
+        .find(|m| m.model == "anthropic/claude-opus-4-1")
+        .expect("opus row");
+    // 3 sessions: oc-aborted ($22.50) + oc-mixed ($22.55) + kilo ($22.50) = $67.55
+    assert!(
+        (opus.cost_usd - 67.55).abs() < 0.05,
+        "expected ~$67.55 across OpenCode + Kilo Opus 4.1 sessions, got {}",
+        opus.cost_usd
+    );
+
+    let zero_msg = models
+        .iter()
+        .find(|m| m.model == "custom/zero-msg")
+        .expect("zero-msg row");
+    assert!((zero_msg.cost_usd - 5.0).abs() < 0.01);
+
+    let partial_msg = models
+        .iter()
+        .find(|m| m.model == "custom/partial-msg")
+        .expect("partial-msg row");
+    assert!((partial_msg.cost_usd - 5.0).abs() < 0.01);
+}

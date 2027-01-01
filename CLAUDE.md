@@ -53,7 +53,7 @@ Four workflows:
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
 | `ci.yml` | push to `main`, pull_request to `main` | `docs` (bun fmt:check + build), workspace `fmt`, `check`, `clippy -D warnings`, `test`, `cargo build --release -p scriber-cli --bin scriber`, and package checks. Plus non-blocking `coverage` (cargo llvm-cov → Codecov). |
-| `pages.yml` | push to `main` touching `website/**` | Builds VitePress and deploys to GitHub Pages via `actions/deploy-pages@v4`. Base path `/scriber/`. |
+| `pages.yml` | push to `main` touching `website/**` | Builds VitePress and deploys to GitHub Pages via `actions/deploy-pages@v5`. Base path `/scriber/`. |
 | `release-plz.yml` | push to `main` | Maintains the product release PR and creates the single `vX.Y.Z` tag after that PR merges. |
 | `release.yml` | push of `vX.Y.Z`, or manual `workflow_dispatch` with required `tag` input | Builds prebuilt binaries (4 targets), publishes crates.io packages, publishes the GitHub Release, and pushes to the AUR. See [Release process](#release-process). |
 

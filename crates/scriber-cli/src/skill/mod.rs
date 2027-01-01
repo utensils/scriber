@@ -177,49 +177,52 @@ fn run_with_mode(mode: Mode, mut args: SkillArgs, root: &clap::Command) -> Resul
     let resolved_targets = targets::expand_targets(mode, &args)?;
     let command_list = templates::command_list(root);
 
-    let mut artifacts = Vec::new();
-    let mut legacy_cleanups = Vec::new();
-    for target in &resolved_targets {
-        artifacts.extend(targets::plan_target(*target, mode, &args, &command_list)?);
-        if mode == Mode::Install {
-            legacy_cleanups.extend(targets::plan_legacy_cleanup(*target, &args)?);
-        }
-    }
-
-    // Deduplicate physical targets when two harness skill dirs are symlinked
-    // to each other (e.g. `.claude/skills -> ../.agents/skills` or
-    // `~/.codex/skills/scriber -> ~/.agents/skills/scriber`), even on a fresh
-    // install before subdirectories exist. Per-target errors (dangling symlinks,
-    // read-only files, non-UTF-8 AGENTS.md) are collected so remaining targets
-    // still finish and the full summary is always printed.
     let mut seen_physical: BTreeSet<PathBuf> = BTreeSet::new();
     let mut created = Vec::new();
     let mut updated = Vec::new();
     let mut unchanged = Vec::new();
     let mut conflicts = Vec::new();
     let mut errors = Vec::new();
+    let mut pending_cleanups: Vec<LegacyCleanup> = Vec::new();
 
-    for artifact in &artifacts {
-        if let Err(err) = check_dangling_symlinks(&artifact.path) {
-            errors.push(format!("{err:#}"));
-            continue;
+    for target in &resolved_targets {
+        let target_artifacts = targets::plan_target(*target, mode, &args, &command_list)?;
+        let mut target_ok = true;
+        for artifact in &target_artifacts {
+            if let Err(err) = check_dangling_symlinks(&artifact.path) {
+                errors.push(format!("{err:#}"));
+                target_ok = false;
+                continue;
+            }
+            let phys = canonical_or_lexical(&artifact.path);
+            if !seen_physical.insert(phys) {
+                continue;
+            }
+            let display = artifact.path.display().to_string();
+            match write_artifact(artifact, args.force, args.dry_run) {
+                Ok(WriteOutcome::Created) => created.push(display),
+                Ok(WriteOutcome::Updated) => updated.push(display),
+                Ok(WriteOutcome::Unchanged) => unchanged.push(display),
+                Ok(WriteOutcome::Conflict) => {
+                    conflicts.push(display);
+                    target_ok = false;
+                }
+                Err(err) => {
+                    errors.push(format!("{err:#}"));
+                    target_ok = false;
+                }
+            }
         }
-        let phys = canonical_or_lexical(&artifact.path);
-        if !seen_physical.insert(phys) {
-            continue;
-        }
-        let display = artifact.path.display().to_string();
-        match write_artifact(artifact, args.force, args.dry_run) {
-            Ok(WriteOutcome::Created) => created.push(display),
-            Ok(WriteOutcome::Updated) => updated.push(display),
-            Ok(WriteOutcome::Unchanged) => unchanged.push(display),
-            Ok(WriteOutcome::Conflict) => conflicts.push(display),
-            Err(err) => errors.push(format!("{err:#}")),
+        // Only remove legacy `claudex` files for a target when every artifact
+        // for that target succeeded cleanly (never leave a harness skill-less
+        // on error or conflict).
+        if mode == Mode::Install && target_ok {
+            pending_cleanups.extend(targets::plan_legacy_cleanup(*target, &args)?);
         }
     }
 
     let mut removed = Vec::new();
-    for cleanup in &legacy_cleanups {
+    for cleanup in &pending_cleanups {
         match apply_legacy_cleanup(cleanup, &seen_physical, args.dry_run) {
             Ok(Some(path)) => {
                 let rendered = path.display().to_string();
@@ -267,8 +270,11 @@ fn run_with_mode(mode: Mode, mut args: SkillArgs, root: &clap::Command) -> Resul
             conflicts.len()
         );
     }
+    if errors.len() == 1 {
+        bail!("{}", errors[0]);
+    }
     if !errors.is_empty() {
-        bail!("{}", errors.join("; "));
+        bail!("{} operation(s) failed", errors.len());
     }
     if !conflicts.is_empty() {
         bail!(
@@ -360,7 +366,13 @@ fn apply_legacy_cleanup(
 ) -> Result<Option<PathBuf>> {
     match cleanup {
         LegacyCleanup::SkillDir(dir) => {
-            if dir_contains_written_artifact(dir, seen_physical) {
+            // If `claudex` is itself a symlink (e.g. `claudex -> scriber`),
+            // unlinking the symlink removes only the alias and never touches
+            // the target `scriber/` directory.
+            let is_symlink = fs::symlink_metadata(dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !is_symlink && dir_contains_written_artifact(dir, seen_physical) {
                 return Ok(None);
             }
             cleanup_legacy_skill_dir(dir, dry_run)
@@ -696,8 +708,8 @@ fn render_summary(json: bool, mode: Mode, global: bool, dry_run: bool, lists: &S
             println!("  ! {path}");
         }
     }
-    if !lists.errors.is_empty() {
-        println!("Failed {} file(s):", lists.errors.len());
+    if lists.errors.len() > 1 {
+        println!("Failed {} operation(s):", lists.errors.len());
         for err in lists.errors {
             println!("  x {err}");
         }

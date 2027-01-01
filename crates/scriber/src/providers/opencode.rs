@@ -597,7 +597,11 @@ fn finish(
             }
         } else if let Some(pos) = acc.positive_cost {
             stats.embedded_cost = Some(pos);
-        } else if acc.saw_zero_cost_field {
+        } else {
+            // Ineligible models (GitHub Copilot, custom self-hosted prefixes,
+            // local runtimes) always store `$0` as `'provider'` even if the
+            // message omitted the `cost` JSON field, so built-in rate cards
+            // never charge them later.
             stats.embedded_cost = Some(0.0);
         }
     }

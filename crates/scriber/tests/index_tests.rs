@@ -501,3 +501,65 @@ fn revision_bumps_reprice_existing_live_opencode_and_retained_computed_zai_rows(
         "live ({live_cost}) and retained computed ({computed_cost}) zai/glm-5 costs must match"
     );
 }
+
+#[test]
+fn merge_reverts_override_promoted_opencode_rows_on_no_override_destination() {
+    use rusqlite::Connection;
+    use scriber::index::IndexStore;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src_db = tmp.path().join("src_with_overrides.db");
+    let dst_db = tmp.path().join("dst_no_overrides.db");
+    let _init_src = IndexStore::open_at(&src_db).unwrap();
+    drop(_init_src);
+
+    // Source DB has OpenCode rows that were promoted to `computed` because
+    // the source machine had custom `pricing_overrides` for `github-copilot/*`
+    // and `homelab/*`.
+    let sconn = Connection::open(&src_db).unwrap();
+    for (id, sid, model, cost) in [
+        (1, "s_copilot", "github-copilot/claude-sonnet-4-6", 0.50),
+        (2, "s_homelab", "homelab/claude-sonnet-4-6", 0.25),
+    ] {
+        sconn
+            .execute(
+                "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, indexed_at, provider, host, present_on_disk)
+                 VALUES (?1, '/tmp/proj', ?2, 10, 1000, ?3, 1760000000000, 1760000001000, 1000, 'opencode', '', 1)",
+                rusqlite::params![id, format!("/remote/opencode.db/{sid}"), sid],
+            )
+            .unwrap();
+        sconn
+            .execute(
+                "INSERT INTO token_usage (session_id, model, input_tokens, output_tokens, cost_usd, cost_source)
+                 VALUES (?1, ?2, 1000000, 0, ?3, 'computed')",
+                rusqlite::params![id, model, cost],
+            )
+            .unwrap();
+    }
+    drop(sconn);
+
+    // Destination DB has NO overrides; merging must revert both rows back to
+    // `$0.00 provider` instead of charging built-in Sonnet `$3.00`!
+    let mut dst = IndexStore::open_at(&dst_db).unwrap();
+    let report = dst.merge_from_host(&src_db, Some("machine-a")).unwrap();
+    assert_eq!(report.inserted, 2);
+    drop(dst);
+
+    let dconn = Connection::open(&dst_db).unwrap();
+    for sid in ["s_copilot", "s_homelab"] {
+        let (cost, src): (f64, String) = dconn
+            .query_row(
+                "SELECT tu.cost_usd, tu.cost_source
+                 FROM token_usage tu JOIN sessions s ON s.id = tu.session_id
+                 WHERE s.session_id = ?1",
+                rusqlite::params![sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            cost.abs() < 1e-9,
+            "merged {sid} must revert to $0.00 on no-override destination, got {cost}"
+        );
+        assert_eq!(src, "provider", "{sid} must restore cost_source='provider'");
+    }
+}

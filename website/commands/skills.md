@@ -13,8 +13,8 @@ scriber skills [OPTIONS]
 - **Single command**: Run `scriber skills` in a project or `scriber skills --global` for user-level config. (Running bare `scriber skills` from `$HOME` automatically switches to `--global` so project-shaped files are never dropped into `~`.)
 - **Auto-detection (`--target auto`, default)**:
   - With `--global`, detects every installed harness config directory under `~/` and installs only for those harnesses (falling back to `claude-code` + `agents` on a fresh machine).
-  - In a project directory, installs the portable core targets plus any additional harness directory already present in the repo.
-- **No `--force` needed for updates**: Generated `SKILL.md` and `plugin.json` files embed a managed SHA-256 fingerprint (`<!-- scriber:managed sha256:... -->`). Future runs update unmodified scriber-managed files automatically without `--force`, while refusing to overwrite locally customized files unless `--force` is passed.
+  - In a project directory, installs the portable core targets plus any additional harness directory already present in the repo (for Copilot, checks `.github/copilot-instructions.md`, `.github/skills`, or `.github/instructions` rather than bare `.github`).
+- **No `--force` needed for updates**: Generated `SKILL.md` files embed a managed SHA-256 comment (`<!-- scriber:managed sha256:... -->`) and `plugin.json` embeds a `"_scriber_managed"` field. Future runs update unmodified scriber-managed files automatically without `--force`, while refusing to overwrite locally customized files unless `--force` is passed.
 - **Symlink deduplication**: If two harness skill directories point to the same physical path (for example `~/.codex/skills/scriber` symlinked to `~/.agents/skills/scriber`), scriber writes it once.
 - **Legacy cleanup**: Automatically removes legacy `claudex` skill directories and replaces `<!-- claudex:start -->` blocks in `AGENTS.md`.
 - **Compatibility aliases**: Hidden `scriber skills install` and deprecated `scriber skills generate` subcommands remain accepted for existing scripts.
@@ -54,7 +54,7 @@ scriber skills [OPTIONS]
 - `--global` — install to user-level config (`~/...`) instead of the current project
 - `--dry-run` — preview what would be created, updated, or removed without writing to disk
 - `--force` — overwrite files even if they contain local user customizations
-- `--json` — emit structured summary (`mode`, `global`, `dry_run`, `created`, `updated`, `unchanged`, `written`, `conflicts`, `errors`, `removed`)
+- `--json` — emit structured summary (`mode`, `global`, `dry_run`, `created`, `updated`, `unchanged`, `written`, plus `conflicts`, `errors`, and `removed` when non-empty)
 
 ## Examples
 

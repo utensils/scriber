@@ -631,4 +631,70 @@ fn skills_per_target_errors_still_finish_other_targets_and_cleanup_protects_syml
         sym.path().join(".claude/skills/scriber/SKILL.md").exists(),
         "legacy cleanup must not delete the symlink target just written to"
     );
+
+    // Conversely, a `claudex -> scriber` symlink IS unlinked cleanly while keeping `scriber/SKILL.md`.
+    let rev = TempDir::new().unwrap();
+    let scriber_dir = rev.path().join(".claude/skills/scriber");
+    fs::create_dir_all(&scriber_dir).unwrap();
+    symlink(&scriber_dir, rev.path().join(".claude/skills/claudex")).unwrap();
+    let rev_out = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            rev.path().to_str().unwrap(),
+        ],
+    );
+    assert!(rev_out.status.success(), "stderr: {}", stderr_of(&rev_out));
+    assert!(
+        fs::symlink_metadata(rev.path().join(".claude/skills/claudex")).is_err(),
+        "claudex -> scriber symlink must be removed"
+    );
+    assert!(rev.path().join(".claude/skills/scriber/SKILL.md").exists());
+
+    // Legacy `claudex/SKILL.md` MUST survive when writing `scriber/SKILL.md` fails
+    // (dangling symlink) OR conflicts (locally customized file without --force).
+    let fail_dir = TempDir::new().unwrap();
+    let claudex_old = fail_dir.path().join(".claude/skills/claudex/SKILL.md");
+    fs::create_dir_all(claudex_old.parent().unwrap()).unwrap();
+    fs::write(&claudex_old, "legacy claudex skill\n").unwrap();
+    let custom_scriber = fail_dir.path().join(".claude/skills/scriber/SKILL.md");
+    fs::create_dir_all(custom_scriber.parent().unwrap()).unwrap();
+    fs::write(&custom_scriber, "custom scriber skill\n").unwrap();
+
+    let conflict_run = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            fail_dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(!conflict_run.status.success());
+    assert!(
+        claudex_old.exists(),
+        "legacy claudex skill must survive when scriber skill conflicts"
+    );
+
+    fs::remove_file(&custom_scriber).unwrap();
+    symlink("/nonexistent/broken", &custom_scriber).unwrap();
+    let err_run = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            fail_dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(!err_run.status.success());
+    assert!(
+        claudex_old.exists(),
+        "legacy claudex skill must survive when scriber skill fails to write"
+    );
 }

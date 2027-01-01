@@ -150,7 +150,7 @@ fn disambiguate_colliding_files(rows: &mut [PreparedFileRow<'_>]) {
                 .entry((row.display_file.clone(), row.top_proj.clone()))
                 .or_insert(0) += 1;
         }
-        let mut changed = false;
+        let mut any_collision = false;
         for (idx, row) in rows.iter_mut().enumerate() {
             if counts
                 .get(&(row.display_file.clone(), row.top_proj.clone()))
@@ -160,6 +160,7 @@ fn disambiguate_colliding_files(rows: &mut [PreparedFileRow<'_>]) {
             {
                 continue;
             }
+            any_collision = true;
             let Some(raw) = row.raw_proj.map(|p| p.trim_end_matches('/')) else {
                 continue;
             };
@@ -169,17 +170,17 @@ fn disambiguate_colliding_files(rows: &mut [PreparedFileRow<'_>]) {
             }
             let prefix = segs[segs.len() - depth..].join("/");
             let base = &base_display[idx];
+            let leaf = segs[segs.len() - 1];
             let candidate = if base.starts_with(&format!("{prefix}/")) {
                 base.clone()
+            } else if let Some(rest) = base.strip_prefix(&format!("{leaf}/")) {
+                format!("{prefix}/{rest}")
             } else {
                 format!("{prefix}/{base}")
             };
-            if candidate != row.display_file {
-                row.display_file = candidate;
-                changed = true;
-            }
+            row.display_file = candidate;
         }
-        if !changed {
+        if !any_collision {
             break;
         }
     }
@@ -258,5 +259,30 @@ mod tests {
             rows[1].display_file,
             "svc-b/eval/src/main/resources/application.yaml"
         );
+    }
+
+    #[test]
+    fn disambiguate_colliding_files_handles_path_already_prefixed_with_leaf() {
+        let mut rows = vec![
+            PreparedFileRow {
+                display_file: "myapp/settings.py".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/svc-a/myapp"),
+                mod_count: 10,
+                sess_count: 5,
+                last_touched: "2026-06-25".to_string(),
+            },
+            PreparedFileRow {
+                display_file: "myapp/settings.py".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/svc-b/myapp"),
+                mod_count: 8,
+                sess_count: 4,
+                last_touched: "2026-06-25".to_string(),
+            },
+        ];
+        disambiguate_colliding_files(&mut rows);
+        assert_eq!(rows[0].display_file, "svc-a/myapp/settings.py");
+        assert_eq!(rows[1].display_file, "svc-b/myapp/settings.py");
     }
 }

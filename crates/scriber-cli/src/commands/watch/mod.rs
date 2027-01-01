@@ -115,7 +115,11 @@ fn poll_watch_remotes() {
     }
 }
 
-fn spawn_remote_sync_if_idle(in_flight: &Arc<AtomicBool>) {
+fn spawn_background_maintenance_if_idle(
+    in_flight: &Arc<AtomicBool>,
+    do_remotes: bool,
+    alert_cfg: Option<(f64, ResolvedAlertConfig)>,
+) {
     if in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -124,7 +128,15 @@ fn spawn_remote_sync_if_idle(in_flight: &Arc<AtomicBool>) {
     }
     let flag = Arc::clone(in_flight);
     thread::spawn(move || {
-        poll_watch_remotes();
+        // Sync remotes BEFORE evaluating budget alerts so thresholds reflect
+        // fresh multi-host spend, and keep all SQLite/SSH lock waits completely
+        // off the log-tailing thread.
+        if do_remotes {
+            poll_watch_remotes();
+        }
+        if let Some((budget, cfg)) = alert_cfg {
+            poll_watch_alerts(budget, &cfg);
+        }
         flag.store(false, Ordering::Release);
     });
 }
@@ -279,28 +291,39 @@ pub fn run(opts: WatchOptions<'_>) -> Result<()> {
     let mut leftover: Vec<u8> = Vec::new();
     let mut last_alert_check: Option<Instant> = None;
     let mut last_remote_sync: Option<Instant> = None;
-    let remote_in_flight = Arc::new(AtomicBool::new(false));
+    let maintenance_in_flight = Arc::new(AtomicBool::new(false));
 
     loop {
-        // Trigger background remote sync off the tailing thread so SSH/rsync
-        // never blocks log streaming or misses file truncations.
-        if opts.remotes
+        // Run both remote sync and budget alert evaluation off the tailing
+        // thread so SSH/rsync or SQLite index locks never freeze log streaming
+        // or miss file truncations.
+        let remotes_due = opts.remotes
             && last_remote_sync
                 .map(|t| t.elapsed() >= remote_interval)
-                .unwrap_or(true)
-        {
-            spawn_remote_sync_if_idle(&remote_in_flight);
-            last_remote_sync = Some(Instant::now());
-        }
-
-        if alerts.alerts_active
-            && let Some(budget) = alerts.budget_usd
+                .unwrap_or(true);
+        let alerts_due = alerts.alerts_active
+            && alerts.budget_usd.is_some()
             && last_alert_check
                 .map(|t| t.elapsed() >= alert_interval)
-                .unwrap_or(true)
-        {
-            poll_watch_alerts(budget, &alerts);
-            last_alert_check = Some(Instant::now());
+                .unwrap_or(true);
+        if (remotes_due || alerts_due) && !maintenance_in_flight.load(Ordering::Acquire) {
+            let alert_payload = if alerts_due {
+                alerts.budget_usd.map(|b| (b, alerts.clone()))
+            } else {
+                None
+            };
+            spawn_background_maintenance_if_idle(
+                &maintenance_in_flight,
+                remotes_due,
+                alert_payload,
+            );
+            let now = Instant::now();
+            if remotes_due {
+                last_remote_sync = Some(now);
+            }
+            if alerts_due {
+                last_alert_check = Some(now);
+            }
         }
 
         let len = file_len(&path);

@@ -500,7 +500,9 @@ fn finish(
         let Some(acc) = cost_acc.get(key) else {
             continue;
         };
-        let is_copilot = key.to_ascii_lowercase().starts_with("github-copilot/");
+        let key_lower = key.to_ascii_lowercase();
+        let is_copilot = key_lower.starts_with("github-copilot/")
+            || key_lower.starts_with("github-copilot-enterprise/");
         let is_priced_cloud = !is_copilot && {
             let p = crate::types::ModelPricing::for_model_at(Some(key), ts_ms);
             p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0

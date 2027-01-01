@@ -192,6 +192,7 @@ impl IndexStore {
             telemetry_rev_key,
             rederive_claude_project_paths: rederive_claude,
             rederive_cursor_turn_durations: rederive_cursor,
+            rederive_provider_cost,
             rederive_any: rederive_codex
                 || rederive_claude
                 || rederive_claude_usage

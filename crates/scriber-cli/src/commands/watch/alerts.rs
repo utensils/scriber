@@ -38,6 +38,7 @@ impl BudgetAlertEvent {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ResolvedAlertConfig {
     pub budget_usd: Option<f64>,
     pub thresholds: Vec<f64>,

@@ -346,7 +346,7 @@ pub(crate) enum Commands {
         /// Evaluate monthly budget alerts once and exit (ideal for cron/CI)
         #[arg(long)]
         check_alerts: bool,
-        /// Seconds between background budget checks while tailing (default: 300)
+        /// Seconds between background budget checks (and --sync-only local freshness checks) (default: 300)
         #[arg(long, default_value = "300", value_name = "SECS")]
         alert_interval: u64,
         /// Periodically sync enabled SSH remotes from remotes.json while watching (or before --check-alerts)

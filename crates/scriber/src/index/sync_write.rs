@@ -22,6 +22,7 @@ pub(super) struct RederiveState {
     pub(super) telemetry_rev_key: String,
     pub(super) rederive_claude_project_paths: bool,
     pub(super) rederive_cursor_turn_durations: bool,
+    pub(super) rederive_provider_cost: bool,
     pub(super) rederive_any: bool,
 }
 
@@ -102,6 +103,9 @@ pub(super) fn stamp_provider_sync_meta(
             ],
         )?;
     } else if matches!(provider_id, "opencode" | "kilo" | "continue") {
+        if rederive.rederive_provider_cost && matches!(provider_id, "opencode" | "kilo") {
+            repair_retained_opencode_zero_costs(tx, provider_id, host)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             params![
@@ -151,6 +155,73 @@ pub(super) fn stamp_provider_sync_meta(
 /// Insert all per-session derived rows (token_usage, tool_calls, turn_durations,
 /// pr_links, file_modifications, thinking_usage, stop_reasons, attachments,
 /// permission_changes, and precompressed messages + FTS5 postings).
+struct RetainedZeroCostRow {
+    rowid: i64,
+    model: String,
+    inp: i64,
+    out: i64,
+    cw: i64,
+    cr: i64,
+    first_ts: Option<i64>,
+}
+
+/// Upgrade retained (off-disk) OpenCode and Kilo `token_usage` rows that were
+/// stored as `cost_source = 'provider', cost_usd = 0.0` on known priced cloud
+/// models (excluding Copilot / Copilot Enterprise) to computed rate-card costs
+/// so historical retained totals match live reparsed sessions.
+fn repair_retained_opencode_zero_costs(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    host: &str,
+) -> Result<()> {
+    let rows: Vec<RetainedZeroCostRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT tu.rowid, tu.model, tu.input_tokens, tu.output_tokens,
+                    tu.cache_creation_tokens, tu.cache_read_tokens, s.first_timestamp
+             FROM token_usage tu
+             JOIN sessions s ON s.id = tu.session_id
+             WHERE s.provider = ?1
+               AND s.host = ?2
+               AND s.present_on_disk = 0
+               AND tu.cost_source = 'provider'
+               AND tu.cost_usd = 0.0
+               AND (tu.input_tokens + tu.output_tokens + tu.cache_creation_tokens + tu.cache_read_tokens) > 0",
+        )?;
+        stmt.query_map(params![provider_id, host], |r| {
+            Ok(RetainedZeroCostRow {
+                rowid: r.get(0)?,
+                model: r.get(1)?,
+                inp: r.get(2)?,
+                out: r.get(3)?,
+                cw: r.get(4)?,
+                cr: r.get(5)?,
+                first_ts: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut upd = tx.prepare_cached(
+        "UPDATE token_usage SET cost_usd = ?1, cost_source = 'computed' WHERE rowid = ?2",
+    )?;
+    for row in rows {
+        let lower = row.model.to_ascii_lowercase();
+        if lower.starts_with("github-copilot/") || lower.starts_with("github-copilot-enterprise/") {
+            continue;
+        }
+        let usage = crate::types::TokenUsage {
+            input_tokens: row.inp.max(0) as u64,
+            output_tokens: row.out.max(0) as u64,
+            cache_creation_tokens: row.cw.max(0) as u64,
+            cache_read_tokens: row.cr.max(0) as u64,
+        };
+        let cost = usage.cost_for_model_at(Some(&row.model), row.first_ts);
+        if cost > 0.0 {
+            upd.execute(params![cost, row.rowid])?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn write_session_derived(
     tx: &rusqlite::Transaction<'_>,
     row_id: i64,

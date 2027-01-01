@@ -322,6 +322,19 @@ fn watch_sync_only_fails_fast_on_corrupt_db_and_check_alerts_remotes_logs_errors
         err_out.contains("[remote sync]") && err_out.contains("broken"),
         "expected remote failure warning on stderr, got: {err_out}"
     );
+
+    // 3. Conflicting watch CLI flags must exit non-zero cleanly.
+    for args in [
+        &["watch", "--sync-only", "--check-alerts"][..],
+        &["watch", "--sync-only", "--follow", "/tmp/log.txt"][..],
+        &["watch", "--remotes", "--remote-interval", "0"][..],
+    ] {
+        let res = run(home.path(), args);
+        assert!(
+            !res.status.success(),
+            "expected watch {args:?} to fail validation"
+        );
+    }
 }
 
 #[test]

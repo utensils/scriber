@@ -301,7 +301,8 @@ fn opencode_zero_cost_priced_cloud_model_falls_back_to_rate_card() {
         &json!({"id":"s1","directory":"/work/example","time":{"created":1000000,"updated":1060000}}),
     );
     // Priced cloud model reporting `cost: 0` with real tokens should fall back
-    // to scriber's rate card (`computed`), whereas `github-copilot/*` stays $0.
+    // to scriber's rate card (`computed`), whereas `github-copilot/*` and
+    // `github-copilot-enterprise/*` stay $0.
     write(
         &storage.join("message/s1/m1.json"),
         &json!({"id":"m1","role":"assistant","modelID":"claude-opus-4-1","providerID":"anthropic","cost":0,"tokens":{"input":1000000,"output":100000,"cache":{"read":0,"write":0}}}),
@@ -309,6 +310,10 @@ fn opencode_zero_cost_priced_cloud_model_falls_back_to_rate_card() {
     write(
         &storage.join("message/s1/m2.json"),
         &json!({"id":"m2","role":"assistant","modelID":"gpt-5.5","providerID":"github-copilot","cost":0,"tokens":{"input":500000,"output":50000,"cache":{"read":0,"write":0}}}),
+    );
+    write(
+        &storage.join("message/s1/m3.json"),
+        &json!({"id":"m3","role":"assistant","modelID":"claude-opus-4-1","providerID":"github-copilot-enterprise","cost":0,"tokens":{"input":1000000,"output":100000,"cache":{"read":0,"write":0}}}),
     );
     write(
         &storage.join("part/m1/p1.json"),
@@ -334,9 +339,14 @@ fn opencode_zero_cost_priced_cloud_model_falls_back_to_rate_card() {
     );
     let copilot = models
         .iter()
-        .find(|m| m.model.contains("github-copilot"))
+        .find(|m| m.model == "github-copilot/gpt-5.5")
         .expect("copilot model row");
     assert_eq!(copilot.cost_usd, 0.0);
+    let copilot_ent = models
+        .iter()
+        .find(|m| m.model == "github-copilot-enterprise/claude-opus-4-1")
+        .expect("copilot enterprise model row");
+    assert_eq!(copilot_ent.cost_usd, 0.0);
 }
 
 #[test]
@@ -362,8 +372,8 @@ fn continue_mixed_session_free_model_and_tokenless_cost_edge_cases() {
         }),
     );
 
-    // 2. Priced model with 1 tokenized turn + 1 tokenless turn with cost must
-    //    keep the computed rate card rather than clobbering with the tokenless cost.
+    // 2. Priced model with 1 tokenized turn ($3.00) + 1 tokenless turn ($5.00)
+    //    must preserve BOTH ($8.00) instead of discarding either turn.
     write(
         &sess.join("priced-plus-tokenless.json"),
         &json!({
@@ -372,23 +382,39 @@ fn continue_mixed_session_free_model_and_tokenless_cost_edge_cases() {
             "history": [
                 { "message": { "role": "user", "content": "go" } },
                 { "message": { "role": "assistant", "model": "claude-sonnet-5-6", "content": "a", "usage": { "promptTokens": 1000000, "completionTokens": 100000 } } },
-                { "message": { "role": "assistant", "model": "claude-sonnet-5-6", "content": "b", "usage": { "cost": 0.01 } } }
+                { "message": { "role": "assistant", "model": "claude-sonnet-5-6", "content": "b", "usage": { "cost": 5.0 } } }
             ]
         }),
     );
 
-    // 3. Mixed priced + unpriced session with session-level totalCost ($5.00):
-    //    claude-sonnet-5-6 (1M in @ $2 + 100K out @ $1 = $3.00) leaves $2.00 for custom/unpriced.
+    // 3. Mixed Haiku 5.5 + unpriced model with Continue's flat $1/$2 session
+    //    total ($1.2014): Haiku uses scriber's rate card and unpriced does NOT
+    //    get fabricated $1.05 leftover from subtracting mismatched estimators.
     write(
-        &sess.join("mixed-models.json"),
+        &sess.join("mixed-haiku-unpriced.json"),
         &json!({
-            "sessionId": "mixed-models",
+            "sessionId": "mixed-haiku-unpriced",
             "workspaceDirectory": "/work/mixed",
-            "usage": { "totalCost": 5.0 },
+            "usage": { "totalCost": 1.2014 },
             "history": [
                 { "message": { "role": "user", "content": "mix" } },
-                { "message": { "role": "assistant", "model": "claude-sonnet-5-6", "content": "p", "usage": { "promptTokens": 1000000, "completionTokens": 100000 } } },
-                { "message": { "role": "assistant", "model": "custom/vendor-x", "content": "u", "usage": { "promptTokens": 500000, "completionTokens": 50000 } } }
+                { "message": { "role": "assistant", "model": "claude-haiku-5-5", "content": "p", "usage": { "promptTokens": 1000000, "completionTokens": 100000 } } },
+                { "message": { "role": "assistant", "model": "custom/vendor-x", "content": "u", "usage": { "promptTokens": 1000, "completionTokens": 200 } } }
+            ]
+        }),
+    );
+
+    // 4. Ollama (bogus $9.99) + unpriced model in session totalCost $10.00 ->
+    //    Ollama stays $0 and unpriced gets only the $0.01 net remainder.
+    write(
+        &sess.join("ollama-plus-unpriced.json"),
+        &json!({
+            "sessionId": "ollama-plus-unpriced",
+            "workspaceDirectory": "/work/ollama-mix",
+            "usage": { "totalCost": 10.0 },
+            "history": [
+                { "message": { "role": "assistant", "model": "ollama/qwen3:8b", "content": "l", "usage": { "promptTokens": 500, "completionTokens": 100, "totalCost": 9.99 } } },
+                { "message": { "role": "assistant", "model": "custom/vendor-y", "content": "u", "usage": { "promptTokens": 500, "completionTokens": 100 } } }
             ]
         }),
     );
@@ -396,7 +422,7 @@ fn continue_mixed_session_free_model_and_tokenless_cost_edge_cases() {
     let db_path = tmp.path().join("index.db");
     let mut index = IndexStore::open_at(&db_path).unwrap();
     let provider = Provider::Continue(ContinueProvider::at(sess));
-    assert_eq!(index.sync_now(&[provider]).unwrap(), 3);
+    assert_eq!(index.sync_now(&[provider]).unwrap(), 4);
 
     let models = index
         .query_model_usage(None, &ResolvedFilter::default())
@@ -407,14 +433,20 @@ fn continue_mixed_session_free_model_and_tokenless_cost_edge_cases() {
         .expect("ollama row");
     assert_eq!(ollama.cost_usd, 0.0);
 
-    let custom = models
+    let custom_x = models
         .iter()
         .find(|m| m.model == "custom/vendor-x")
-        .expect("custom row");
+        .expect("custom-x row");
+    assert_eq!(custom_x.cost_usd, 0.0);
+
+    let custom_y = models
+        .iter()
+        .find(|m| m.model == "custom/vendor-y")
+        .expect("custom-y row");
     assert!(
-        (custom.cost_usd - 2.0).abs() < 0.01,
-        "expected $2.00 remainder for unpriced model, got {}",
-        custom.cost_usd
+        (custom_y.cost_usd - 0.01).abs() < 0.001,
+        "expected $0.01 net after subtracting bogus Ollama $9.99, got {}",
+        custom_y.cost_usd
     );
 
     let sonnet = models
@@ -422,8 +454,8 @@ fn continue_mixed_session_free_model_and_tokenless_cost_edge_cases() {
         .find(|m| m.model == "claude-sonnet-5-6")
         .expect("sonnet row");
     assert!(
-        (sonnet.cost_usd - 6.0).abs() < 0.02,
-        "expected $3.00 + $3.00 = $6.00 across both priced sessions, got {}",
+        (sonnet.cost_usd - 8.0).abs() < 0.02,
+        "expected $3.00 tokenized + $5.00 tokenless = $8.00, got {}",
         sonnet.cost_usd
     );
 }
@@ -524,8 +556,9 @@ fn opencode_empty_and_mixed_cost_messages_and_continue_partial_cost_and_upgrade_
     ];
     assert_eq!(index.sync_now(&providers).unwrap(), 5);
 
-    // Simulate pre-upgrade stale cost rows (revision missing, cost_usd=0.0)
-    // and verify `ensure_fresh` automatically reparses opencode, kilo, and continue.
+    // Simulate pre-upgrade stale cost rows (revision missing, cost_usd=0.0),
+    // including a retained off-disk OpenCode session (present_on_disk=0),
+    // and verify `ensure_fresh` upgrades BOTH live and retained sessions.
     for key in [
         "provider_cost_revision:opencode",
         "provider_cost_revision:kilo",
@@ -534,8 +567,29 @@ fn opencode_empty_and_mixed_cost_messages_and_continue_partial_cost_and_upgrade_
         index.meta_set_value(key, "0").unwrap();
     }
     let conn = Connection::open(&db_path).unwrap();
-    conn.execute("UPDATE token_usage SET cost_usd = 0.0", [])
-        .unwrap();
+    conn.execute(
+        "UPDATE token_usage SET cost_usd = 0.0, cost_source = 'provider'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, indexed_at, provider, host, present_on_disk)
+         VALUES (9999, '/work/retained', '/deleted/opencode/ret.json', 10, 1000, 'ret-oc', 1000, 'opencode', '', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO token_usage (session_id, model, assistant_message_count, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cost_usd, cost_source)
+         VALUES (9999, 'anthropic/claude-opus-4-1', 1, 1000000, 100000, 0, 0, 0.0, 'provider')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO token_usage (session_id, model, assistant_message_count, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cost_usd, cost_source)
+         VALUES (9999, 'github-copilot-enterprise/claude-opus-4-1', 1, 1000000, 100000, 0, 0, 0.0, 'provider')",
+        [],
+    )
+    .unwrap();
     drop(conn);
 
     index.ensure_fresh(&providers).unwrap();
@@ -547,12 +601,17 @@ fn opencode_empty_and_mixed_cost_messages_and_continue_partial_cost_and_upgrade_
         .iter()
         .find(|m| m.model == "anthropic/claude-opus-4-1")
         .expect("opus row");
-    // 3 sessions: oc-aborted ($22.50) + oc-mixed ($22.55) + kilo ($22.50) = $67.55
+    // 4 sessions: oc-aborted ($22.50) + oc-mixed ($22.55) + kilo ($22.50) + retained ($22.50) = $90.05
     assert!(
-        (opus.cost_usd - 67.55).abs() < 0.05,
-        "expected ~$67.55 across OpenCode + Kilo Opus 4.1 sessions, got {}",
+        (opus.cost_usd - 90.05).abs() < 0.05,
+        "expected ~$90.05 across live + retained OpenCode & Kilo Opus 4.1 sessions, got {}",
         opus.cost_usd
     );
+    let ret_ent = models
+        .iter()
+        .find(|m| m.model == "github-copilot-enterprise/claude-opus-4-1")
+        .expect("retained copilot enterprise row");
+    assert_eq!(ret_ent.cost_usd, 0.0);
 
     let zero_msg = models
         .iter()

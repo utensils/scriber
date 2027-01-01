@@ -432,6 +432,15 @@ pub(super) fn codex_legacy_claudex_dir(args: &SkillArgs) -> Result<PathBuf> {
         .join("claudex"))
 }
 
+/// Active `~/.codex/skills/scriber/SKILL.md` path (protected during cross-target
+/// `agents` legacy cleanup even when `codex` is not in the current run).
+pub(super) fn codex_skill_path(args: &SkillArgs) -> Result<PathBuf> {
+    Ok(base_dir(Mode::Install, args, ".codex", ".codex")?
+        .join("skills")
+        .join("scriber")
+        .join("SKILL.md"))
+}
+
 fn openclaw_base_dir(mode: Mode, args: &SkillArgs) -> Result<PathBuf> {
     match mode {
         Mode::Generate => Ok(args

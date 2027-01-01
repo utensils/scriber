@@ -221,9 +221,15 @@ fn process_target(
 
 fn run_cleanups(args: &SkillArgs, state: &mut RunState) {
     // Protect EVERY attempted artifact (including conflicted/failed targets)
-    // from being deleted by another target's legacy `claudex` cleanup.
+    // from being deleted by another target's legacy `claudex` cleanup. Also
+    // protect `~/.codex/skills/scriber/SKILL.md` so `--global --target agents`
+    // never breaks an unselected `~/.codex/skills/scriber -> claudex` symlink.
     let all_physical: BTreeSet<PathBuf> = state.seen_physical.keys().cloned().collect();
     let codex_legacy_dir = targets::codex_legacy_claudex_dir(args).ok();
+    let mut protected_paths = state.attempted_paths.clone();
+    if let Ok(codex_skill) = targets::codex_skill_path(args) {
+        protected_paths.push(codex_skill);
+    }
     for (owner, cleanups) in &state.target_cleanups {
         for cleanup in cleanups {
             // If `agents` queued cross-target cleanup for `~/.codex/skills/claudex`,
@@ -235,8 +241,7 @@ fn run_cleanups(args: &SkillArgs, state: &mut RunState) {
             {
                 continue;
             }
-            match apply_legacy_cleanup(cleanup, &all_physical, &state.attempted_paths, args.dry_run)
-            {
+            match apply_legacy_cleanup(cleanup, &all_physical, &protected_paths, args.dry_run) {
                 Ok(Some(path)) => {
                     let rendered = path.display().to_string();
                     if !state.removed.contains(&rendered) {

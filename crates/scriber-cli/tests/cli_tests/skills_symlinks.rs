@@ -244,3 +244,148 @@ fn skills_real_claudex_dir_with_symlinked_skill_md_is_preserved_across_layouts()
         "symlinked --dir with .. traversal must still protect chained claudex symlink"
     );
 }
+
+#[test]
+fn skills_plugin_inner_symlinks_and_unselected_codex_and_hop_limit_are_protected() {
+    let home = fixture_home();
+
+    // 1. `claudex/skills/claudex -> ../../scriber/skills/scriber` must NOT delete new plugin skill
+    let b = TempDir::new().unwrap();
+    fs::create_dir_all(b.path().join("claudex/skills")).unwrap();
+    symlink(
+        "../../scriber/skills/scriber",
+        b.path().join("claudex/skills/claudex"),
+    )
+    .unwrap();
+    let rb = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "plugin",
+            "--dir",
+            b.path().to_str().unwrap(),
+        ],
+    );
+    assert!(rb.status.success(), "stderr: {}", stderr_of(&rb));
+    assert!(
+        b.path().join("scriber/skills/scriber/SKILL.md").exists(),
+        "plugin cleanup must not follow claudex/skills/claudex symlink into scriber"
+    );
+
+    // 2. `claudex/.claude-plugin -> ../scriber/.claude-plugin` must NOT delete new plugin.json
+    let c = TempDir::new().unwrap();
+    fs::create_dir_all(c.path().join("claudex")).unwrap();
+    symlink(
+        "../scriber/.claude-plugin",
+        c.path().join("claudex/.claude-plugin"),
+    )
+    .unwrap();
+    let rc = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "plugin",
+            "--dir",
+            c.path().to_str().unwrap(),
+        ],
+    );
+    assert!(rc.status.success(), "stderr: {}", stderr_of(&rc));
+    assert!(
+        c.path().join("scriber/.claude-plugin/plugin.json").exists(),
+        "plugin cleanup must not follow claudex/.claude-plugin symlink into scriber"
+    );
+
+    // 3. `claudex/skills -> ../.claude/skills` with `.claude/skills/scriber -> claudex`
+    let i = TempDir::new().unwrap();
+    fs::create_dir_all(i.path().join(".claude/skills/claudex")).unwrap();
+    symlink("claudex", i.path().join(".claude/skills/scriber")).unwrap();
+    fs::create_dir_all(i.path().join("claudex")).unwrap();
+    symlink("../.claude/skills", i.path().join("claudex/skills")).unwrap();
+    let ri = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code,plugin",
+            "--dir",
+            i.path().to_str().unwrap(),
+        ],
+    );
+    assert!(ri.status.success(), "stderr: {}", stderr_of(&ri));
+    assert!(
+        i.path().join(".claude/skills/scriber/SKILL.md").exists(),
+        "plugin cleanup must not follow claudex/skills symlink into .claude/skills"
+    );
+
+    // 4. `--global --target agents` must NOT break an unselected `~/.codex/skills/scriber -> claudex`
+    let ag_home = TempDir::new().unwrap();
+    let codex_sk = ag_home.path().join(".codex/skills");
+    fs::create_dir_all(codex_sk.join("claudex")).unwrap();
+    fs::write(codex_sk.join("claudex/SKILL.md"), "codex skill\n").unwrap();
+    symlink("claudex", codex_sk.join("scriber")).unwrap();
+    let rag = Command::new(BIN)
+        .env("HOME", ag_home.path())
+        .env("NO_COLOR", "1")
+        .args(["skills", "--global", "--target", "agents"])
+        .output()
+        .expect("spawn scriber");
+    assert!(rag.status.success(), "stderr: {}", stderr_of(&rag));
+    assert!(
+        codex_sk.join("scriber/SKILL.md").exists(),
+        "--global --target agents must not break unselected codex scriber -> claudex link"
+    );
+
+    // 5. >40-hop symlink chain fails closed (preserves legacy claudex symlink)
+    let hop_home = TempDir::new().unwrap();
+    let claude_sk = hop_home.path().join(".claude/skills");
+    fs::create_dir_all(&claude_sk).unwrap();
+    let df = hop_home.path().join("dotfiles");
+    fs::create_dir_all(&df).unwrap();
+    symlink(&df, claude_sk.join("claudex")).unwrap();
+    let codex_loop = hop_home.path().join(".codex/skills");
+    fs::create_dir_all(&codex_loop).unwrap();
+    symlink("a", codex_loop.join("b")).unwrap();
+    symlink("b", codex_loop.join("a")).unwrap();
+    symlink("a", codex_loop.join("scriber")).unwrap();
+    let rhop = Command::new(BIN)
+        .env("HOME", hop_home.path())
+        .env("NO_COLOR", "1")
+        .args(["skills", "--global", "--target", "claude-code,codex"])
+        .output()
+        .expect("spawn scriber");
+    assert!(!rhop.status.success());
+    assert!(
+        fs::symlink_metadata(claude_sk.join("claudex")).is_ok(),
+        ">40-hop symlink loop must fail closed and preserve legacy claudex link"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn skills_macos_case_variant_claudex_symlink_is_preserved() {
+    let home = fixture_home();
+    let dir = TempDir::new().unwrap();
+    let df = dir.path().join("dotfiles");
+    fs::create_dir_all(&df).unwrap();
+    let sk = dir.path().join(".claude/skills");
+    fs::create_dir_all(&sk).unwrap();
+    symlink(&df, sk.join("claudex")).unwrap();
+    symlink("CLAUDEX", sk.join("scriber")).unwrap();
+    let out = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            dir.path().to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    assert!(
+        sk.join("scriber/SKILL.md").exists(),
+        "case-variant scriber -> CLAUDEX symlink must remain intact on macOS"
+    );
+}

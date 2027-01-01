@@ -638,9 +638,9 @@ fn finish(
             // `$0` today) whether `"cost": 0` was logged or omitted, so future
             // `PRICING_REVISION` bumps price it automatically.
         } else if acc.saw_zero_cost_field || opencode_is_ineligible_namespace(key) {
-            // Explicitly free (`:free`/local), logged-zero-cost zero-token rows,
-            // or ineligible namespaces (GitHub Copilot, self-hosted prefixes)
-            // always store `$0` as `'provider'`.
+            // Logged-zero-cost free/local/zero-token rows or ineligible
+            // namespaces (GitHub Copilot, self-hosted prefixes) store `$0` as
+            // `'provider'`.
             stats.embedded_cost = Some(0.0);
         }
     }

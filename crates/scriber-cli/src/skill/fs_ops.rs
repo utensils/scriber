@@ -123,9 +123,7 @@ fn dir_contains_written_artifact(dir: &Path, seen_physical: &BTreeSet<PathBuf>) 
     seen_physical.iter().any(|p| p.starts_with(&canon))
 }
 
-/// Compare two filesystem entries by `(dev, ino)` from `symlink_metadata` on
-/// Unix (case-insensitive-FS and `..`-after-symlink proof), falling back to
-/// resolved parent + name comparison.
+/// Return `(dev, ino)` from `symlink_metadata` for one entry on Unix.
 fn entry_dev_ino(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -156,6 +154,9 @@ fn physical_parent_plus_name(path: &Path) -> PathBuf {
     }
 }
 
+/// Compare two filesystem entries by `(dev, ino)` from `symlink_metadata` on
+/// Unix (case-insensitive-FS and `..`-after-symlink proof), falling back to
+/// resolved parent + name comparison.
 fn same_entry(
     current: &Path,
     candidate_dev_ino: Option<(u64, u64)>,
@@ -258,7 +259,7 @@ pub(super) fn apply_legacy_cleanup(
             {
                 return Ok(None);
             }
-            cleanup_legacy_plugin_dir(dir, dry_run)
+            cleanup_legacy_plugin_dir(dir, attempted_paths, dry_run)
         }
     }
 }
@@ -296,7 +297,17 @@ fn cleanup_legacy_skill_dir(dir: &Path, dry_run: bool) -> Result<Option<PathBuf>
     }
 }
 
-fn cleanup_legacy_plugin_dir(dir: &Path, dry_run: bool) -> Result<Option<PathBuf>> {
+fn is_symlink_entry(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn cleanup_legacy_plugin_dir(
+    dir: &Path,
+    attempted_paths: &[PathBuf],
+    dry_run: bool,
+) -> Result<Option<PathBuf>> {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return Ok(None);
     };
@@ -304,12 +315,33 @@ fn cleanup_legacy_plugin_dir(dir: &Path, dry_run: bool) -> Result<Option<PathBuf
         return Ok(None);
     }
 
-    let manifest = dir.join(".claude-plugin").join("plugin.json");
-    let skill_md = dir.join("skills").join("claudex").join("SKILL.md");
-    let present: Vec<&PathBuf> = [&manifest, &skill_md]
-        .into_iter()
-        .filter(|p| fs::symlink_metadata(p).is_ok())
-        .collect();
+    let plugin_meta_dir = dir.join(".claude-plugin");
+    let skills_dir = dir.join("skills");
+    let claudex_skills_dir = skills_dir.join("claudex");
+    let manifest = plugin_meta_dir.join("plugin.json");
+    let skill_md = claudex_skills_dir.join("SKILL.md");
+
+    // Never descend into symlinked subdirectories (e.g. `claudex/skills/claudex
+    // -> ../../scriber/skills/scriber`) or remove any file traversed by an
+    // active artifact.
+    let mut present: Vec<PathBuf> = Vec::new();
+    if !is_symlink_entry(&plugin_meta_dir)
+        && fs::symlink_metadata(&manifest).is_ok()
+        && !attempted_paths
+            .iter()
+            .any(|p| path_traverses_entry(p, &manifest))
+    {
+        present.push(manifest);
+    }
+    if !is_symlink_entry(&skills_dir)
+        && !is_symlink_entry(&claudex_skills_dir)
+        && fs::symlink_metadata(&skill_md).is_ok()
+        && !attempted_paths
+            .iter()
+            .any(|p| path_traverses_entry(p, &skill_md))
+    {
+        present.push(skill_md);
+    }
     if present.is_empty() {
         return Ok(None);
     }
@@ -318,17 +350,15 @@ fn cleanup_legacy_plugin_dir(dir: &Path, dry_run: bool) -> Result<Option<PathBuf
     }
 
     let mut last_removed = None;
-    for file in present {
+    for file in &present {
         fs::remove_file(file)
             .with_context(|| format!("could not remove legacy plugin file {}", file.display()))?;
-        last_removed = Some(file.to_path_buf());
+        last_removed = Some(file.clone());
     }
-    for sub in [
-        dir.join("skills").join("claudex"),
-        dir.join("skills"),
-        dir.join(".claude-plugin"),
-    ] {
-        let _ = fs::remove_dir(sub);
+    for sub in [claudex_skills_dir, skills_dir, plugin_meta_dir] {
+        if !is_symlink_entry(&sub) {
+            let _ = fs::remove_dir(sub);
+        }
     }
     if fs::remove_dir(dir).is_ok() {
         Ok(Some(dir.to_path_buf()))

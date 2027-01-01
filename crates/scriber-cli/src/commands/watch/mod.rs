@@ -1,8 +1,8 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -119,6 +119,8 @@ fn spawn_background_maintenance_if_idle(
     in_flight: &Arc<AtomicBool>,
     do_remotes: bool,
     alert_cfg: Option<(f64, ResolvedAlertConfig)>,
+    last_remote_done: &Arc<Mutex<Option<Instant>>>,
+    last_alert_done: &Arc<Mutex<Option<Instant>>>,
 ) {
     if in_flight
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -127,15 +129,24 @@ fn spawn_background_maintenance_if_idle(
         return;
     }
     let flag = Arc::clone(in_flight);
+    let remote_done = Arc::clone(last_remote_done);
+    let alert_done = Arc::clone(last_alert_done);
     thread::spawn(move || {
         // Sync remotes BEFORE evaluating budget alerts so thresholds reflect
         // fresh multi-host spend, and keep all SQLite/SSH lock waits completely
-        // off the log-tailing thread.
+        // off the log-tailing thread. Stamp completion times AFTER work finishes
+        // so the next interval is measured from completion (avoiding 300s/600s slip).
         if do_remotes {
             poll_watch_remotes();
+            if let Ok(mut guard) = remote_done.lock() {
+                *guard = Some(Instant::now());
+            }
         }
         if let Some((budget, cfg)) = alert_cfg {
             poll_watch_alerts(budget, &cfg);
+            if let Ok(mut guard) = alert_done.lock() {
+                *guard = Some(Instant::now());
+            }
         }
         flag.store(false, Ordering::Release);
     });
@@ -289,40 +300,43 @@ pub fn run(opts: WatchOptions<'_>) -> Result<()> {
     // Accumulate raw bytes; split on '\n' at the byte level so multi-byte
     // UTF-8 codepoints that straddle a read boundary stay intact.
     let mut leftover: Vec<u8> = Vec::new();
-    let mut last_alert_check: Option<Instant> = None;
-    let mut last_remote_sync: Option<Instant> = None;
+    let last_alert_done: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let last_remote_done: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let maintenance_in_flight = Arc::new(AtomicBool::new(false));
 
     loop {
         // Run both remote sync and budget alert evaluation off the tailing
         // thread so SSH/rsync or SQLite index locks never freeze log streaming
         // or miss file truncations.
-        let remotes_due = opts.remotes
-            && last_remote_sync
-                .map(|t| t.elapsed() >= remote_interval)
-                .unwrap_or(true);
-        let alerts_due = alerts.alerts_active
-            && alerts.budget_usd.is_some()
-            && last_alert_check
-                .map(|t| t.elapsed() >= alert_interval)
-                .unwrap_or(true);
-        if (remotes_due || alerts_due) && !maintenance_in_flight.load(Ordering::Acquire) {
-            let alert_payload = if alerts_due {
-                alerts.budget_usd.map(|b| (b, alerts.clone()))
-            } else {
-                None
-            };
-            spawn_background_maintenance_if_idle(
-                &maintenance_in_flight,
-                remotes_due,
-                alert_payload,
-            );
-            let now = Instant::now();
-            if remotes_due {
-                last_remote_sync = Some(now);
-            }
-            if alerts_due {
-                last_alert_check = Some(now);
+        if !maintenance_in_flight.load(Ordering::Acquire) {
+            let remotes_due = opts.remotes
+                && last_remote_done
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .map(|t| t.elapsed() >= remote_interval)
+                    .unwrap_or(true);
+            let alerts_due = alerts.alerts_active
+                && alerts.budget_usd.is_some()
+                && last_alert_done
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .map(|t| t.elapsed() >= alert_interval)
+                    .unwrap_or(true);
+            if remotes_due || alerts_due {
+                let alert_payload = if alerts_due {
+                    alerts.budget_usd.map(|b| (b, alerts.clone()))
+                } else {
+                    None
+                };
+                spawn_background_maintenance_if_idle(
+                    &maintenance_in_flight,
+                    remotes_due,
+                    alert_payload,
+                    &last_remote_done,
+                    &last_alert_done,
+                );
             }
         }
 

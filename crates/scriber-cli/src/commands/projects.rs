@@ -80,7 +80,9 @@ impl RollupAcc {
     }
 
     fn merge_row(&mut self, r: ProjectSummaryRow, is_extra_wt: bool, nice_name: String) {
-        if !is_extra_wt && self.display_name.contains("(wt:") {
+        if !is_extra_wt
+            && (self.display_name.contains("(wt:") || self.display_name.contains("/worktrees/"))
+        {
             self.project = r.project.clone();
             self.display_name = nice_name;
             self.label = r.label.clone();
@@ -457,4 +459,60 @@ fn compact_worktree_label(label: &str) -> String {
         return format!("{}…{}", &label[..8], &label[32..]);
     }
     label.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scriber::types::CacheWriteCoverage;
+
+    #[test]
+    fn rollup_projects_replaces_antigravity_worktree_label_when_worktree_sorts_first() {
+        let wt_row = ProjectSummaryRow {
+            project: "/Users/dev/.gemini/antigravity/worktrees/downrange/west_coast".to_string(),
+            label: "west_coast".to_string(),
+            repo_remote: None,
+            session_count: 5,
+            worktree_count: 0,
+            worktrees: vec![],
+            providers: vec!["antigravity".to_string()],
+            hosts: vec!["halcyon".to_string()],
+            models: vec!["gemini-4-neon".to_string()],
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_creation_tokens: 0,
+            cache_write_coverage: CacheWriteCoverage::default(),
+            cache_read_tokens: 0,
+            cost_usd: 50.0,
+            last_timestamp_ms: Some(2000),
+        };
+        let main_row = ProjectSummaryRow {
+            project: "/Users/dev/Projects/jamesbrink/downrange".to_string(),
+            label: "downrange".to_string(),
+            repo_remote: Some("github.com/jamesbrink/downrange".to_string()),
+            session_count: 1,
+            worktree_count: 0,
+            worktrees: vec![],
+            providers: vec!["claude".to_string()],
+            hosts: vec!["halcyon".to_string()],
+            models: vec!["claude-opus-5-6".to_string()],
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_creation_tokens: 0,
+            cache_write_coverage: CacheWriteCoverage::default(),
+            cache_read_tokens: 0,
+            cost_usd: 5.0,
+            last_timestamp_ms: Some(1000),
+        };
+        // Pass costlier worktree row FIRST so RollupAcc initializes from it.
+        let rolled = rollup_projects(vec![wt_row, main_row]);
+        assert_eq!(rolled.len(), 1);
+        assert_eq!(rolled[0].display_name, "jamesbrink/downrange");
+        assert_eq!(
+            rolled[0].project,
+            "/Users/dev/Projects/jamesbrink/downrange"
+        );
+        assert_eq!(rolled[0].session_count, 6);
+        assert_eq!(rolled[0].worktree_count, 1);
+    }
 }

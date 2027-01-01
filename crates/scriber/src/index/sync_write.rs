@@ -162,11 +162,12 @@ struct RetainedZeroCostRow {
     first_ts: Option<i64>,
 }
 
-/// Upgrade retained (off-disk) OpenCode and Kilo `token_usage` rows that were
-/// stored as `cost_source = 'provider', cost_usd = 0.0` on known priced cloud
-/// models (excluding Copilot, Copilot Enterprise, and custom self-hosted
-/// prefixes) to computed rate-card costs so historical retained totals match
-/// live reparsed sessions.
+/// Upgrade retained (off-disk) OpenCode and OpenCode-format Kilo DB
+/// (`*.db/<id>`) `token_usage` rows that were stored as
+/// `cost_source = 'provider', cost_usd = 0.0` on known priced cloud models
+/// (excluding Copilot, Copilot Enterprise, custom self-hosted prefixes, and
+/// Cline-style VS Code Kilo extension tasks) to computed rate-card costs so
+/// historical retained totals match live reparsed sessions.
 fn repair_retained_opencode_zero_costs(
     tx: &rusqlite::Transaction<'_>,
     provider_id: &str,
@@ -181,6 +182,7 @@ fn repair_retained_opencode_zero_costs(
              WHERE s.provider = ?1
                AND s.host = ?2
                AND s.present_on_disk = 0
+               AND (s.provider = 'opencode' OR s.file_path LIKE '%.db/%')
                AND tu.model IS NOT NULL
                AND tu.model <> ''
                AND tu.cost_source = 'provider'

@@ -579,7 +579,45 @@ fn opencode_empty_and_mixed_cost_messages_and_continue_partial_cost_and_upgrade_
 
     // Simulate pre-upgrade stale cost rows (revision missing, cost_usd=0.0),
     // including a retained off-disk OpenCode session (present_on_disk=0),
-    // and verify `ensure_fresh` upgrades BOTH live and retained sessions.
+    // a NULL-model retained row, and a retained Kilo VS Code extension task.
+    seed_retained_upgrade_rows(&mut index, &db_path);
+
+    index.ensure_fresh(&providers).unwrap();
+
+    let models = index
+        .query_model_usage(None, &ResolvedFilter::default())
+        .unwrap();
+    let opus = models
+        .iter()
+        .find(|m| m.model == "anthropic/claude-opus-4-1")
+        .expect("opus row");
+    // 4 sessions: oc-aborted ($22.50) + oc-mixed ($22.55) + kilo.db ($22.50) + retained opencode ($22.50) = $90.05
+    // (retained Kilo VS Code extension task stays $0 and does NOT add another $22.50!)
+    assert!(
+        (opus.cost_usd - 90.05).abs() < 0.05,
+        "expected ~$90.05 across live + retained OpenCode & kilo.db Opus 4.1 sessions, got {}",
+        opus.cost_usd
+    );
+    let ret_ent = models
+        .iter()
+        .find(|m| m.model == "github-copilot-enterprise/claude-opus-4-1")
+        .expect("retained copilot enterprise row");
+    assert_eq!(ret_ent.cost_usd, 0.0);
+
+    let zero_msg = models
+        .iter()
+        .find(|m| m.model == "custom/zero-msg")
+        .expect("zero-msg row");
+    assert!((zero_msg.cost_usd - 5.0).abs() < 0.01);
+
+    let partial_msg = models
+        .iter()
+        .find(|m| m.model == "custom/partial-msg")
+        .expect("partial-msg row");
+    assert!((partial_msg.cost_usd - 5.0).abs() < 0.01);
+}
+
+fn seed_retained_upgrade_rows(index: &mut IndexStore, db_path: &Path) {
     for key in [
         "provider_cost_revision:opencode",
         "provider_cost_revision:kilo",
@@ -587,7 +625,7 @@ fn opencode_empty_and_mixed_cost_messages_and_continue_partial_cost_and_upgrade_
     ] {
         index.meta_set_value(key, "0").unwrap();
     }
-    let conn = Connection::open(&db_path).unwrap();
+    let conn = Connection::open(db_path).unwrap();
     conn.execute(
         "UPDATE token_usage SET cost_usd = 0.0, cost_source = 'provider'",
         [],
@@ -618,38 +656,18 @@ fn opencode_empty_and_mixed_cost_messages_and_continue_partial_cost_and_upgrade_
         [],
     )
     .unwrap();
-    drop(conn);
-
-    index.ensure_fresh(&providers).unwrap();
-
-    let models = index
-        .query_model_usage(None, &ResolvedFilter::default())
-        .unwrap();
-    let opus = models
-        .iter()
-        .find(|m| m.model == "anthropic/claude-opus-4-1")
-        .expect("opus row");
-    // 4 sessions: oc-aborted ($22.50) + oc-mixed ($22.55) + kilo ($22.50) + retained ($22.50) = $90.05
-    assert!(
-        (opus.cost_usd - 90.05).abs() < 0.05,
-        "expected ~$90.05 across live + retained OpenCode & Kilo Opus 4.1 sessions, got {}",
-        opus.cost_usd
-    );
-    let ret_ent = models
-        .iter()
-        .find(|m| m.model == "github-copilot-enterprise/claude-opus-4-1")
-        .expect("retained copilot enterprise row");
-    assert_eq!(ret_ent.cost_usd, 0.0);
-
-    let zero_msg = models
-        .iter()
-        .find(|m| m.model == "custom/zero-msg")
-        .expect("zero-msg row");
-    assert!((zero_msg.cost_usd - 5.0).abs() < 0.01);
-
-    let partial_msg = models
-        .iter()
-        .find(|m| m.model == "custom/partial-msg")
-        .expect("partial-msg row");
-    assert!((partial_msg.cost_usd - 5.0).abs() < 0.01);
+    // Retained Cline-style VS Code Kilo extension task (NOT `kilo.db/...`)
+    // must NOT be rewritten by the OpenCode/kilo.db zero-cost repair.
+    conn.execute(
+        "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, indexed_at, provider, host, present_on_disk)
+         VALUES (9998, '/work/kilo-ext', '/deleted/kilocode/tasks/t1/ui_messages.json', 10, 1000, 'ret-kilo-ext', 1000, 'kilo', '', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO token_usage (session_id, model, assistant_message_count, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cost_usd, cost_source)
+         VALUES (9998, 'anthropic/claude-opus-4-1', 1, 1000000, 100000, 0, 0, 0.0, 'provider')",
+        [],
+    )
+    .unwrap();
 }

@@ -420,10 +420,17 @@ fn opencode_custom_prefix_honors_config_pricing_overrides_fresh_and_existing() {
             ),
         )
         .unwrap();
+        // Omit the `"cost"` field on `ses_live_copilot` to verify ineligible
+        // models stay `$0 provider` even when `"cost"` is absent.
+        let cost_field = if sid == "ses_live_copilot" {
+            ""
+        } else {
+            r#""cost":0,"#
+        };
         fs::write(
             msg_dir.join("msg_1.json"),
             format!(
-                r#"{{"id":"msg_1","sessionID":"{sid}","role":"assistant","providerID":"{provider}","modelID":"{model}","cost":0,"tokens":{{"input":{inp},"output":0,"cache":{{"read":{cache_read},"write":0}}}},"time":{{"created":1760000001000,"completed":1760000003000}}}}"#
+                r#"{{"id":"msg_1","sessionID":"{sid}","role":"assistant","providerID":"{provider}","modelID":"{model}",{cost_field}"tokens":{{"input":{inp},"output":0,"cache":{{"read":{cache_read},"write":0}}}},"time":{{"created":1760000001000,"completed":1760000003000}}}}"#
             ),
         )
         .unwrap();
@@ -495,6 +502,55 @@ fn opencode_custom_prefix_honors_config_pricing_overrides_fresh_and_existing() {
     assert_eq!(
         non_provider, 0,
         "reverted rows must restore cost_source='provider'"
+    );
+
+    // 5. Merging a live (`present_on_disk = 1`, `host = ''`) `$0 provider`
+    // homelab/* DB into a destination WITH active `homelab/*` overrides must
+    // promote and price it immediately on merge!
+    let src_home = TempDir::new().unwrap();
+    let src_oc = src_home.path().join(".local/share/opencode");
+    fs::create_dir_all(src_oc.join("storage/session/p1")).unwrap();
+    fs::create_dir_all(src_oc.join("storage/message/ses_merge_hl")).unwrap();
+    fs::write(
+        src_oc.join("storage/session/p1/ses_merge_hl.json"),
+        r#"{"id":"ses_merge_hl","directory":"/tmp/hl","time":{"created":1760000000000,"updated":1760000005000}}"#,
+    )
+    .unwrap();
+    fs::write(
+        src_oc.join("storage/message/ses_merge_hl/m1.json"),
+        r#"{"id":"m1","sessionID":"ses_merge_hl","role":"assistant","providerID":"homelab","modelID":"claude-sonnet-4-6","cost":0,"tokens":{"input":1000000,"output":0,"cache":{"read":0,"write":0}},"time":{"created":1760000001000,"completed":1760000002000}}"#,
+    )
+    .unwrap();
+    assert!(run(src_home.path(), &["sync"]).status.success());
+
+    let dst_home = TempDir::new().unwrap();
+    fs::create_dir_all(dst_home.path().join(".scriber")).unwrap();
+    fs::write(
+        dst_home.path().join(".scriber/config.json"),
+        r#"{"pricing_overrides":{"homelab/*":{"input_per_mtok":0.25,"output_per_mtok":1.0}}}"#,
+    )
+    .unwrap();
+    let merge = run(
+        dst_home.path(),
+        &[
+            "sync",
+            "--merge",
+            src_home.path().join(".scriber/index.db").to_str().unwrap(),
+            "--merge-host",
+            "local",
+        ],
+    );
+    assert!(merge.status.success(), "stderr: {}", stderr_of(&merge));
+    let merged_rows = json_of(&run(
+        dst_home.path(),
+        &["cost", "--by", "session", "--json"],
+    ));
+    let m_arr = merged_rows.as_array().unwrap();
+    assert_eq!(m_arr.len(), 1);
+    let m_cost = m_arr[0]["cost_usd"].as_f64().unwrap();
+    assert!(
+        (m_cost - 0.25).abs() < 0.001,
+        "merging live homelab/* row into override-enabled DB must promote to $0.25, got {m_cost}"
     );
 }
 

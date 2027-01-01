@@ -208,9 +208,10 @@ fn repair_retained_opencode_zero_costs(
 
 /// Global variant of `repair_retained_opencode_zero_costs` across all hosts
 /// and both `opencode` / OpenCode-format `kilo` sessions. Invoked once on index
-/// open (via `RETAINED_PROVIDER_COST_REVISION`) and after `merge_from` so
-/// retained sessions on machines without an active OpenCode directory — or
-/// merged from an older database — are still repaired.
+/// open (via `RETAINED_PROVIDER_COST_REVISION`) so retained sessions on machines
+/// without an active OpenCode directory receive accurate costs (both promoting
+/// eligible `$0 provider` cloud rows and reverting ineligible `computed` rows
+/// such as legacy costless `github-copilot/*` entries).
 pub(super) fn repair_retained_opencode_zero_costs_all_hosts(
     tx: &rusqlite::Transaction<'_>,
 ) -> Result<usize> {
@@ -242,7 +243,12 @@ pub(super) fn repair_retained_opencode_zero_costs_all_hosts(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    apply_retained_opencode_zero_cost_repairs(tx, rows)
+    let mut changed = apply_retained_opencode_zero_cost_repairs(tx, rows)?;
+    changed += revert_ineligible_opencode_computed_rows(
+        tx,
+        Some("(s.present_on_disk = 0 OR s.host <> '')"),
+    )?;
+    Ok(changed)
 }
 
 /// Reconcile OpenCode and OpenCode-format Kilo DB `token_usage` rows for a
@@ -358,8 +364,8 @@ fn revert_ineligible_opencode_computed_rows(
     let mut revert = tx.prepare_cached(
         "UPDATE token_usage SET cost_usd = 0.0, cost_source = 'provider' WHERE rowid = ?1",
     )?;
-    for (rowid, model, first_ts) in computed_rows {
-        if !crate::providers::opencode::opencode_should_fallback_zero_cost(&model, first_ts) {
+    for (rowid, model, _first_ts) in computed_rows {
+        if crate::providers::opencode::opencode_is_ineligible_namespace(&model) {
             revert.execute(params![rowid])?;
             changed += 1;
         }

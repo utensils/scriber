@@ -488,27 +488,24 @@ fn accumulate(
     }
 }
 
-/// Return `true` when an OpenCode/Kilo `cost: 0` model key should fall back to
-/// scriber's built-in rate card. Only bare recognized cloud model IDs or keys
-/// prefixed with a known paid cloud provider namespace qualify — arbitrary
-/// self-hosted prefixes (`my-llama-server/deepseek-r1`, `homelab/codestral`),
-/// local runtimes, and GitHub Copilot (`github-copilot*`) stay at `$0`.
-pub(crate) fn opencode_should_fallback_zero_cost(model: &str, ts_ms: Option<i64>) -> bool {
+/// Return `true` when `model` belongs to a namespace that must NEVER fall back
+/// to scriber's built-in rate card unless the user explicitly configures a
+/// positive `pricing_overrides` entry (GitHub Copilot / Copilot Enterprise,
+/// arbitrary self-hosted prefixes like `homelab/*`, and local runtimes).
+pub(crate) fn opencode_is_ineligible_namespace(model: &str) -> bool {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    // Explicit user `pricing_overrides` in config.json take precedence even for
-    // custom self-hosted prefixes (e.g. `homelab/*`) or `$0` overrides.
     if let Some(overridden) = crate::types::lookup_pricing_override(&lower) {
-        return overridden.input_per_mtok > 0.0
+        return !(overridden.input_per_mtok > 0.0
             || overridden.output_per_mtok > 0.0
             || overridden.cache_write_per_mtok > 0.0
-            || overridden.cache_read_per_mtok > 0.0;
+            || overridden.cache_read_per_mtok > 0.0);
     }
     if lower.starts_with("github-copilot/") || lower.starts_with("github-copilot-enterprise/") {
-        return false;
+        return true;
     }
     if let Some((provider, _)) = lower.split_once('/') {
         let known_cloud_provider = matches!(
@@ -557,9 +554,32 @@ pub(crate) fn opencode_should_fallback_zero_cost(model: &str, ts_ms: Option<i64>
                 | "traycer-openai"
                 | "traycer-google"
         );
-        if !known_cloud_provider {
-            return false;
-        }
+        return !known_cloud_provider;
+    }
+    false
+}
+
+/// Return `true` when an OpenCode/Kilo `cost: 0` model key should fall back to
+/// scriber's built-in rate card. Only bare recognized cloud model IDs or keys
+/// prefixed with a known paid cloud provider namespace qualify — arbitrary
+/// self-hosted prefixes (`my-llama-server/deepseek-r1`, `homelab/codestral`),
+/// local runtimes, and GitHub Copilot (`github-copilot*`) stay at `$0`.
+pub(crate) fn opencode_should_fallback_zero_cost(model: &str, ts_ms: Option<i64>) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Explicit user `pricing_overrides` in config.json take precedence even for
+    // custom self-hosted prefixes (e.g. `homelab/*`) or `$0` overrides.
+    if let Some(overridden) = crate::types::lookup_pricing_override(&lower) {
+        return overridden.input_per_mtok > 0.0
+            || overridden.output_per_mtok > 0.0
+            || overridden.cache_write_per_mtok > 0.0
+            || overridden.cache_read_per_mtok > 0.0;
+    }
+    if opencode_is_ineligible_namespace(trimmed) {
+        return false;
     }
     let p = crate::types::ModelPricing::for_model_at(Some(trimmed), ts_ms);
     p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
@@ -597,11 +617,12 @@ fn finish(
             }
         } else if let Some(pos) = acc.positive_cost {
             stats.embedded_cost = Some(pos);
-        } else {
-            // Ineligible models (GitHub Copilot, custom self-hosted prefixes,
+        } else if acc.saw_zero_cost_field || opencode_is_ineligible_namespace(key) {
+            // Ineligible namespaces (GitHub Copilot, self-hosted prefixes,
             // local runtimes) always store `$0` as `'provider'` even if the
-            // message omitted the `cost` JSON field, so built-in rate cards
-            // never charge them later.
+            // message omitted the `cost` JSON field, while known cloud models
+            // not yet in the rate card stay `'computed'` so future
+            // `PRICING_REVISION` bumps price them automatically.
             stats.embedded_cost = Some(0.0);
         }
     }

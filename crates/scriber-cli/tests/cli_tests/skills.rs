@@ -698,3 +698,97 @@ fn skills_per_target_errors_still_finish_other_targets_and_cleanup_protects_syml
         "legacy claudex skill must survive when scriber skill fails to write"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn skills_chained_symlinks_and_failed_shared_or_cross_targets_preserve_legacy() {
+    use std::os::unix::fs::symlink;
+
+    let home = fixture_home();
+
+    // Chained symlink (`scriber -> claudex -> dotfiles/skill`): `claudex` must NOT
+    // be unlinked, and `scriber/SKILL.md` must still resolve and be readable!
+    let chain = TempDir::new().unwrap();
+    let dotfiles = chain.path().join("dotfiles/skill");
+    fs::create_dir_all(&dotfiles).unwrap();
+    let skills_root = chain.path().join(".claude/skills");
+    fs::create_dir_all(&skills_root).unwrap();
+    symlink(&dotfiles, skills_root.join("claudex")).unwrap();
+    symlink("claudex", skills_root.join("scriber")).unwrap();
+    let chain_out = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            chain.path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        chain_out.status.success(),
+        "stderr: {}",
+        stderr_of(&chain_out)
+    );
+    assert!(
+        skills_root.join("scriber/SKILL.md").exists(),
+        "chained scriber -> claudex -> dotfiles symlink must remain intact"
+    );
+
+    // Shared physical path + cross-target failure:
+    // 1. `~/.codex/skills/scriber -> ~/.agents/skills/scriber`: if `agents` conflicts,
+    //    `codex` inherits failure and `~/.codex/skills/claudex` survives.
+    let shared_home = TempDir::new().unwrap();
+    let a_scriber = shared_home.path().join(".agents/skills/scriber");
+    fs::create_dir_all(&a_scriber).unwrap();
+    fs::write(a_scriber.join("SKILL.md"), "custom agents skill\n").unwrap();
+    let c_skills = shared_home.path().join(".codex/skills");
+    fs::create_dir_all(c_skills.join("claudex")).unwrap();
+    fs::write(c_skills.join("claudex/SKILL.md"), "old codex claudex\n").unwrap();
+    symlink(&a_scriber, c_skills.join("scriber")).unwrap();
+    let shared_run = Command::new(BIN)
+        .env("HOME", shared_home.path())
+        .env("NO_COLOR", "1")
+        .args(["skills", "--global", "--target", "agents,codex"])
+        .output()
+        .expect("spawn scriber");
+    assert!(!shared_run.status.success());
+    assert!(
+        c_skills.join("claudex/SKILL.md").exists(),
+        "shared-path failure must protect ~/.codex/skills/claudex"
+    );
+
+    // 2. Cross-target failure: `agents` succeeds, `codex` fails on dangling symlink
+    //    -> `agents` cross-target cleanup must NOT delete `~/.codex/skills/claudex`!
+    //    AND 1 conflict + 1 error prints the concrete error details in human output!
+    let cross_home = TempDir::new().unwrap();
+    fs::create_dir_all(cross_home.path().join(".agents")).unwrap();
+    let cc_skills = cross_home.path().join(".codex/skills");
+    fs::create_dir_all(cc_skills.join("claudex")).unwrap();
+    fs::write(cc_skills.join("claudex/SKILL.md"), "old codex claudex\n").unwrap();
+    fs::create_dir_all(cc_skills.join("scriber")).unwrap();
+    symlink(
+        "/nonexistent/codex-broken",
+        cc_skills.join("scriber/SKILL.md"),
+    )
+    .unwrap();
+    let claude_custom = cross_home.path().join(".claude/skills/scriber/SKILL.md");
+    fs::create_dir_all(claude_custom.parent().unwrap()).unwrap();
+    fs::write(&claude_custom, "custom claude\n").unwrap();
+    let cross_run = Command::new(BIN)
+        .env("HOME", cross_home.path())
+        .env("NO_COLOR", "1")
+        .args(["skills", "--global", "--target", "claude-code,agents,codex"])
+        .output()
+        .expect("spawn scriber");
+    assert!(!cross_run.status.success());
+    assert!(
+        cc_skills.join("claudex/SKILL.md").exists(),
+        "agents cross-target cleanup must not delete codex legacy skill when codex failed"
+    );
+    assert!(
+        stdout_of(&cross_run).contains("dangling symlink"),
+        "1 error + 1 conflict must still print concrete error detail in human output:\n{}",
+        stdout_of(&cross_run)
+    );
+}

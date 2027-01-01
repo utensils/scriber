@@ -98,19 +98,25 @@ fn managed_skill_checksum_detects_edits_and_allows_unmodified_upgrades() {
         );
     }
 
-    // Legacy pre-marker scriber skill upgrades cleanly, while hand-written custom skill is protected.
-    let legacy = "---\nname: scriber\ndescription: old\n---\n\n# scriber — Multi-Provider\nRun `scriber <command> --help` for full flags.\n## Agent Guardrails\n";
-    assert!(scriber_cli::skill::is_unmodified_managed_file(
-        skill_path,
-        legacy.as_bytes()
-    ));
+    // Edited or marker-stripped legacy skill MUST be protected (only exact
+    // released pre-marker hashes auto-upgrade without --force).
+    let edited_legacy = "---\nname: scriber\ndescription: old\n---\n\n# scriber — Multi-Provider\nRun `scriber <command> --help` for full flags.\n## Agent Guardrails\nTeam custom rule.\n";
+    assert!(
+        !scriber_cli::skill::is_unmodified_managed_file(skill_path, edited_legacy.as_bytes()),
+        "edited legacy skill must be protected"
+    );
+    let stripped = rendered_without_marker(&templates::skill_md(Flavor::ClaudeCode, CL));
+    assert!(
+        !scriber_cli::skill::is_unmodified_managed_file(skill_path, stripped.as_bytes()),
+        "marker-stripped skill must be protected"
+    );
     let custom = "---\nname: scriber\ndescription: mine\n---\n\n# Custom workflow\n";
     assert!(!scriber_cli::skill::is_unmodified_managed_file(
         skill_path,
         custom.as_bytes()
     ));
 
-    // Plugin manifest checksum detects edits too.
+    // Plugin manifest checksum detects edits and rejects pre-marker manifests.
     let plugin_path = Path::new("plugin.json");
     let manifest = templates::plugin_json();
     assert!(scriber_cli::skill::is_unmodified_managed_file(
@@ -122,4 +128,17 @@ fn managed_skill_checksum_detects_edits_and_allows_unmodified_upgrades() {
         plugin_path,
         edited_manifest.as_bytes()
     ));
+    let legacy_manifest =
+        r#"{"name":"scriber","repository":"https://github.com/utensils/scriber"}"#;
+    assert!(!scriber_cli::skill::is_unmodified_managed_file(
+        plugin_path,
+        legacy_manifest.as_bytes()
+    ));
+}
+
+fn rendered_without_marker(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.starts_with(templates::MANAGED_MARKER_PREFIX))
+        .collect::<Vec<_>>()
+        .join("\n")
 }

@@ -22,6 +22,7 @@ mod transport;
 pub use config::{
     RemoteHostConfig, RemoteProbe, RemoteSyncMode, RemoteSyncOutcome, RemoteSyncReport,
     RemoteTarget, RemotesConfig, SyncAllReport, configure_cli_remotes, remotes_config,
+    remotes_config_path,
 };
 pub use mirror::build_mirror_providers;
 pub use probe::{parse_probe_output, probe_remote};

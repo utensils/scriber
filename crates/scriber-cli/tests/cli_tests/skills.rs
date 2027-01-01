@@ -394,3 +394,170 @@ fn committed_skill_matches_generator_output() {
          `scriber skills --target claude-code --dir .`"
     );
 }
+
+#[test]
+fn skills_conflict_completes_other_targets_and_protects_non_utf8_agents_md() {
+    let home = fixture_home();
+    let dir = TempDir::new().unwrap();
+    let dir_str = dir.path().to_str().unwrap();
+
+    // Pre-populate a customized .gemini skill; running multiple targets must
+    // still write .claude and .pi, report the conflict in JSON, and exit nonzero.
+    let gemini = dir.path().join(".gemini/skills/scriber/SKILL.md");
+    fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+    fs::write(&gemini, "custom gemini skill\n").unwrap();
+
+    let out = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code,antigravity,pi",
+            "--dir",
+            dir_str,
+            "--json",
+        ],
+    );
+    assert!(!out.status.success(), "conflicts must exit non-zero");
+    let v = json_of(&out);
+    assert_eq!(v["created"].as_array().unwrap().len(), 2);
+    assert_eq!(v["conflicts"].as_array().unwrap().len(), 1);
+    assert!(dir.path().join(".claude/skills/scriber/SKILL.md").exists());
+    assert!(dir.path().join(".pi/skills/scriber/SKILL.md").exists());
+    assert_eq!(
+        fs::read_to_string(&gemini).unwrap(),
+        "custom gemini skill\n"
+    );
+
+    // Non-UTF-8 AGENTS.md must error instead of being silently wiped.
+    let agents_md = dir.path().join("AGENTS.md");
+    let latin1 = b"caf\xe9 notes\n";
+    fs::write(&agents_md, latin1).unwrap();
+    let non_utf8 = run(
+        home.path(),
+        &["skills", "--target", "agents-md", "--dir", dir_str],
+    );
+    assert!(
+        !non_utf8.status.success(),
+        "non-UTF-8 AGENTS.md must fail loudly"
+    );
+    assert_eq!(
+        fs::read(&agents_md).unwrap(),
+        latin1,
+        "original non-UTF-8 bytes must stay intact"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_fresh_relative_symlink_dedup_and_dangling_symlink_error() {
+    use std::os::unix::fs::symlink;
+
+    let home = fixture_home();
+    let proj = TempDir::new().unwrap();
+    fs::create_dir_all(proj.path().join(".agents/skills")).unwrap();
+    fs::create_dir_all(proj.path().join(".claude")).unwrap();
+    symlink("../.agents/skills", proj.path().join(".claude/skills")).unwrap();
+
+    // Fresh relative-path install must deduplicate symlinked dirs on the first run.
+    let out = Command::new(BIN)
+        .current_dir(proj.path())
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .args(["skills", "--target", "claude-code,agents", "--json"])
+        .output()
+        .expect("spawn scriber");
+    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
+    let v = json_of(&out);
+    assert_eq!(v["created"].as_array().unwrap().len(), 1);
+    let written = fs::read_to_string(proj.path().join(".agents/skills/scriber/SKILL.md")).unwrap();
+    assert!(
+        written.contains("allowed-tools:"),
+        "first target (claude-code) flavor must win without being overwritten by symlink alias"
+    );
+
+    // Dangling symlink must fail with a clear diagnostic in BOTH --dry-run and live mode.
+    let broken = TempDir::new().unwrap();
+    let skill_dir = broken.path().join(".claude/skills/scriber");
+    fs::create_dir_all(&skill_dir).unwrap();
+    symlink("/nonexistent/scriber-target", skill_dir.join("SKILL.md")).unwrap();
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let mut args = vec![
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            broken.path().to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let res = run(home.path(), &args);
+        assert!(!res.status.success(), "dangling symlink must fail");
+        assert!(
+            stderr_of(&res).contains("dangling symlink"),
+            "expected dangling symlink diagnostic, got: {}",
+            stderr_of(&res)
+        );
+    }
+}
+
+#[test]
+fn skills_merge_args_openclaw_dir_and_codex_migration_note() {
+    let home = fixture_home();
+    let dir = TempDir::new().unwrap();
+    let dir_str = dir.path().to_str().unwrap();
+
+    // Flags passed before compatibility subcommand `install` are merged cleanly.
+    let merged = run(
+        home.path(),
+        &[
+            "skills",
+            "--target",
+            "claude-code",
+            "--dir",
+            dir_str,
+            "install",
+            "--json",
+        ],
+    );
+    assert!(merged.status.success(), "stderr: {}", stderr_of(&merged));
+    assert!(dir.path().join(".claude/skills/scriber/SKILL.md").exists());
+
+    // Explicit `--global --dir X --target openclaw` keeps historical `X/skills/scriber` path.
+    let oc = TempDir::new().unwrap();
+    let oc_out = run(
+        home.path(),
+        &[
+            "skills",
+            "--global",
+            "--target",
+            "openclaw",
+            "--dir",
+            oc.path().to_str().unwrap(),
+        ],
+    );
+    assert!(oc_out.status.success(), "stderr: {}", stderr_of(&oc_out));
+    assert!(oc.path().join("skills/scriber/SKILL.md").exists());
+
+    // Explicit `--target codex` emits migration note when `.agents/skills/scriber/SKILL.md` exists.
+    let codex_dir = TempDir::new().unwrap();
+    let cdir = codex_dir.path().to_str().unwrap();
+    assert!(
+        run(
+            home.path(),
+            &["skills", "--target", "agents", "--dir", cdir]
+        )
+        .status
+        .success()
+    );
+    let codex_out = run(home.path(), &["skills", "--target", "codex", "--dir", cdir]);
+    assert!(
+        codex_out.status.success(),
+        "stderr: {}",
+        stderr_of(&codex_out)
+    );
+    assert!(
+        stderr_of(&codex_out).contains("previously an alias for --target agents"),
+        "expected codex migration note, got: {}",
+        stderr_of(&codex_out)
+    );
+}

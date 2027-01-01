@@ -15,12 +15,37 @@ pub mod templates;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::cli::{SkillArgs, SkillCommand};
+use crate::cli::{SkillArgs, SkillCommand, SkillTarget};
+
+/// Exact 16-hex SHA-256 fingerprints of unmodified pre-marker `SKILL.md`
+/// outputs shipped in `v0.17.0`–`v0.23.0` (across all flavors) so upgrades
+/// from earlier releases succeed automatically without `--force`, while ANY
+/// user edit to a legacy skill is detected and protected.
+const LEGACY_SKILL_SHA256S: &[&str] = &[
+    "86c03d6f51002375", // v0.23.0 (claude)
+    "52abea6c64976a60", // v0.23.0 (agents)
+    "408e932fbc022884", // v0.23.0 (pi)
+    "f539b791d1c29f2a", // v0.22.0 (claude)
+    "645c7d1e7fd3ffce", // v0.22.0 (agents)
+    "a5f0ea3dfd842b6c", // v0.22.0 (pi)
+    "0295bf0fa7c8734b", // v0.21.0 (claude)
+    "3db1f2c0689ca1cc", // v0.21.0 (agents)
+    "509ac8993b06db2a", // v0.21.0 (pi)
+    "af27b2ad36e8ad9e", // v0.20.0 (claude)
+    "58c1c8a1ac043c8f", // v0.20.0 (agents)
+    "c16063028ee43c90", // v0.20.0 (pi)
+    "95452f2290099e81", // v0.18.0 (claude)
+    "2a46e926eb854495", // v0.18.0 (agents)
+    "f514957485c4e85f", // v0.18.0 (pi)
+    "6019f7cf326bfcdb", // v0.17.0 (claude)
+    "f94d955bca32de13", // v0.17.0 (agents)
+    "18ec290824bd32ba", // v0.17.0 (pi)
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -57,6 +82,15 @@ enum WriteOutcome {
     Created,
     Updated,
     Unchanged,
+    Conflict,
+}
+
+struct SummaryLists<'a> {
+    created: &'a [String],
+    updated: &'a [String],
+    unchanged: &'a [String],
+    conflicts: &'a [String],
+    removed: &'a [String],
 }
 
 /// Entry point dispatched from `main` for bare `scriber skills [ARGS]` or
@@ -80,8 +114,8 @@ pub fn execute_or_default(
 }
 
 fn merge_skill_args(top: SkillArgs, mut sub: SkillArgs) -> SkillArgs {
-    let top_is_default = top.target == [crate::cli::SkillTarget::Auto];
-    let sub_is_default = sub.target == [crate::cli::SkillTarget::Auto];
+    let top_is_default = top.target == [SkillTarget::Auto];
+    let sub_is_default = sub.target == [SkillTarget::Auto];
     if sub_is_default && !top_is_default {
         sub.target = top.target;
     } else if !top_is_default && !sub_is_default {
@@ -112,7 +146,14 @@ pub fn execute(command: SkillCommand, root: &clap::Command) -> Result<()> {
 }
 
 fn run_with_mode(mode: Mode, mut args: SkillArgs, root: &clap::Command) -> Result<()> {
-    if mode == Mode::Install && !args.global && args.dir.is_none() && targets::cwd_is_home() {
+    let plugin_only =
+        !args.target.is_empty() && args.target.iter().all(|t| *t == SkillTarget::Plugin);
+    if mode == Mode::Install
+        && !args.global
+        && args.dir.is_none()
+        && !plugin_only
+        && targets::cwd_is_home()
+    {
         args.global = true;
         if !args.json {
             eprintln!(
@@ -134,23 +175,32 @@ fn run_with_mode(mode: Mode, mut args: SkillArgs, root: &clap::Command) -> Resul
     }
 
     // Deduplicate physical targets when two harness skill dirs are symlinked
-    // to each other (e.g. `~/.codex/skills/scriber -> ~/.agents/skills/scriber`).
+    // to each other (e.g. `.claude/skills -> ../.agents/skills` or
+    // `~/.codex/skills/scriber -> ~/.agents/skills/scriber`), even on a fresh
+    // install before subdirectories exist.
     let mut seen_physical: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unique_artifacts: Vec<&Artifact> = Vec::with_capacity(artifacts.len());
+    for artifact in &artifacts {
+        check_dangling_symlinks(&artifact.path)?;
+        let phys = canonical_or_lexical(&artifact.path);
+        if seen_physical.insert(phys) {
+            unique_artifacts.push(artifact);
+        }
+    }
+
     let mut created = Vec::new();
     let mut updated = Vec::new();
     let mut unchanged = Vec::new();
+    let mut conflicts = Vec::new();
 
-    for artifact in &artifacts {
-        let phys = canonical_or_lexical(&artifact.path);
-        if !seen_physical.insert(phys) {
-            continue;
-        }
+    for artifact in unique_artifacts {
         let outcome = write_artifact(artifact, args.force, args.dry_run)?;
         let display = artifact.path.display().to_string();
         match outcome {
             WriteOutcome::Created => created.push(display),
             WriteOutcome::Updated => updated.push(display),
             WriteOutcome::Unchanged => unchanged.push(display),
+            WriteOutcome::Conflict => conflicts.push(display),
         }
     }
 
@@ -164,28 +214,109 @@ fn run_with_mode(mode: Mode, mut args: SkillArgs, root: &clap::Command) -> Resul
         }
     }
 
+    if !args.json
+        && args.target.contains(&SkillTarget::Codex)
+        && !resolved_targets.contains(&SkillTarget::Agents)
+        && let Ok(agents_path) = targets::agents_skill_path(mode, &args)
+        && agents_path.exists()
+        && !seen_physical.contains(&canonical_or_lexical(&agents_path))
+    {
+        eprintln!(
+            "note: --target codex now installs to .codex/skills/scriber/SKILL.md (previously an alias for --target agents); existing {} was left untouched — pass --target agents,codex to update both.",
+            agents_path.display()
+        );
+    }
+
     render_summary(
         args.json,
         mode,
+        args.global,
         args.dry_run,
-        &created,
-        &updated,
-        &unchanged,
-        &removed,
+        &SummaryLists {
+            created: &created,
+            updated: &updated,
+            unchanged: &unchanged,
+            conflicts: &conflicts,
+            removed: &removed,
+        },
     );
+
+    if !conflicts.is_empty() {
+        bail!(
+            "{} file(s) have local customizations (use --force to overwrite)",
+            conflicts.len()
+        );
+    }
     Ok(())
 }
 
+/// Resolve `path` to a stable physical path even when the file or several
+/// intermediate directories do not exist yet, by canonicalizing the nearest
+/// existing ancestor and re-appending the remaining lexical components.
 fn canonical_or_lexical(path: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(path) {
-        return c;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut cursor = abs.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cursor) {
+            let mut out = canon;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return normalize_lexical(&out);
+        }
+        let Some(name) = cursor.file_name() else {
+            return normalize_lexical(&abs);
+        };
+        suffix.push(name.to_os_string());
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
+            _ => return normalize_lexical(&abs),
+        }
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(pc) = fs::canonicalize(parent)
-    {
-        return pc.join(name);
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
-    path.to_path_buf()
+    out
+}
+
+/// Reject dangling symlinks at `path` or any of its existing ancestors in both
+/// `--dry-run` and live modes so broken links fail with a clear diagnostic.
+fn check_dangling_symlinks(path: &Path) -> Result<()> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && meta.file_type().is_symlink()
+            && !p.exists()
+        {
+            bail!(
+                "{} is a dangling symlink (remove or fix it before running `scriber skills`)",
+                p.display()
+            );
+        }
+        cur = p.parent();
+    }
+    Ok(())
 }
 
 fn apply_legacy_cleanup(cleanup: &LegacyCleanup, dry_run: bool) -> Result<Option<PathBuf>> {
@@ -279,9 +410,9 @@ fn write_artifact(artifact: &Artifact, force: bool, dry_run: bool) -> Result<Wri
 /// Write a managed skill or manifest file:
 /// - New file → `Created`
 /// - Byte-identical existing file → `Unchanged`
-/// - Unmodified scriber-managed file (valid SHA-256 marker or legacy pre-marker
-///   scriber template) → `Updated` automatically without `--force`
-/// - User-customized or unrelated file → error unless `--force` is passed
+/// - Unmodified scriber-managed file (valid SHA-256 marker or exact released
+///   legacy pre-marker hash) → `Updated` automatically without `--force`
+/// - User-customized or unrelated file → `Conflict` unless `--force` is passed
 fn write_managed_file(
     path: &Path,
     new_bytes: &[u8],
@@ -295,10 +426,7 @@ fn write_managed_file(
             return Ok(WriteOutcome::Unchanged);
         }
         if !force && !is_unmodified_managed_file(path, &existing) {
-            bail!(
-                "{} has local customizations (use --force to overwrite)",
-                path.display()
-            );
+            return Ok(WriteOutcome::Conflict);
         }
         WriteOutcome::Updated
     } else {
@@ -341,13 +469,11 @@ fn is_unmodified_managed_skill_md(text: &str) -> bool {
         return !recorded_hash.is_empty() && templates::short_sha256(body) == recorded_hash;
     }
 
-    // Legacy pre-marker upgrade path (v0.1–v0.23 scriber skills): must match
-    // our exact frontmatter header, title, and unedited command footer so
-    // custom user files or edited skills are never clobbered silently.
-    text.starts_with("---\nname: scriber\n")
-        && text.contains("# scriber — ")
-        && text.contains("Run `scriber <command> --help` for full flags.")
-        && text.contains("## Agent Guardrails")
+    // Legacy pre-marker upgrade path (v0.17–v0.23.0): match ONLY exact
+    // cryptographic SHA-256 hashes of released scriber outputs so any edited
+    // legacy skill or marker-stripped file is protected.
+    let hash = templates::short_sha256(text);
+    LEGACY_SKILL_SHA256S.contains(&hash.as_str())
 }
 
 fn is_unmodified_managed_plugin_json(text: &str) -> bool {
@@ -357,25 +483,27 @@ fn is_unmodified_managed_plugin_json(text: &str) -> bool {
     let Some(obj) = val.as_object_mut() else {
         return false;
     };
-    if let Some(recorded) = obj
+    let Some(recorded) = obj
         .remove("_scriber_managed")
         .and_then(|v| v.as_str().map(str::to_string))
-    {
-        let canonical = serde_json::to_string_pretty(&val).unwrap_or_default();
-        return !recorded.is_empty() && templates::short_sha256(&canonical) == recorded;
-    }
-    // Legacy pre-marker scriber plugin.json.
-    obj.get("name").and_then(Value::as_str) == Some("scriber")
-        && obj.get("repository").and_then(Value::as_str)
-            == Some("https://github.com/utensils/scriber")
+    else {
+        return false;
+    };
+    let canonical = serde_json::to_string_pretty(&val).unwrap_or_default();
+    !recorded.is_empty() && templates::short_sha256(&canonical) == recorded
 }
 
 const LEGACY_AGENTS_START: &str = "<!-- claudex:start -->";
 const LEGACY_AGENTS_END: &str = "<!-- claudex:end -->";
 
 fn splice_agents(path: &Path, block: &str, dry_run: bool) -> Result<WriteOutcome> {
-    let existed = path.exists();
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let (existed, existing) = match fs::read_to_string(path) {
+        Ok(s) => (true, s),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("could not read {} as UTF-8", path.display()));
+        }
+    };
 
     let scriber_span = find_marked_span(&existing, templates::AGENTS_START, templates::AGENTS_END);
     let legacy_span = find_marked_span(&existing, LEGACY_AGENTS_START, LEGACY_AGENTS_END);
@@ -449,31 +577,27 @@ fn strip_span(text: &str, start: usize, end: usize) -> String {
     }
 }
 
-fn render_summary(
-    json: bool,
-    mode: Mode,
-    dry_run: bool,
-    created: &[String],
-    updated: &[String],
-    unchanged: &[String],
-    removed: &[String],
-) {
+fn render_summary(json: bool, mode: Mode, global: bool, dry_run: bool, lists: &SummaryLists<'_>) {
     let hint = (mode == Mode::Generate).then(install_hint);
-    let mut written = Vec::with_capacity(created.len() + updated.len());
-    written.extend(created.iter().cloned());
-    written.extend(updated.iter().cloned());
+    let mut written = Vec::with_capacity(lists.created.len() + lists.updated.len());
+    written.extend(lists.created.iter().cloned());
+    written.extend(lists.updated.iter().cloned());
 
     if json {
         let mut payload = json!({
             "mode": mode.label(),
+            "global": global,
             "dry_run": dry_run,
             "written": written,
-            "created": created,
-            "updated": updated,
-            "unchanged": unchanged,
+            "created": lists.created,
+            "updated": lists.updated,
+            "unchanged": lists.unchanged,
         });
-        if !removed.is_empty() {
-            payload["removed"] = json!(removed);
+        if !lists.conflicts.is_empty() {
+            payload["conflicts"] = json!(lists.conflicts);
+        }
+        if !lists.removed.is_empty() {
+            payload["removed"] = json!(lists.removed);
         }
         if let Some(hint) = &hint {
             payload["hint"] = Value::String(hint.clone());
@@ -488,31 +612,43 @@ fn render_summary(
     let prefix = if dry_run { "Would write" } else { "Wrote" };
     if !written.is_empty() {
         println!("{prefix} {} file(s):", written.len());
-        for path in created {
+        for path in lists.created {
             println!("  + {path}");
         }
-        for path in updated {
+        for path in lists.updated {
             println!("  ~ {path}");
         }
     }
-    if !unchanged.is_empty() {
-        println!(
-            "{} {} file(s) already up to date:",
-            if dry_run { "Would skip" } else { "Up to date" },
-            unchanged.len()
-        );
-        for path in unchanged {
+    if !lists.unchanged.is_empty() {
+        if dry_run {
+            println!(
+                "Would skip {} file(s) already up to date:",
+                lists.unchanged.len()
+            );
+        } else {
+            println!("{} file(s) already up to date:", lists.unchanged.len());
+        }
+        for path in lists.unchanged {
             println!("  = {path}");
         }
     }
-    if !removed.is_empty() {
+    if !lists.conflicts.is_empty() {
+        println!(
+            "Skipped {} locally customized file(s) (use --force to overwrite):",
+            lists.conflicts.len()
+        );
+        for path in lists.conflicts {
+            println!("  ! {path}");
+        }
+    }
+    if !lists.removed.is_empty() {
         println!();
         println!(
             "{} {} legacy claudex skill path(s):",
             if dry_run { "Would remove" } else { "Removed" },
-            removed.len()
+            lists.removed.len()
         );
-        for path in removed {
+        for path in lists.removed {
             println!("  - {path}");
         }
     }

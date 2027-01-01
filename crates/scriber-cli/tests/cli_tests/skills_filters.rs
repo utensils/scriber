@@ -374,8 +374,48 @@ fn no_index_search_facets_filter_file_scan() {
 }
 
 #[test]
-fn opencode_custom_prefix_honors_config_pricing_overrides() {
+fn opencode_custom_prefix_honors_config_pricing_overrides_fresh_and_existing() {
     let home = TempDir::new().unwrap();
+    let oc_dir = home.path().join(".local/share/opencode");
+    let sess_dir = oc_dir.join("storage/session/proj1");
+    let msg_dir_live = oc_dir.join("storage/message/ses_live");
+    let msg_dir_ret = oc_dir.join("storage/message/ses_retained");
+    fs::create_dir_all(&sess_dir).unwrap();
+    fs::create_dir_all(&msg_dir_live).unwrap();
+    fs::create_dir_all(&msg_dir_ret).unwrap();
+    for (sid, msg_dir) in [("ses_live", &msg_dir_live), ("ses_retained", &msg_dir_ret)] {
+        fs::write(
+            sess_dir.join(format!("{sid}.json")),
+            format!(
+                r#"{{"id":"{sid}","directory":"/tmp/homelab-app","time":{{"created":1760000000000,"updated":1760000005000}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            msg_dir.join("msg_1.json"),
+            format!(
+                r#"{{"id":"msg_1","sessionID":"{sid}","role":"assistant","providerID":"homelab","modelID":"my-llm","cost":0,"tokens":{{"input":1000000,"output":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":1760000001000,"completed":1760000003000}}}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    // 1. Index BEFORE configuring pricing_overrides -> both start at $0.
+    let before = json_of(&run(home.path(), &["cost", "--by", "session", "--json"]));
+    let before_arr = before.as_array().unwrap();
+    assert_eq!(before_arr.len(), 2);
+    assert!(
+        before_arr
+            .iter()
+            .all(|r| r["cost_usd"].as_f64() == Some(0.0))
+    );
+
+    // 2. Delete ses_retained from disk and sync so it becomes a retained row.
+    fs::remove_file(sess_dir.join("ses_retained.json")).unwrap();
+    assert!(run(home.path(), &["sync"]).status.success());
+
+    // 3. Add `pricing_overrides` AFTER indexing -> BOTH live and retained rows
+    // must reprice in place to $2.00 on the next command without `--rebuild`!
     let cfg_dir = home.path().join(".scriber");
     fs::create_dir_all(&cfg_dir).unwrap();
     fs::write(
@@ -384,36 +424,23 @@ fn opencode_custom_prefix_honors_config_pricing_overrides() {
     )
     .unwrap();
 
-    let oc_dir = home.path().join(".local/share/opencode");
-    let sess_dir = oc_dir.join("storage/session/proj1");
-    let msg_dir = oc_dir.join("storage/message/ses_custom1");
-    fs::create_dir_all(&sess_dir).unwrap();
-    fs::create_dir_all(&msg_dir).unwrap();
-    fs::write(
-        sess_dir.join("ses_custom1.json"),
-        r#"{"id":"ses_custom1","directory":"/tmp/homelab-app","time":{"created":1760000000000,"updated":1760000005000}}"#,
-    )
-    .unwrap();
-    fs::write(
-        msg_dir.join("msg_1.json"),
-        r#"{"id":"msg_1","sessionID":"ses_custom1","role":"assistant","providerID":"homelab","modelID":"my-llm","cost":0,"tokens":{"input":1000000,"output":0,"cache":{"read":0,"write":0}},"time":{"created":1760000001000,"completed":1760000003000}}"#,
-    )
-    .unwrap();
-
-    let out = run(home.path(), &["cost", "--by", "session", "--json"]);
-    assert!(out.status.success(), "stderr: {}", stderr_of(&out));
-    let rows = json_of(&out);
-    let arr = rows.as_array().unwrap();
-    assert_eq!(arr.len(), 1, "expected 1 opencode session: {rows}");
-    let cost = arr[0]["cost_usd"].as_f64().unwrap();
-    assert!(
-        (cost - 2.0).abs() < 0.001,
-        "custom homelab/* override should price 1M input tokens at $2.00, got {cost}"
-    );
+    let after = json_of(&run(home.path(), &["cost", "--by", "session", "--json"]));
+    let after_arr = after.as_array().unwrap();
+    assert_eq!(after_arr.len(), 2);
+    for row in after_arr {
+        let cost = row["cost_usd"].as_f64().unwrap();
+        assert!(
+            (cost - 2.0).abs() < 0.001,
+            "both live and retained homelab/* rows must update to $2.00, got: {row}"
+        );
+    }
 }
 
 #[test]
-fn activity_json_uses_canonical_turn_rollup() {
+fn activity_and_mcp_turns_use_canonical_rollup_and_disambiguate_files() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
     let home = fixture_home();
     let sync = run(home.path(), &["sync"]);
     assert!(sync.status.success(), "stderr: {}", stderr_of(&sync));
@@ -442,8 +469,26 @@ fn activity_json_uses_canonical_turn_rollup() {
         )
         .unwrap();
     }
+    for (id, proj) in [
+        (903, "/Users/dev/Projects/AA/template/eval-a"),
+        (904, "/Users/dev/Projects/AA/template/eval-b"),
+    ] {
+        conn.execute(
+            "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, first_timestamp, last_timestamp, indexed_at, provider, host, present_on_disk)
+             VALUES (?1, ?2, ?3, 10, 1000, ?4, 1760000000000, 1760000005000, 1000, 'codex', '', 1)",
+            rusqlite::params![id, proj, format!("/tmp/f-{id}.jsonl"), format!("f-{id}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_modifications (session_rowid, file_path, is_snapshot_update)
+             VALUES (?1, 'src/app.rs', 1)",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    }
     drop(conn);
 
+    // 1. `stats --activity --json` uses canonical turn rollup.
     let act = json_of(&run(
         home.path(),
         &["stats", "--activity", "--provider", "codex", "--json"],
@@ -456,4 +501,42 @@ fn activity_json_uses_canonical_turn_rollup() {
     );
     assert_eq!(slow[0]["project"].as_str(), Some("utensils/demo"));
     assert_eq!(slow[0]["turn_count"].as_i64(), Some(2));
+
+    // 2. `stats --activity` text disambiguates colliding hot filenames.
+    let act_txt = stdout_of(&run(
+        home.path(),
+        &["stats", "--activity", "--provider", "codex"],
+    ));
+    assert!(
+        act_txt.contains("eval-a/src/app.rs") && act_txt.contains("eval-b/src/app.rs"),
+        "expected colliding hot files disambiguated in activity text:\n{act_txt}"
+    );
+
+    // 3. MCP `scriber_stats(view="turns")` uses the same canonical rollup.
+    let mut child = Command::new(BIN)
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .args(["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn scriber mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"scriber_stats","arguments":{{"view":"turns","provider":"codex"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let mcp_out = child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success(), "stderr: {}", stderr_of(&mcp_out));
+    let resp: serde_json::Value = serde_json::from_str(stdout_of(&mcp_out).trim()).unwrap();
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+    let rows = payload["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "MCP turns must roll up worktrees: {rows:?}");
+    assert_eq!(rows[0]["project"].as_str(), Some("utensils/demo"));
+    assert_eq!(rows[0]["turn_count"].as_i64(), Some(2));
 }

@@ -220,7 +220,13 @@ fn detect_auto_targets(mode: Mode, args: &SkillArgs) -> Result<Vec<SkillTarget>>
         let mut found = Vec::new();
         for &target in ALL_HARNESS_TARGETS {
             let exists = match target {
-                SkillTarget::OpenClaw => openclaw_global_dir(args)?.exists(),
+                SkillTarget::OpenClaw => {
+                    if args.dir.is_some() {
+                        root.join(".openclaw").exists()
+                    } else {
+                        openclaw_global_dir(args)?.exists()
+                    }
+                }
                 SkillTarget::AgentsMd => root.join(".codex").exists(),
                 t => spec_for(t).is_some_and(|s| root.join(s.global_probe).exists()),
             };
@@ -385,6 +391,9 @@ fn bundle_base(mode: Mode, args: &SkillArgs) -> PathBuf {
 
 fn openclaw_global_dir(args: &SkillArgs) -> Result<PathBuf> {
     if let Some(dir) = &args.dir {
+        if args.target.contains(&SkillTarget::OpenClaw) {
+            return Ok(dir.clone());
+        }
         return Ok(dir.join(".openclaw"));
     }
     if let Ok(state_dir) = std::env::var("OPENCLAW_STATE_DIR")
@@ -393,6 +402,16 @@ fn openclaw_global_dir(args: &SkillArgs) -> Result<PathBuf> {
         return expand_home(state_dir.trim());
     }
     Ok(home_dir()?.join(".openclaw"))
+}
+
+/// Path where `--target agents` installs `SKILL.md` for the given mode/args
+/// (used to emit a migration note when a user explicitly passes `--target codex`
+/// without `agents` and an older `.agents/skills/scriber/SKILL.md` already exists).
+pub(super) fn agents_skill_path(mode: Mode, args: &SkillArgs) -> Result<PathBuf> {
+    Ok(base_dir(mode, args, ".agents", ".agents")?
+        .join("skills")
+        .join("scriber")
+        .join("SKILL.md"))
 }
 
 fn openclaw_base_dir(mode: Mode, args: &SkillArgs) -> Result<PathBuf> {

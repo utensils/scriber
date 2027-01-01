@@ -218,7 +218,7 @@ pub(super) fn read_coverage(
 /// Review promotional rates after 2026-12-31 (Gemini 3.6–3.8 Flash, GPT-6
 /// Rosalind, GPT-6 / 6.2 Astra for Law, GPT-6.2 / 6.3 Astra Healthcare); any
 /// changed published rate needs another bump.
-pub const PRICING_REVISION: i64 = 15;
+pub const PRICING_REVISION: i64 = 16;
 
 /// Revision for canonical project/worktree normalization. Bump when the
 /// 4-layer resolver rules in `crate::project` improve so retained rows are
@@ -261,7 +261,7 @@ pub(super) const PROVIDER_TELEMETRY_REVISION: i64 = 2;
 /// falls back to scriber's rate card, mixed positive/zero-cost messages price
 /// zero-cost tokens separately, and Continue session `totalCost` / free-model
 /// edge cases are handled accurately).
-pub(super) const PROVIDER_COST_REVISION: i64 = 2;
+pub(super) const PROVIDER_COST_REVISION: i64 = 3;
 
 /// Revision for Cursor turn-duration derivation. Earlier builds subtracted
 /// `performance.now()` (`clientStartTime`) from epoch milliseconds

@@ -245,6 +245,44 @@ pub(super) fn repair_retained_opencode_zero_costs_all_hosts(
     apply_retained_opencode_zero_cost_repairs(tx, rows)
 }
 
+/// Re-evaluate ALL OpenCode and OpenCode-format Kilo DB `token_usage` rows
+/// stored with `cost_source = 'provider'` and `cost_usd = 0.0` (including live
+/// local rows) when `pricing_overrides` changes, so adding a custom rate card
+/// for a self-hosted prefix (e.g. `homelab/*`) immediately reprices existing
+/// live and retained rows in place.
+pub(super) fn repair_opencode_zero_costs_for_overrides(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<usize> {
+    let rows: Vec<RetainedZeroCostRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT tu.rowid, tu.model, tu.input_tokens, tu.output_tokens,
+                    tu.cache_creation_tokens, tu.cache_read_tokens, s.first_timestamp
+             FROM token_usage tu
+             JOIN sessions s ON s.id = tu.session_id
+             WHERE s.provider IN ('opencode', 'kilo')
+               AND (s.provider = 'opencode' OR s.file_path LIKE '%.db/%')
+               AND tu.model IS NOT NULL
+               AND tu.model <> ''
+               AND tu.cost_source = 'provider'
+               AND tu.cost_usd = 0.0
+               AND (tu.input_tokens + tu.output_tokens + tu.cache_creation_tokens + tu.cache_read_tokens) > 0",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(RetainedZeroCostRow {
+                rowid: r.get(0)?,
+                model: r.get(1)?,
+                inp: r.get(2)?,
+                out: r.get(3)?,
+                cw: r.get(4)?,
+                cr: r.get(5)?,
+                first_ts: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    apply_retained_opencode_zero_cost_repairs(tx, rows)
+}
+
 fn apply_retained_opencode_zero_cost_repairs(
     tx: &rusqlite::Transaction<'_>,
     rows: Vec<RetainedZeroCostRow>,

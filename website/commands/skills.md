@@ -54,7 +54,7 @@ scriber skills [OPTIONS]
 - `--global` — install to user-level config (`~/...`) instead of the current project
 - `--dry-run` — preview what would be created, updated, or removed without writing to disk
 - `--force` — overwrite files even if they contain local user customizations
-- `--json` — emit structured summary (`created`, `updated`, `unchanged`, `written`, `removed`, `dry_run`)
+- `--json` — emit structured summary (`mode`, `global`, `dry_run`, `created`, `updated`, `unchanged`, `written`, `conflicts`, `removed`)
 
 ## Examples
 

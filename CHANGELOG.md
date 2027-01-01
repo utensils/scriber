@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are managed by [release-plz](https://release-plz.dev/),
 which prepends each new version below from the Conventional Commits landed on `main`.
 
+## [0.23.0](https://github.com/utensils/scriber/compare/v0.22.1...v0.23.0) - 2027-01-01
+
+### Added
+
+- add watch remote/headless sync, canonical turn rollups, file disambiguation, and OpenCode/Continue pricing fixes ([#132](https://github.com/utensils/scriber/pull/132))
+
 ## [0.22.1](https://github.com/utensils/scriber/compare/v0.22.0...v0.22.1) - 2026-12-31
 
 ### Fixed

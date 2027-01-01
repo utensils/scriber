@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are managed by [release-plz](https://release-plz.dev/),
 which prepends each new version below from the Conventional Commits landed on `main`.
 
+## [0.25.0](https://github.com/utensils/scriber/compare/v0.24.0...v0.25.0) - 2027-01-01
+
+### Added
+
+- add remote sudo_user & absolute extra_dirs, cross-host dedup, reversible project overrides, and DB size reporting ([#136](https://github.com/utensils/scriber/pull/136))
+
 ## [0.24.0](https://github.com/utensils/scriber/compare/v0.23.0...v0.24.0) - 2027-01-01
 
 ### Added

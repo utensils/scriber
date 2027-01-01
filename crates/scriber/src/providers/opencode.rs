@@ -488,6 +488,63 @@ fn accumulate(
     }
 }
 
+/// Return `true` when an OpenCode/Kilo `cost: 0` model key should fall back to
+/// scriber's built-in rate card. Only bare recognized cloud model IDs or keys
+/// prefixed with a known paid cloud provider namespace qualify — arbitrary
+/// self-hosted prefixes (`my-llama-server/deepseek-r1`, `homelab/codestral`),
+/// local runtimes, and GitHub Copilot (`github-copilot*`) stay at `$0`.
+pub(crate) fn opencode_should_fallback_zero_cost(model: &str, ts_ms: Option<i64>) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("github-copilot/") || lower.starts_with("github-copilot-enterprise/") {
+        return false;
+    }
+    if let Some((provider, _)) = lower.split_once('/') {
+        let known_cloud_provider = matches!(
+            provider,
+            "anthropic"
+                | "openai"
+                | "google"
+                | "google-vertex"
+                | "google-vertex-anthropic"
+                | "amazon-bedrock"
+                | "bedrock"
+                | "azure"
+                | "openrouter"
+                | "xai"
+                | "deepseek"
+                | "mistral"
+                | "moonshot"
+                | "moonshotai"
+                | "zhipu"
+                | "z-ai"
+                | "minimax"
+                | "qwen"
+                | "dashscope"
+                | "alibaba"
+                | "together"
+                | "fireworks"
+                | "groq"
+                | "perplexity"
+                | "cohere"
+                | "vercel"
+                | "cloudflare"
+                | "github-models"
+                | "traycer-anthropic"
+                | "traycer-openai"
+                | "traycer-google"
+        );
+        if !known_cloud_provider {
+            return false;
+        }
+    }
+    let p = crate::types::ModelPricing::for_model_at(Some(trimmed), ts_ms);
+    p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
+}
+
 fn finish(
     record: &mut ProviderRecord,
     cost_acc: &std::collections::HashMap<String, OpenCodeCostAcc>,
@@ -500,13 +557,7 @@ fn finish(
         let Some(acc) = cost_acc.get(key) else {
             continue;
         };
-        let key_lower = key.to_ascii_lowercase();
-        let is_copilot = key_lower.starts_with("github-copilot/")
-            || key_lower.starts_with("github-copilot-enterprise/");
-        let is_priced_cloud = !is_copilot && {
-            let p = crate::types::ModelPricing::for_model_at(Some(key), ts_ms);
-            p.input_per_mtok > 0.0 || p.output_per_mtok > 0.0
-        };
+        let is_priced_cloud = opencode_should_fallback_zero_cost(key, ts_ms);
         if is_priced_cloud {
             // OpenCode logs `cost: 0` on subscription/OAuth runs or missing
             // internal price entries. When all messages reported zero/missing

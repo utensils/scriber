@@ -20,14 +20,15 @@ pub fn canonical_turn_stats(
 ) -> Result<Vec<TurnStatsRow>> {
     let raw = idx.query_turn_durations_with_remote(project, filter)?;
 
-    // Pass 1: map unambiguous repo basenames to their canonical `owner/repo`
-    // key so bare worktree paths (`.../worktrees/<id>/downrange`,
-    // `~/.gemini/antigravity/worktrees/downrange/<wt>`) fold into `owner/repo`.
+    // Pass 1: build the basename -> canonical `owner/repo` ambiguity table
+    // across ALL indexed projects (not just those with turns) so an
+    // unattributed worktree for an ambiguous repo basename (`acme/app` vs
+    // `other/app`) never merges into the wrong repository.
     let mut basename_to_canonical: HashMap<String, Option<String>> = HashMap::new();
-    for (proj, remote, _) in &raw {
-        let key = ui::canonical_repo_key(proj, remote.as_deref());
+    let mut observe_key = |proj: &str, remote: Option<&str>| {
+        let key = ui::canonical_repo_key(proj, remote);
         if key.starts_with("basename:") {
-            continue;
+            return;
         }
         if let Some((_, repo)) = key.rsplit_once('/') {
             let repo_key = repo.to_string();
@@ -41,6 +42,14 @@ pub fn canonical_turn_stats(
                 _ => {}
             }
         }
+    };
+    if let Ok(all_projects) = idx.query_projects(None, &ResolvedFilter::default(), usize::MAX) {
+        for p in &all_projects {
+            observe_key(&p.project, p.repo_remote.as_deref());
+        }
+    }
+    for (proj, remote, _) in &raw {
+        observe_key(proj, remote.as_deref());
     }
 
     let mut by_key: HashMap<String, (String, Vec<i64>)> = HashMap::new();
@@ -266,5 +275,58 @@ mod tests {
         );
         assert!(names.contains(&"acme/app"));
         assert!(names.contains(&"other/svc"));
+    }
+
+    #[test]
+    fn canonical_turn_stats_checks_all_indexed_projects_for_basename_ambiguity() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let _store = IndexStore::open_at(&db_path).unwrap();
+        drop(_store);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        // `acme/app` has turns, `other/app` has 0 turns, and an unattributed
+        // Codex worktree `.../worktrees/a1b2/app` has turns. Because `app` is
+        // ambiguous across indexed projects, the worktree must NOT merge into
+        // `acme/app`.
+        for (id, proj, remote) in [
+            (
+                1,
+                "/Users/dev/Projects/acme/app",
+                Some("github.com/acme/app"),
+            ),
+            (
+                2,
+                "/Users/dev/Projects/other/app",
+                Some("github.com/other/app"),
+            ),
+            (3, "/Users/dev/.codex/worktrees/a1b2/app", None),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (id, project_name, file_path, file_size, file_mtime, session_id, indexed_at, provider, host, present_on_disk, repo_remote)
+                 VALUES (?1, ?2, ?3, 10, 1000, ?4, 1000, 'codex', '', 1, ?5)",
+                rusqlite::params![id, proj, format!("/tmp/amb{id}.jsonl"), format!("amb{id}"), remote],
+            )
+            .unwrap();
+        }
+        for (id, dur) in [(1, 1_000), (3, 9_000)] {
+            conn.execute(
+                "INSERT INTO turn_durations (session_rowid, turn_number, duration_ms, timestamp)
+                 VALUES (?1, 1, ?2, '2026-12-31T00:00:00Z')",
+                rusqlite::params![id, dur],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = IndexStore::open_at(&db_path).unwrap();
+        let rows = canonical_turn_stats(&store, None, &ResolvedFilter::default()).unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "ambiguous worktree must not merge into acme/app"
+        );
+        let acme = rows.iter().find(|r| r.project == "acme/app").unwrap();
+        assert_eq!(acme.turn_count, 1);
     }
 }

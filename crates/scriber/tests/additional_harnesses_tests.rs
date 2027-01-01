@@ -315,6 +315,17 @@ fn opencode_zero_cost_priced_cloud_model_falls_back_to_rate_card() {
         &storage.join("message/s1/m3.json"),
         &json!({"id":"m3","role":"assistant","modelID":"claude-opus-4-1","providerID":"github-copilot-enterprise","cost":0,"tokens":{"input":1000000,"output":100000,"cache":{"read":0,"write":0}}}),
     );
+    // Custom self-hosted provider prefixes (`my-llama-server/`, `homelab/`)
+    // reporting `cost: 0` must stay $0 verbatim even if the model suffix looks
+    // like a known open-weight family.
+    write(
+        &storage.join("message/s1/m4.json"),
+        &json!({"id":"m4","role":"assistant","modelID":"deepseek-r1","providerID":"my-llama-server","cost":0,"tokens":{"input":1000000,"output":100000,"cache":{"read":0,"write":0}}}),
+    );
+    write(
+        &storage.join("message/s1/m5.json"),
+        &json!({"id":"m5","role":"assistant","modelID":"codestral","providerID":"homelab","cost":0,"tokens":{"input":1000000,"output":100000,"cache":{"read":0,"write":0}}}),
+    );
     write(
         &storage.join("part/m1/p1.json"),
         &json!({"type":"text","text":"opus reply"}),
@@ -347,6 +358,16 @@ fn opencode_zero_cost_priced_cloud_model_falls_back_to_rate_card() {
         .find(|m| m.model == "github-copilot-enterprise/claude-opus-4-1")
         .expect("copilot enterprise model row");
     assert_eq!(copilot_ent.cost_usd, 0.0);
+    for custom_local in ["my-llama-server/deepseek-r1", "homelab/codestral"] {
+        let row = models
+            .iter()
+            .find(|m| m.model == custom_local)
+            .unwrap_or_else(|| panic!("expected row for {custom_local}"));
+        assert_eq!(
+            row.cost_usd, 0.0,
+            "self-hosted prefix {custom_local} must stay $0"
+        );
+    }
 }
 
 #[test]
@@ -587,6 +608,13 @@ fn opencode_empty_and_mixed_cost_messages_and_continue_partial_cost_and_upgrade_
     conn.execute(
         "INSERT INTO token_usage (session_id, model, assistant_message_count, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cost_usd, cost_source)
          VALUES (9999, 'github-copilot-enterprise/claude-opus-4-1', 1, 1000000, 100000, 0, 0, 0.0, 'provider')",
+        [],
+    )
+    .unwrap();
+    // Retained row with NULL model must NEVER crash the upgrade transaction.
+    conn.execute(
+        "INSERT INTO token_usage (session_id, model, assistant_message_count, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, cost_usd, cost_source)
+         VALUES (9999, NULL, 1, 50000, 5000, 0, 0, 0.0, 'provider')",
         [],
     )
     .unwrap();

@@ -19,7 +19,7 @@ scriber watch [--follow <path>] [--raw] [--budget <USD>] [--alert-threshold <PCT
 | `--alert-cmd <CMD>`           | off                           | Shell command run on threshold crossing (`SCRIBER_ALERT_*` environment variables populated).           |
 | `--notify`                    | off                           | Send native desktop notifications (`osascript` on macOS, `notify-send` on Linux).                      |
 | `--check-alerts`              | off                           | Evaluate monthly budget thresholds once and exit (ideal for cron/CI).                                  |
-| `--alert-interval <SECS>`     | `300`                         | Seconds between background budget checks while tailing.                                                |
+| `--alert-interval <SECS>`     | `300`                         | Seconds between background budget checks (and `--sync-only` local freshness checks).                   |
 | `--remotes`                   | off                           | Periodically sync enabled SSH remotes from `remotes.json` while watching (or before `--check-alerts`). |
 | `--remote-interval <SECS>`    | `900`                         | Seconds between background remote SSH sync runs when `--remotes` is set (minimum `30`).                |
 | `--sync-only`                 | off                           | Run headless periodic local/remote sync and budget checks without tailing a debug log.                 |

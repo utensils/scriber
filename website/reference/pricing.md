@@ -386,8 +386,10 @@ tiers above) or `provider` (a figure the provider reported — e.g. Pi, OMP,
 OpenClaw, OpenCode, Kilo, Cline/Roo, or Continue unpriced sessions). The binary also carries a **`PRICING_REVISION`** that is bumped whenever
 the rate card changes. On the next run after an upgrade, scriber reprices every
 `computed` row **in place** with the current tiers and stamps the new revision,
-so the one-off pass runs exactly once. `provider` rows are never touched, so
-provider-billed figures (including `$0` local models) are preserved.
+so the one-off pass runs exactly once. `PRICING_REVISION` never touches
+`provider` rows, so provider-billed figures (including `$0` local models) are
+preserved; targeted parser cost upgrades (such as OpenCode/Kilo `$0`
+priced-cloud-model fallback) are gated separately by `PROVIDER_COST_REVISION`.
 
 This is the non-destructive counterpart to `scriber sync --rebuild`: that command
 deletes and rebuilds from disk and so **cannot** recover archived/retained

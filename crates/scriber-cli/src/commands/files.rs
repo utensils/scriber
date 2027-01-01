@@ -161,6 +161,12 @@ fn disambiguate_colliding_files(rows: &mut [PreparedFileRow<'_>]) {
                 continue;
             }
             any_collision = true;
+            let base = &base_display[idx];
+            // Never prepend a project folder onto absolute or home-rooted paths
+            // (`/etc/hosts`, `~/.zshrc`) that live outside the repository.
+            if base.starts_with('/') || base.starts_with("~/") {
+                continue;
+            }
             let Some(raw) = row.raw_proj.map(|p| p.trim_end_matches('/')) else {
                 continue;
             };
@@ -169,7 +175,6 @@ fn disambiguate_colliding_files(rows: &mut [PreparedFileRow<'_>]) {
                 continue;
             }
             let prefix = segs[segs.len() - depth..].join("/");
-            let base = &base_display[idx];
             let leaf = segs[segs.len() - 1];
             let candidate = if base.starts_with(&format!("{prefix}/")) {
                 base.clone()
@@ -284,5 +289,48 @@ mod tests {
         disambiguate_colliding_files(&mut rows);
         assert_eq!(rows[0].display_file, "svc-a/myapp/settings.py");
         assert_eq!(rows[1].display_file, "svc-b/myapp/settings.py");
+    }
+
+    #[test]
+    fn disambiguate_colliding_files_does_not_prefix_absolute_or_home_paths() {
+        let mut rows = vec![
+            PreparedFileRow {
+                display_file: "/etc/hosts".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/eval-a"),
+                mod_count: 5,
+                sess_count: 2,
+                last_touched: "2026-06-25".to_string(),
+            },
+            PreparedFileRow {
+                display_file: "/etc/hosts".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/eval-b"),
+                mod_count: 3,
+                sess_count: 1,
+                last_touched: "2026-06-25".to_string(),
+            },
+            PreparedFileRow {
+                display_file: "~/.zshrc".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/eval-a"),
+                mod_count: 4,
+                sess_count: 2,
+                last_touched: "2026-06-25".to_string(),
+            },
+            PreparedFileRow {
+                display_file: "~/.zshrc".to_string(),
+                top_proj: "AA/template".to_string(),
+                raw_proj: Some("/Users/dev/Projects/AA/template/eval-b"),
+                mod_count: 2,
+                sess_count: 1,
+                last_touched: "2026-06-25".to_string(),
+            },
+        ];
+        disambiguate_colliding_files(&mut rows);
+        assert_eq!(rows[0].display_file, "/etc/hosts");
+        assert_eq!(rows[1].display_file, "/etc/hosts");
+        assert_eq!(rows[2].display_file, "~/.zshrc");
+        assert_eq!(rows[3].display_file, "~/.zshrc");
     }
 }

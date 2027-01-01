@@ -355,7 +355,10 @@ fn cleanup_legacy_plugin_dir(
             .with_context(|| format!("could not remove legacy plugin file {}", file.display()))?;
         last_removed = Some(file.clone());
     }
-    for sub in [claudex_skills_dir, skills_dir, plugin_meta_dir] {
+    if !is_symlink_entry(&skills_dir) && !is_symlink_entry(&claudex_skills_dir) {
+        let _ = fs::remove_dir(&claudex_skills_dir);
+    }
+    for sub in [skills_dir, plugin_meta_dir] {
         if !is_symlink_entry(&sub) {
             let _ = fs::remove_dir(sub);
         }

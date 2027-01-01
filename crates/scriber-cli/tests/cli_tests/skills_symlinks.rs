@@ -373,6 +373,10 @@ fn skills_macos_case_variant_claudex_symlink_is_preserved() {
     fs::create_dir_all(&sk).unwrap();
     symlink(&df, sk.join("claudex")).unwrap();
     symlink("CLAUDEX", sk.join("scriber")).unwrap();
+    // Skip on case-sensitive APFS volumes where `CLAUDEX` does not alias `claudex`.
+    if !sk.join("scriber").exists() {
+        return;
+    }
     let out = run(
         home.path(),
         &[
